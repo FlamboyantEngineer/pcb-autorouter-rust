@@ -1,0 +1,437 @@
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::{Point, Polygon, VERSION};
+
+/// Where the search runs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// The router chooses. It takes the CPU: no measured board was reliably faster on a GPU.
+    #[default]
+    Auto,
+    /// The CPU.
+    Cpu,
+    /// A GPU. It needs the crate feature `gpu` and an adapter with compute shaders; without
+    /// them routing fails with [`Error::Gpu`](crate::Error::Gpu).
+    Gpu,
+}
+
+/// The three rounds of a job, in the order they run.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Pass {
+    /// Supplies and grounds.
+    Power,
+    /// Differential pairs, clocks and other signals that need the best layers.
+    Fast,
+    /// Everything else.
+    #[default]
+    Other,
+}
+
+/// One routing job: the board, the copper on it, the rules and the nets to connect.
+///
+/// Start from [`Request::new`] and fill in what the board has.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Request {
+    /// Must be [`VERSION`].
+    pub version: u32,
+    /// Where the search runs.
+    pub backend: Backend,
+    /// Pitch of the square search grid, 10 µm to 5 mm.
+    pub grid_nm: i64,
+    /// A point of the grid.
+    #[serde(default)]
+    pub grid_origin_nm: Point,
+    /// Pitch that track corners must keep, for X and Y. Each must divide `grid_nm`. `None`: `grid_nm`.
+    #[serde(default)]
+    pub track_grid_nm: Option<Point>,
+    /// Pitch that via centres must keep, for X and Y. `None`: `grid_nm`.
+    #[serde(default)]
+    pub via_grid_nm: Option<Point>,
+    /// Least distance from copper to the outline and the cut-outs.
+    #[serde(default)]
+    pub edge_clearance_nm: i64,
+    /// Names of all copper layers, top first. At most 32.
+    pub layers: Vec<String>,
+    /// The layers new tracks may use.
+    pub routing_layers: Vec<String>,
+    /// The board edge.
+    pub outline: Polygon,
+    /// Holes in the board area.
+    #[serde(default)]
+    pub cutouts: Vec<Polygon>,
+    /// Copper and keep-outs already on the board.
+    #[serde(default)]
+    pub obstacles: Vec<Obstacle>,
+    /// Least distance between the walls of two drilled holes, also on one net.
+    #[serde(default)]
+    pub min_hole_to_hole_nm: i64,
+    /// Holes already in the board.
+    #[serde(default)]
+    pub drills: Vec<Drill>,
+    /// Pads that may take a new via, by [`Obstacle::pad_id`]. All other pads keep vias out.
+    #[serde(default)]
+    pub via_in_pad_approved: Vec<String>,
+    /// Ends of existing tracks that a new track must not meet at a sharp angle.
+    #[serde(default)]
+    pub corner_guards: Vec<CornerGuard>,
+    /// Places where copper would cut a pour, priced so that routes avoid them.
+    #[serde(default)]
+    pub refill_risks: Vec<RefillRisk>,
+    /// The nets to route.
+    pub nets: Vec<Net>,
+    /// Order of nets within a pass, by net name: lower first.
+    #[serde(default)]
+    pub netclass_order: HashMap<String, usize>,
+    /// Nets with controlled geometry. The clean-up after routing leaves them alone.
+    #[serde(default)]
+    pub protected_nets: HashSet<String>,
+    /// Pairs of `nets` to route side by side.
+    #[serde(default)]
+    pub differential_pairs: Vec<DifferentialPair>,
+    /// How many times the job may take up its own copper to make room. At most 64.
+    #[serde(default = "default_ripups")]
+    pub max_ripups: usize,
+    /// Existing copper that may move to make room. `None`: it all stays.
+    #[serde(default)]
+    pub movement: Option<MovementScope>,
+    /// Look for shorter routes with fewer vias and corners afterwards, in [`Reply::quality_routes`](super::Reply::quality_routes).
+    #[serde(default)]
+    pub optimize: bool,
+    /// Time for that clean-up. `None`: 250 ms.
+    #[serde(default)]
+    pub optimization_budget_ms: Option<u32>,
+}
+
+impl Request {
+    /// A job for an empty board: every layer takes tracks, the grid is 0.1 mm, and there are no nets yet.
+    pub fn new(outline: Polygon, layers: Vec<String>) -> Self {
+        Self {
+            version: VERSION,
+            backend: Backend::Auto,
+            grid_nm: 100_000,
+            grid_origin_nm: [0, 0],
+            track_grid_nm: None,
+            via_grid_nm: None,
+            edge_clearance_nm: 0,
+            routing_layers: layers.clone(),
+            layers,
+            outline,
+            cutouts: Vec::new(),
+            obstacles: Vec::new(),
+            min_hole_to_hole_nm: 0,
+            drills: Vec::new(),
+            via_in_pad_approved: Vec::new(),
+            corner_guards: Vec::new(),
+            refill_risks: Vec::new(),
+            nets: Vec::new(),
+            netclass_order: HashMap::new(),
+            protected_nets: HashSet::new(),
+            differential_pairs: Vec::new(),
+            max_ripups: default_ripups(),
+            movement: None,
+            optimize: false,
+            optimization_budget_ms: None,
+        }
+    }
+
+    pub(crate) fn on_grid(&self, point: Point) -> bool {
+        let pitch = self.track_pitch();
+        (0..2).all(|i| (point[i] - self.grid_origin_nm[i]).rem_euclid(pitch[i]) == 0)
+    }
+
+    pub(crate) fn track_pitch(&self) -> Point {
+        self.track_grid_nm.unwrap_or([self.grid_nm; 2])
+    }
+
+    pub(crate) fn on_via_grid(&self, point: Point) -> bool {
+        let pitch = self.via_grid_nm.unwrap_or([self.grid_nm; 2]);
+        (0..2).all(|i| (point[i] - self.grid_origin_nm[i]).rem_euclid(pitch[i]) == 0)
+    }
+}
+
+fn default_ripups() -> usize {
+    3
+}
+
+/// Two nets that run side by side on one layer.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DifferentialPair {
+    /// Any unique name of at most 128 bytes.
+    pub id: String,
+    /// Name of the positive net.
+    pub positive_net: String,
+    /// Name of the negative net.
+    pub negative_net: String,
+    /// Space between the two tracks, edge to edge.
+    pub gap_nm: i64,
+    /// Length both nets should have.
+    #[serde(default)]
+    pub target_length_nm: Option<i64>,
+    /// Allowed difference from `target_length_nm`.
+    #[serde(default)]
+    pub length_tolerance_nm: Option<i64>,
+    /// Least length of either net.
+    #[serde(default)]
+    pub min_length_nm: Option<i64>,
+    /// Greatest length of either net.
+    #[serde(default)]
+    pub max_length_nm: Option<i64>,
+    /// Greatest difference between the two lengths.
+    #[serde(default)]
+    pub max_skew_nm: Option<i64>,
+}
+
+/// A box in which new copper would cut a pour or leave a sliver.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RefillRisk {
+    /// Layer of the pour.
+    pub layer: String,
+    /// `[x min, y min, x max, y max]`.
+    #[serde(rename = "box")]
+    pub bounds: [i64; 4],
+    /// Extra cost of a step inside the box, 1 to 16000. A straight step costs 1000.
+    #[serde(default = "default_refill_penalty")]
+    pub penalty: u32,
+    /// Nets it applies to. Empty: all.
+    #[serde(default)]
+    pub nets: Vec<String>,
+}
+
+fn default_refill_penalty() -> u32 {
+    4000
+}
+
+/// Existing copper that the router may push aside.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct MovementScope {
+    /// Must be 1.
+    pub version: u32,
+    /// `[x min, y min, x max, y max]`. Nothing moves outside it.
+    pub region: [i64; 4],
+    /// Greatest travel of any point.
+    pub max_displacement_nm: i64,
+    /// The tracks and vias that may move.
+    pub items: Vec<MovementItem>,
+}
+
+/// One track or via that may move.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct MovementItem {
+    /// The [`Obstacle::item_id`] of its copper.
+    pub id: String,
+    /// Any text. It comes back in [`MovementEdit::fingerprint`](super::MovementEdit::fingerprint), to check that
+    /// the item is still the one that was planned.
+    pub fingerprint: String,
+    /// Net name.
+    pub net: String,
+    /// Where it is now.
+    #[serde(flatten)]
+    pub geometry: MovementGeometry,
+}
+
+/// The present shape of a [`MovementItem`].
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MovementGeometry {
+    /// A straight track.
+    Track {
+        /// Layer name.
+        layer: String,
+        /// One end.
+        start: Point,
+        /// The other end.
+        end: Point,
+        /// Width.
+        width_nm: i64,
+    },
+    /// A via.
+    Via {
+        /// Centre.
+        at: Point,
+        /// Layers it has copper on.
+        layers: Vec<String>,
+        /// Copper diameter.
+        diameter_nm: i64,
+        /// Hole diameter.
+        drill_nm: i64,
+    },
+}
+
+/// The end of an existing track. A new track of the net must not leave it at a right angle.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CornerGuard {
+    /// Net name.
+    pub net: String,
+    /// Layer name.
+    pub layer: String,
+    /// The end point.
+    pub at: Point,
+    /// From the end point into the existing track.
+    pub direction: Point,
+}
+
+/// A hole in the board.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Drill {
+    /// Centre.
+    pub at: Point,
+    /// Diameter. For a slot, the diameter of a circle around it.
+    pub diameter_nm: i64,
+    /// Net name, empty for none.
+    #[serde(default)]
+    pub net: String,
+    /// The hole is plated and joins all copper layers, so a route may change layer there.
+    #[serde(default)]
+    pub reusable: bool,
+    /// The [`Obstacle::item_id`] of its copper, when that can move.
+    #[serde(default)]
+    pub item_id: Option<String>,
+}
+
+/// An area on one layer that new copper of other nets keeps away from.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Obstacle {
+    /// Layer name.
+    pub layer: String,
+    /// Your name for the item, at most 128 bytes. It comes back in [`Blocker`](super::Blocker).
+    #[serde(default)]
+    pub item_id: Option<String>,
+    /// Net name. Copper of the same net can touch it. Empty: no net can.
+    #[serde(default)]
+    pub net: String,
+    /// The copper, or a slightly larger area.
+    pub polygon: Polygon,
+    /// Clearance this item asks for. The larger of this and the net's own holds.
+    #[serde(default)]
+    pub clearance_nm: i64,
+    /// A pour that is filled again after routing, so it is no obstacle.
+    #[serde(default)]
+    pub zone: bool,
+    /// Set for a pad: its name, at most 128 bytes, as in [`Terminal::pad_id`].
+    #[serde(default)]
+    pub pad_id: Option<String>,
+    /// The part of a pad where a track may end. Empty: unknown.
+    #[serde(default)]
+    pub pad_contact: Option<Polygon>,
+    /// Exact shape, when the item is a straight track.
+    #[serde(default)]
+    pub straight_track: Option<StraightTrack>,
+}
+
+impl Obstacle {
+    pub(crate) fn contact_polygon(&self) -> Option<&[Point]> {
+        self.pad_id.as_ref()?;
+        let points = self.pad_contact.as_deref()?;
+        (!points.is_empty()).then_some(points)
+    }
+}
+
+/// The centre line and width of a straight track.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct StraightTrack {
+    /// One end.
+    pub start: Point,
+    /// The other end.
+    pub end: Point,
+    /// Width.
+    pub width_nm: i64,
+}
+
+/// A net to route.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Net {
+    /// Unique name.
+    pub name: String,
+    /// When it is routed.
+    pub pass: Pass,
+    /// Track width.
+    pub width_nm: i64,
+    /// Clearance to other nets.
+    pub clearance_nm: i64,
+    /// Copper diameter of new vias.
+    pub via_diameter_nm: i64,
+    /// Hole diameter of new vias.
+    pub via_drill_nm: i64,
+    /// Layers for its tracks. `None`: all [`Request::routing_layers`].
+    #[serde(default)]
+    pub allowed_layers: Option<Vec<String>>,
+    /// The islands to join. The terminals of one group are already connected with each other.
+    pub groups: Vec<Vec<Terminal>>,
+    /// Supply pins to connect to their capacitor first.
+    #[serde(default)]
+    pub decoupling: Vec<Decoupling>,
+}
+
+/// A supply pin and its capacitor: they are joined on their own layer, then fed from the rail.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Decoupling {
+    /// Any name that is unique in the net.
+    pub id: String,
+    /// Pad of the supply pin.
+    pub ic_pad_id: String,
+    /// Pad of the capacitor.
+    pub capacitor_pad_id: String,
+}
+
+/// A place where a route may start or end.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Terminal {
+    /// X position.
+    pub x_nm: i64,
+    /// Y position.
+    pub y_nm: i64,
+    /// Layers with copper there.
+    pub layers: Vec<String>,
+    /// Only a via or a plated hole can reach it, such as a point of an inner plane.
+    #[serde(default)]
+    pub via_only: bool,
+    /// The [`Obstacle::pad_id`] of its pad.
+    #[serde(default)]
+    pub pad_id: Option<String>,
+    /// Long axis of the pad. A track leaves along it when it can.
+    #[serde(default)]
+    pub breakout_axis: Option<Point>,
+    /// How to get away from a pad of a dense package.
+    #[serde(default)]
+    pub fanout: Option<Fanout>,
+}
+
+impl Terminal {
+    pub(crate) fn position(&self) -> Point {
+        [self.x_nm, self.y_nm]
+    }
+}
+
+/// The way out of a package.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fanout {
+    /// A pad at the edge of the package.
+    Peripheral {
+        /// Outward, at most 3 mm long.
+        direction: Point,
+    },
+    /// A pad inside a grid of balls.
+    BgaInterior {
+        /// From the ball to the four gaps around it, where a via fits. At most 3 mm each.
+        offsets: [Point; 4],
+    },
+}
+
+impl Fanout {
+    pub(crate) fn valid(self) -> bool {
+        let valid_offset = |offset: Point| {
+            offset != [0, 0] && offset.into_iter().all(|n| n.unsigned_abs() <= 3_000_000)
+        };
+        match self {
+            Self::Peripheral { direction } => valid_offset(direction),
+            Self::BgaInterior { offsets } => offsets.into_iter().all(valid_offset),
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "autorouter-cli"
+description = "The router as a program that reads and writes JSON"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "pcb-autorouter"
+path = "src/main.rs"
+
+[features]
+# Search on a GPU with wgpu.
+gpu = ["pcb-autorouter/gpu"]
+
+[dependencies]
+pcb-autorouter = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

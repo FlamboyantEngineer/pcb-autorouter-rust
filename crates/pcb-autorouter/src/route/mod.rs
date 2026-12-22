@@ -1,0 +1,2049 @@
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use crate::clock::Instant;
+use crate::error::Error;
+use crate::geometry::{Bounds, Geometry, cross, drills_separate, track_segment_legal};
+use crate::gpu::{Gpu, GpuOptions, WindowResult};
+use crate::grid::{Grid, grid_extent};
+use crate::protocol::{
+    AttemptProfile, Backend, DecouplingResult, Metrics, MovementEdit, Net, NetOutcome, NetProfile,
+    OptimizationMetrics, PadBreakout, Pass, Point, QualityRoute, Reply, Request, Ripup, Terminal,
+    Track, Unresolved, VERSION, Via, WindowProfile,
+};
+use crate::router::CancelToken;
+use crate::search::{Anchor, Frontier, Path, Search, anchors};
+
+const BATCH_NETS: usize = 32;
+const BATCH_NODES: usize = 120_000;
+const SEARCH_REACH: [i64; 3] = [8, 24, 64];
+const POWER_WINDOW_LIMIT: usize = 320;
+const POWER_NODE_LIMIT: usize = 4_000_000;
+const POWER_TIME_LIMIT: Duration = Duration::from_secs(60);
+const PROFILE_NETS: usize = 12;
+const PROFILE_ATTEMPTS: usize = 4;
+const PROFILE_WINDOWS: usize = 2;
+const MOVEMENT_JOB_LIMIT: usize = 16;
+const SIGNAL_NODE_LIMIT: usize = 20_000_000;
+const SIGNAL_WINDOW_LIMIT: usize = 512;
+const SIGNAL_TIME_LIMIT: Duration = Duration::from_secs(90);
+const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
+mod circuit;
+mod corridor;
+mod differential;
+mod planner;
+mod repair;
+
+#[derive(Clone, Default)]
+struct Copper {
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+    incomplete: bool,
+    decoupling: Vec<DecouplingResult>,
+    breakouts: Vec<PadBreakout>,
+    branches: Vec<repair::Branch>,
+    locked_recipe: bool,
+}
+
+struct BatchWindow<'a> {
+    index: usize,
+    net: &'a Net,
+    layers: Vec<usize>,
+    range: Bounds,
+    start: Vec<&'a Terminal>,
+    end: Vec<&'a Terminal>,
+}
+
+struct BatchGrid {
+    grid: Grid,
+    sources: Vec<Anchor>,
+    targets: Vec<Anchor>,
+    prepare_us: u128,
+}
+
+pub(crate) struct Job {
+    gpu: Option<Arc<Gpu>>,
+    metrics: Metrics,
+    profiles: Vec<NetProfile>,
+    attempt: AttemptProfile,
+    displaced: Copper,
+    evidence: Vec<planner::Evidence>,
+    corridor_demand: corridor::Demand,
+    failed_repairs: HashSet<(u64, usize, Vec<repair::Displacement>)>,
+    repaired_pairs: HashSet<(usize, usize)>,
+    overlay_revision: usize,
+    cancel: CancelToken,
+    #[cfg(test)]
+    simulate_batches: bool,
+}
+
+impl Job {
+    #[cfg(test)]
+    pub(crate) fn new(backend: Backend) -> Result<Self, Error> {
+        // The adapter that this names, such as `llvmpipe` for Mesa on the CPU.
+        let options = GpuOptions {
+            adapter: std::env::var("PCB_AUTOROUTER_GPU_ADAPTER").ok(),
+            ..GpuOptions::default()
+        };
+        Self::start(backend, None, &options, CancelToken::default())
+    }
+
+    pub(crate) fn start(
+        backend: Backend,
+        cached: Option<Arc<Gpu>>,
+        options: &GpuOptions,
+        cancel: CancelToken,
+    ) -> Result<Self, Error> {
+        let selection_reason = match backend {
+            Backend::Auto => {
+                "CPU selected because no supported board class has met the GPU speedup threshold"
+            }
+            Backend::Cpu => "CPU explicitly requested",
+            Backend::Gpu => "hardware GPU explicitly requested",
+        };
+        let init_started = Instant::now();
+        let gpu_device_reused = backend == Backend::Gpu && cached.is_some();
+        let gpu = match (backend, cached) {
+            (Backend::Gpu, Some(gpu)) => Some(gpu),
+            (Backend::Gpu, None) => Some(Arc::new(
+                catch_unwind(AssertUnwindSafe(|| Gpu::new(options)))
+                    .map_err(|_| Error::Gpu("hardware GPU initialization panicked".to_owned()))??,
+            )),
+            _ => None,
+        };
+        let metrics = Metrics {
+            adapter: gpu.as_ref().map(|gpu| gpu.name.clone()),
+            gpu_api: gpu.as_ref().map(|gpu| gpu.api.clone()),
+            gpu_init_ms: if gpu.is_some() && !gpu_device_reused {
+                init_started.elapsed().as_millis()
+            } else {
+                0
+            },
+            gpu_device_reused,
+            gpu_grid_reuse: gpu.is_some() && options.reuse_grids,
+            selection_reason,
+            ..Metrics::default()
+        };
+        Ok(Self {
+            gpu,
+            metrics,
+            profiles: Vec::new(),
+            attempt: AttemptProfile::default(),
+            displaced: Copper::default(),
+            evidence: Vec::new(),
+            corridor_demand: corridor::Demand::default(),
+            failed_repairs: HashSet::new(),
+            repaired_pairs: HashSet::new(),
+            overlay_revision: 0,
+            cancel,
+            #[cfg(test)]
+            simulate_batches: false,
+        })
+    }
+
+    pub(crate) fn gpu_context(&self) -> Option<Arc<Gpu>> {
+        self.gpu.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_simulated_batches(mut self) -> Self {
+        self.simulate_batches = true;
+        self
+    }
+
+    fn batches_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.simulate_batches {
+            return true;
+        }
+        self.gpu.is_some()
+    }
+
+    fn skip_window(&mut self, elapsed_us: u128) {
+        self.attempt.windows_skipped += 1;
+        self.attempt.grid_prepare_us += elapsed_us;
+    }
+
+    fn add_window_profile(
+        attempt: &mut AttemptProfile,
+        grid: &Grid,
+        prepare_us: u128,
+        search_us: Option<u128>,
+    ) {
+        attempt.slowest_windows.push(WindowProfile {
+            window: attempt.windows_built,
+            columns: grid.width,
+            rows: grid.height,
+            layers: grid.layers.len(),
+            grid_prepare_us: prepare_us,
+            search_us,
+        });
+        attempt.slowest_windows.sort_by_key(|row| {
+            (
+                Reverse(row.grid_prepare_us + row.search_us.unwrap_or(0)),
+                row.window,
+            )
+        });
+        attempt.slowest_windows.truncate(PROFILE_WINDOWS);
+    }
+
+    fn record_serial_window(&mut self, grid: &Grid, prepare_us: u128, search_us: Option<u128>) {
+        let attempt = &mut self.attempt;
+        let nodes = grid.edges.len();
+        attempt.grid_prepare_us += prepare_us;
+        attempt.windows_built += 1;
+        attempt.grid_nodes += nodes;
+        attempt.peak_window_nodes = attempt.peak_window_nodes.max(nodes);
+        attempt.windows_searched += usize::from(search_us.is_some());
+        attempt.search_us += search_us.unwrap_or(0);
+        Self::add_window_profile(attempt, grid, prepare_us, search_us);
+    }
+
+    fn record_attempt(&mut self, index: usize, mut attempt: AttemptProfile) {
+        self.metrics.windows_built += attempt.windows_built;
+        self.metrics.windows_skipped += attempt.windows_skipped;
+        self.metrics.windows_searched += attempt.windows_searched;
+        self.metrics.grid_nodes += attempt.grid_nodes;
+        self.metrics.gpu_limited_windows += attempt.gpu_limited_windows;
+        let net = &mut self.profiles[index];
+        net.attempt_count += 1;
+        attempt.attempt = net.attempt_count;
+        net.windows_built += attempt.windows_built;
+        net.windows_skipped += attempt.windows_skipped;
+        net.windows_searched += attempt.windows_searched;
+        net.grid_nodes += attempt.grid_nodes;
+        net.grid_prepare_us += attempt.grid_prepare_us;
+        net.search_us += attempt.search_us;
+        net.elapsed_us += attempt.elapsed_us;
+        net.slowest_attempts.push(attempt);
+        net.slowest_attempts
+            .sort_by_key(|row| (Reverse(row.elapsed_us), row.attempt));
+        net.slowest_attempts.truncate(PROFILE_ATTEMPTS);
+    }
+
+    fn candidates(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        remaining: &[usize],
+        routes: &[Option<Copper>],
+    ) -> Result<Vec<Option<Copper>>, Error> {
+        if !self.batches_enabled() || remaining.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let pass = request.nets[remaining[0]].pass;
+        let mut windows = Vec::new();
+        let mut total_nodes = 0;
+        for &index in remaining.iter().take(BATCH_NETS) {
+            let net = &request.nets[index];
+            if net.pass != pass
+                || net.groups.len() != 2
+                || !net.decoupling.is_empty()
+                || net.groups.iter().any(|group| group.len() > 4)
+            {
+                break;
+            }
+            let layers = routing_layers(request, net);
+            if layers.is_empty() {
+                break;
+            }
+            let a = first_group(&net.groups);
+            let (range, start, end) = route_window(
+                &net.groups[a],
+                &net.groups[1 - a],
+                request.grid_nm * SEARCH_REACH[0],
+            );
+            let Some(nodes) = Grid::window_nodes(
+                bounds,
+                range,
+                request.grid_nm,
+                layers.len(),
+                request.grid_origin_nm,
+            ) else {
+                break;
+            };
+            if total_nodes + nodes > BATCH_NODES {
+                break;
+            }
+            total_nodes += nodes;
+            windows.push(BatchWindow {
+                index,
+                net,
+                layers,
+                range,
+                start,
+                end,
+            });
+        }
+        if windows.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let geometry = accepted_geometry(request, routes);
+        let worker_count = thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(4)
+            .min(windows.len());
+        let prepare = |window: &BatchWindow<'_>| {
+            let started = Instant::now();
+            let grid = Grid::build(
+                bounds,
+                window.range,
+                request.grid_nm,
+                &window.layers,
+                &geometry,
+                window.net,
+            )
+            .expect("batch window size was checked against the same bounds");
+            let sources = anchors(request, &geometry, window.net, &grid, &window.start);
+            let targets = anchors(request, &geometry, window.net, &grid, &window.end);
+            BatchGrid {
+                grid,
+                sources,
+                targets,
+                prepare_us: started.elapsed().as_micros(),
+            }
+        };
+        let preparation = Instant::now();
+        let mut grids = if worker_count == 1 || total_nodes < 8_000 {
+            windows.iter().map(prepare).collect::<Vec<_>>()
+        } else {
+            thread::scope(|scope| {
+                let pending = windows
+                    .chunks(windows.len().div_ceil(worker_count))
+                    .map(|chunk| scope.spawn(move || chunk.iter().map(prepare).collect::<Vec<_>>()))
+                    .collect::<Vec<_>>();
+                let mut grids = Vec::with_capacity(windows.len());
+                for worker in pending {
+                    grids.extend(worker.join().map_err(|_| {
+                        Error::Gpu("hardware GPU routing grid preparation panicked".to_owned())
+                    })?);
+                }
+                Ok::<_, Error>(grids)
+            })?
+        };
+        let mut prepare_times = Vec::with_capacity(grids.len());
+        let searches: Vec<_> = grids
+            .iter_mut()
+            .map(|item| {
+                let started = Instant::now();
+                let search = Search::new(
+                    &item.grid,
+                    std::mem::take(&mut item.sources),
+                    std::mem::take(&mut item.targets),
+                );
+                prepare_times.push(item.prepare_us + started.elapsed().as_micros());
+                search
+            })
+            .collect();
+        self.metrics.grid_prepare_us += preparation.elapsed().as_micros();
+        let search_started = Instant::now();
+        let (paths, dispatches) = if let Some(gpu) = &self.gpu {
+            catch_unwind(AssertUnwindSafe(|| gpu.search_batch(&searches)))
+                .map_err(|_| Error::Gpu("hardware GPU batch routing panicked".to_owned()))??
+        } else {
+            (
+                searches
+                    .iter()
+                    .map(|search| WindowResult {
+                        path: search.cpu().0,
+                        limited: false,
+                    })
+                    .collect(),
+                0,
+            )
+        };
+        self.metrics.search_us += search_started.elapsed().as_micros();
+        if paths.len() != windows.len() {
+            return Err(Error::Gpu(
+                "hardware GPU batch returned the wrong number of paths".to_owned(),
+            ));
+        }
+        self.metrics.gpu_dispatches += dispatches;
+        self.metrics.gpu_batches += 1;
+        self.metrics.gpu_batch_searches += windows.len();
+        self.metrics.connection_attempts += windows.len();
+        self.metrics.gpu_max_batch_size = self.metrics.gpu_max_batch_size.max(windows.len());
+        for (((window, prepare_us), search), result) in
+            windows.iter().zip(prepare_times).zip(&searches).zip(&paths)
+        {
+            let nodes = search.grid.edges.len();
+            let mut attempt = AttemptProfile {
+                mode: "gpu_batch",
+                windows_built: 1,
+                windows_searched: usize::from(!search.is_empty()),
+                gpu_limited_windows: usize::from(result.limited),
+                grid_nodes: nodes,
+                peak_window_nodes: nodes,
+                grid_prepare_us: prepare_us,
+                elapsed_us: prepare_us,
+                ..AttemptProfile::default()
+            };
+            Self::add_window_profile(&mut attempt, search.grid, prepare_us, None);
+            self.record_attempt(window.index, attempt);
+        }
+        Ok(paths
+            .into_iter()
+            .zip(windows)
+            .zip(&grids)
+            .map(|((path, window), grid)| {
+                path.path.and_then(|path| {
+                    let mut copper = Copper::default();
+                    emit_path(request, window.net, &grid.grid, path, &mut copper);
+                    (copper_clear(request, window.net, &geometry, &copper)
+                        && new_drills_clear(request, &copper.vias))
+                    .then_some(copper)
+                })
+            })
+            .collect())
+    }
+
+    fn find(&mut self, search: &Search<'_>, prepare_us: u128) -> Result<Option<Path>, Error> {
+        self.find_window(search, prepare_us, false)
+            .map(|(path, _)| path)
+    }
+
+    fn price_fine_grid(&mut self, request: &Request, net: &Net, grid: &mut Grid) {
+        if self.gpu.is_none() && grid.price_refill_risks(request, net) {
+            self.metrics.refill_risk_fine_windows += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the window, the rules and the grid to reuse
+    fn prepare_serial_grid(
+        &mut self,
+        bounds: Bounds,
+        range: Bounds,
+        pitch: i64,
+        layers: &[usize],
+        geometry: &Geometry<'_>,
+        net: &Net,
+        previous: Option<&Grid>,
+    ) -> Option<Grid> {
+        if !self.metrics.gpu_grid_reuse {
+            return Grid::build(bounds, range, pitch, layers, geometry, net);
+        }
+        let (grid, reused) =
+            Grid::build_reusing(bounds, range, pitch, layers, geometry, net, previous)?;
+        self.metrics.gpu_grid_reuse_windows += usize::from(reused.tracks + reused.vias > 0);
+        self.metrics.gpu_grid_reused_track_edges += reused.tracks;
+        self.metrics.gpu_grid_reused_via_sites += reused.vias;
+        Some(grid)
+    }
+
+    fn find_window(
+        &mut self,
+        search: &Search<'_>,
+        prepare_us: u128,
+        inspect_frontier: bool,
+    ) -> Result<(Option<Path>, Vec<Frontier>), Error> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if search.is_empty() {
+            self.record_serial_window(search.grid, prepare_us, None);
+            return Ok((None, Vec::new()));
+        }
+        let started = Instant::now();
+        if let Some(gpu) = &self.gpu {
+            let (result, dispatches) = catch_unwind(AssertUnwindSafe(|| gpu.search(search)))
+                .map_err(|_| Error::Gpu("hardware GPU routing panicked".to_owned()))??;
+            self.metrics.gpu_dispatches += dispatches;
+            let elapsed_us = started.elapsed().as_micros();
+            self.metrics.search_us += elapsed_us;
+            self.record_serial_window(search.grid, prepare_us, Some(elapsed_us));
+            self.attempt.gpu_limited_windows += usize::from(result.limited);
+            let frontier = if inspect_frontier && result.path.is_none() {
+                let started = Instant::now();
+                let (_, expanded, frontier) = search.cpu_search(true, GPU_DIAGNOSTIC_EXPANSIONS);
+                self.metrics.diagnostic_cpu_expanded += expanded;
+                self.metrics.diagnostic_us += started.elapsed().as_micros();
+                frontier
+            } else {
+                Vec::new()
+            };
+            return Ok((result.path, frontier));
+        }
+        let (path, expanded, frontier) = search.cpu_search(inspect_frontier, u64::MAX);
+        self.metrics.cpu_expanded += expanded;
+        let elapsed_us = started.elapsed().as_micros();
+        self.metrics.search_us += elapsed_us;
+        self.record_serial_window(search.grid, prepare_us, Some(elapsed_us));
+        Ok((path, frontier))
+    }
+
+    pub(crate) fn route(
+        mut self,
+        request: &Request,
+        progress: &mut dyn FnMut(&str, Pass),
+    ) -> Result<Reply, Error> {
+        let started = Instant::now();
+        let bounds = Bounds::polygon(&request.outline);
+        self.metrics.refill_risk_sites = request.refill_risks.len();
+        self.metrics.refill_risk_deferred_to_gpu_validation =
+            self.gpu.is_some() && !request.refill_risks.is_empty();
+        let mut order = planner::order(request, &mut self.metrics);
+        let demand_started = Instant::now();
+        self.corridor_demand = corridor::batch_demand(request);
+        self.metrics.estimated_corridor_tiles = self.corridor_demand.len();
+        self.metrics.corridor_planning_us += demand_started.elapsed().as_micros();
+        self.evidence = order.iter().map(|_| planner::Evidence::default()).collect();
+        self.profiles = request
+            .nets
+            .iter()
+            .map(|net| NetProfile {
+                net: net.name.clone(),
+                ..NetProfile::default()
+            })
+            .collect();
+        let mut routes: Vec<Option<Copper>> = order.iter().map(|_| None).collect();
+        let mut unresolved: Vec<Option<String>> = order.iter().map(|_| None).collect();
+        let mut pair_for_net = vec![None; request.nets.len()];
+        let mut pair_members = Vec::new();
+        for (pair_index, pair) in request.differential_pairs.iter().enumerate() {
+            let members = [&pair.positive_net, &pair.negative_net].map(|name| {
+                request
+                    .nets
+                    .iter()
+                    .position(|net| net.name == *name)
+                    .expect("validated differential pair member")
+            });
+            for member in members {
+                pair_for_net[member] = Some(pair_index);
+            }
+            pair_members.push(members);
+        }
+        if !pair_members.is_empty() {
+            order.sort_by_key(|&index| {
+                let pass = request.nets[index].pass;
+                (pass, pass != Pass::Power && pair_for_net[index].is_none())
+            });
+        }
+        let mut pair_results = Vec::new();
+        let mut pair_attempted = vec![false; pair_members.len()];
+        let mut movement = None;
+        let mut moves = Vec::new();
+        let mut remaining = order.as_slice();
+        while let Some(&next) = remaining.first() {
+            if let Some(pair_index) = pair_for_net[next] {
+                remaining = &remaining[1..];
+                if pair_attempted[pair_index] {
+                    continue;
+                }
+                pair_attempted[pair_index] = true;
+                let pair = &request.differential_pairs[pair_index];
+                let members = pair_members[pair_index];
+                let (result, copper) = differential::route(
+                    movement.as_ref().unwrap_or(request),
+                    pair,
+                    members,
+                    &routes,
+                );
+                for member in members {
+                    self.metrics.passes.record(request.nets[member].pass);
+                    self.metrics.net_attempts += 1;
+                    self.metrics.connection_attempts += 1;
+                    unresolved[member] =
+                        result.reason.map(|reason| format!("{}: {reason}", pair.id));
+                }
+                if let Some([positive, negative]) = copper {
+                    routes[members[0]] = Some(positive);
+                    routes[members[1]] = Some(negative);
+                }
+                pair_results.push(result);
+                continue;
+            }
+            let batch_limit = remaining
+                .iter()
+                .take(BATCH_NETS)
+                .position(|&index| pair_for_net[index].is_some())
+                .unwrap_or(remaining.len().min(BATCH_NETS));
+            let mut candidates = self
+                .candidates(
+                    movement.as_ref().unwrap_or(request),
+                    bounds,
+                    &remaining[..batch_limit],
+                    &routes,
+                )?
+                .into_iter();
+            let count = candidates.len().max(1);
+            let mut geometry_changed = false;
+            for (offset, &index) in remaining[..count].iter().enumerate() {
+                let active = movement.as_ref().unwrap_or(request);
+                let net = &request.nets[index];
+                self.metrics.passes.record(net.pass);
+                progress(&net.name, net.pass);
+                if let Some(candidate) = candidates.next() {
+                    // No grid is shared across accepted candidates. Each candidate
+                    // was solved against the same starting copper, then verified
+                    // against the serially updated routes before it can be used.
+                    if let Some(copper) = candidate.filter(|copper| {
+                        !geometry_changed
+                            && peers_clear(active, net, &routes, &remaining[..offset], copper)
+                    }) {
+                        self.metrics.net_attempts += 1;
+                        self.metrics.gpu_batch_accepted += 1;
+                        routes[index] = Some(copper);
+                        continue;
+                    }
+                    self.metrics.gpu_batch_retries += 1;
+                }
+                let (copper, reason) = self.route_net(active, bounds, index, &routes)?;
+                if reason.is_some()
+                    && !power_forest(net)
+                    && net.decoupling.is_empty()
+                    && self.reroute(active, bounds, index, &mut routes)?
+                {
+                    geometry_changed = true;
+                } else {
+                    if reason.is_some()
+                        && request.movement.is_some()
+                        && let Some(candidate) =
+                            self.try_movement(request, bounds, index, &mut routes, &moves)?
+                    {
+                        movement = Some(candidate.request);
+                        moves = candidate.moves;
+                        geometry_changed = true;
+                        continue;
+                    }
+                    unresolved[index] = reason;
+                    routes[index] = (!copper.incomplete
+                        || !copper.tracks.is_empty()
+                        || !copper.vias.is_empty()
+                        || !copper.decoupling.is_empty())
+                    .then_some(copper);
+                }
+            }
+            remaining = &remaining[count..];
+        }
+        // A later accepted reroute can free a corridor an earlier failed net needed.
+        if self.metrics.ripups > 0 || !moves.is_empty() {
+            for &index in &order {
+                if unresolved[index].is_some()
+                    && pair_for_net[index].is_none()
+                    && !power_forest(&request.nets[index])
+                    && request.nets[index].decoupling.is_empty()
+                    && self.reroute(
+                        movement.as_ref().unwrap_or(request),
+                        bounds,
+                        index,
+                        &mut routes,
+                    )?
+                {
+                    unresolved[index] = None;
+                }
+            }
+        }
+        if !moves.is_empty() {
+            let cleanup = crate::shove::cleanup_candidates(request, &moves)
+                .take(4)
+                .find(|candidate| {
+                    movement_clear(&candidate.request, &routes, &moves, &candidate.moves)
+                });
+            if let Some(candidate) = cleanup {
+                moves = candidate.moves;
+            }
+        }
+        let backend = if self.gpu.is_some() { "gpu" } else { "cpu" };
+        self.metrics.profiled_net_count = self.profiles.len();
+        self.profiles.sort_by(|a, b| {
+            b.elapsed_us
+                .cmp(&a.elapsed_us)
+                .then_with(|| a.net.cmp(&b.net))
+        });
+        self.profiles.truncate(PROFILE_NETS);
+        self.metrics.slowest_nets = self.profiles;
+        let quality_routes = if request.optimize {
+            let (alternatives, metrics) = optimize_routes(
+                request,
+                &order,
+                &routes,
+                moves.is_empty() && unresolved.iter().all(Option::is_none),
+            );
+            self.metrics.optimization = Some(metrics);
+            alternatives
+        } else {
+            Vec::new()
+        };
+        let mut reply = Reply {
+            version: VERSION,
+            backend,
+            tracks: Vec::new(),
+            vias: Vec::new(),
+            unresolved: Vec::new(),
+            displaced_tracks: self.displaced.tracks,
+            displaced_vias: self.displaced.vias,
+            decoupling: Vec::new(),
+            pad_breakouts: Vec::new(),
+            differential_pairs: pair_results,
+            moves,
+            quality_routes,
+            movement_version: request.movement.as_ref().map(|scope| scope.version),
+            metrics: self.metrics,
+        };
+        for index in order {
+            let net = &request.nets[index];
+            let required = net.groups.len().saturating_sub(1);
+            let complete = unresolved[index].is_none();
+            let proposed = if complete {
+                required
+            } else {
+                routes[index]
+                    .as_ref()
+                    .map_or(0, |route| route.branches.len().min(required))
+            };
+            reply.metrics.partial_nets += usize::from(!complete && proposed > 0);
+            reply.metrics.net_outcomes.push(NetOutcome {
+                net: net.name.clone(),
+                required_group_links: required,
+                proposed_group_links: proposed,
+                complete,
+            });
+            if let Some(mut copper) = routes[index].take() {
+                reply.metrics.routed_nets += usize::from(!copper.incomplete);
+                reply.tracks.append(&mut copper.tracks);
+                reply.vias.append(&mut copper.vias);
+                reply.decoupling.append(&mut copper.decoupling);
+                reply.pad_breakouts.append(&mut copper.breakouts);
+            }
+            if let Some(reason) = unresolved[index].take() {
+                reply.unresolved.push(Unresolved {
+                    net: net.name.clone(),
+                    reason,
+                    failure: if pair_for_net[index].is_some() {
+                        "differential_pair"
+                    } else {
+                        self.evidence[index].kind()
+                    },
+                    blockers: self.evidence[index].blockers(request),
+                });
+            }
+        }
+        reply.metrics.elapsed_ms = started.elapsed().as_millis();
+        Ok(reply)
+    }
+
+    fn try_movement(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &mut [Option<Copper>],
+        moves: &[MovementEdit],
+    ) -> Result<Option<crate::shove::Candidate>, Error> {
+        let items: Vec<_> = self.evidence[index]
+            .blockers(request)
+            .into_iter()
+            .filter_map(|blocker| blocker.item_id)
+            .collect();
+        let net = &request.nets[index];
+        for candidate in crate::shove::candidates(request, net, moves, &items).take(8) {
+            if self.metrics.movement_attempts >= MOVEMENT_JOB_LIMIT {
+                break;
+            }
+            if !movement_clear(&candidate.request, routes, moves, &candidate.moves) {
+                continue;
+            }
+            self.metrics.movement_attempts += 1;
+            let demand = self.corridor_demand.clone();
+            let evidence = self.evidence[index].clone();
+            let (copper, reason) = self.route_net(&candidate.request, bounds, index, routes)?;
+            if reason.is_none() {
+                routes[index] = Some(copper);
+                self.overlay_revision += 1;
+                return Ok(Some(candidate));
+            }
+            self.corridor_demand = demand;
+            self.evidence[index] = evidence;
+        }
+        Ok(None)
+    }
+
+    fn reroute(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &mut [Option<Copper>],
+    ) -> Result<bool, Error> {
+        let net = &request.nets[index];
+        if net.groups.len() < 2 || self.metrics.ripup_attempts >= request.max_ripups {
+            return Ok(false);
+        }
+        let mut positions = net.groups.iter().flatten().map(Terminal::position);
+        let Some(first) = positions.next() else {
+            return Ok(false);
+        };
+        let mut focus = Bounds::between(first, first);
+        for point in positions {
+            focus.min = [focus.min[0].min(point[0]), focus.min[1].min(point[1])];
+            focus.max = [focus.max[0].max(point[0]), focus.max[1].max(point[1])];
+        }
+        let mut candidates = self.repair_candidates(request, routes, index, focus);
+        candidates.truncate(3);
+        let mut trials: Vec<_> = candidates
+            .iter()
+            .map(|&(_, _, other)| vec![other])
+            .collect();
+        if candidates.len() > 1 {
+            let (_, _, first) = candidates[0];
+            let (_, _, second) = candidates[1];
+            trials.insert(2, vec![first, second]);
+            if candidates.len() == 3 {
+                trials.push(vec![first, candidates[2].2]);
+                trials.push(vec![second, candidates[2].2]);
+            }
+            // Reserve a trial for joint blockers when the configured budget
+            // cannot fit both singleton attempts before the pair.
+            if request.max_ripups - self.metrics.ripup_attempts == 2 {
+                trials.swap(1, 2);
+            }
+        }
+        let previous_partial = routes[index].take();
+        let revision = local_revision(
+            routes,
+            focus.grow(request.grid_nm * 64),
+            self.overlay_revision,
+        );
+        let mut trials = VecDeque::from(trials);
+        while let Some(mut blockers) = trials.pop_front() {
+            if self.metrics.ripup_attempts >= request.max_ripups {
+                break;
+            }
+            blockers.sort_unstable();
+            let signature = (revision, index, blockers.clone());
+            let exchange = |other: usize| (index.min(other), index.max(other));
+            if self.failed_repairs.contains(&signature)
+                || blockers
+                    .iter()
+                    .any(|other| self.repaired_pairs.contains(&exchange(other.net)))
+            {
+                self.metrics.repeated_ripups_skipped += 1;
+                continue;
+            }
+            self.metrics.ripup_attempts += 1;
+            self.metrics.pair_ripup_attempts += usize::from(blockers.len() == 2);
+            let saved_demand = self.corridor_demand.clone();
+            let initial_evidence = std::mem::take(&mut self.evidence[index]);
+            let blocked_evidence: Vec<_> = blockers
+                .iter()
+                .map(|other| (other.net, std::mem::take(&mut self.evidence[other.net])))
+                .collect();
+            let prior: Vec<_> = blockers
+                .iter()
+                .map(|&other| {
+                    let original = routes[other.net]
+                        .take()
+                        .expect("selected provisional route");
+                    let removed = if let Some(branch) = other.branch {
+                        let (retained, removed) = original.separate_branch(branch);
+                        routes[other.net] = Some(retained);
+                        self.metrics.branch_ripup_attempts += 1;
+                        removed
+                    } else {
+                        original.clone()
+                    };
+                    (other, original, removed)
+                })
+                .collect();
+            let result = self.try_repair(request, bounds, index, routes, &prior);
+            if matches!(result, Ok(true)) {
+                for (other, original, previous) in prior {
+                    let replacement = routes[other.net].as_ref().expect("reconnected branch");
+                    let retained_tracks = original.tracks.len() - previous.tracks.len();
+                    let retained_vias = original.vias.len() - previous.vias.len();
+                    self.metrics.ripup_history.push(Ripup {
+                        triggered_by: net.name.clone(),
+                        displaced_net: request.nets[other.net].name.clone(),
+                        previous_tracks: previous.tracks.len(),
+                        previous_vias: previous.vias.len(),
+                        replacement_tracks: replacement.tracks.len() - retained_tracks,
+                        replacement_vias: replacement.vias.len() - retained_vias,
+                    });
+                    self.record_displaced(previous);
+                    self.repaired_pairs.insert(exchange(other.net));
+                }
+                self.metrics.ripups += 1;
+                return Ok(true);
+            }
+            let needs_target = routes[index].is_none();
+            self.corridor_demand = saved_demand;
+            self.failed_repairs.insert(signature);
+            routes[index] = None;
+            for (other, previous, _) in prior {
+                routes[other.net] = Some(previous);
+            }
+            // A nearby second blocker can be completely hidden behind the
+            // first. Prefer the frontier after that first branch was lifted.
+            if needs_target
+                && blockers.len() == 1
+                && let Some((_, _, second)) = self
+                    .repair_candidates(request, routes, index, focus)
+                    .into_iter()
+                    .find(|row| row.2.net != blockers[0].net && row.0.0 > 0)
+            {
+                trials.push_front(vec![blockers[0], second]);
+            }
+            self.evidence[index] = initial_evidence;
+            for (other, evidence) in blocked_evidence {
+                self.evidence[other] = evidence;
+            }
+            if let Err(error) = result {
+                routes[index] = previous_partial;
+                return Err(error);
+            }
+        }
+        routes[index] = previous_partial;
+        Ok(false)
+    }
+
+    fn repair_candidates(
+        &self,
+        request: &Request,
+        routes: &[Option<Copper>],
+        index: usize,
+        focus: Bounds,
+    ) -> Vec<(Reverse<usize>, i64, repair::Displacement)> {
+        let net = &request.nets[index];
+        let distance = |geometry: Bounds| -> i64 {
+            (0..2)
+                .map(|axis| {
+                    (geometry.min[axis] - focus.max[axis])
+                        .max(focus.min[axis] - geometry.max[axis])
+                        .max(0)
+                })
+                .sum()
+        };
+        let ranked = self.evidence[index].ranked_provisional();
+        let mut candidates: Vec<_> = routes
+            .iter()
+            .enumerate()
+            .filter_map(|(other, route)| {
+                if other == index
+                    || request.nets[other].pass > net.pass
+                    || !request.nets[other].decoupling.is_empty()
+                    || request.protected_nets.contains(&request.nets[other].name)
+                {
+                    return None;
+                }
+                let route = route.as_ref()?;
+                if route.incomplete || route.locked_recipe {
+                    return None;
+                }
+                let nearest_geometry = |tracks: &[Track], vias: &[Via]| {
+                    tracks
+                        .iter()
+                        .map(|track| Bounds::between(track.start, track.end))
+                        .chain(vias.iter().map(|via| Bounds::between(via.at, via.at)))
+                        .map(distance)
+                        .min()
+                };
+                if request.nets[other].groups.len() > 2 {
+                    return route
+                        .branches
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(branch, row)| {
+                            let hits = self.evidence[index].branch_hits(
+                                request,
+                                &request.nets[other],
+                                route,
+                                row,
+                            );
+                            let distance = nearest_geometry(
+                                &route.tracks[row.tracks.clone()],
+                                &route.vias[row.vias.clone()],
+                            )?;
+                            (hits > 0).then_some((
+                                Reverse(hits),
+                                distance,
+                                repair::Displacement {
+                                    net: other,
+                                    branch: Some(branch),
+                                },
+                            ))
+                        })
+                        .min();
+                }
+                let distance = nearest_geometry(&route.tracks, &route.vias)?;
+                let hits = ranked
+                    .iter()
+                    .find_map(|&(name, hits)| (name == request.nets[other].name).then_some(hits))
+                    .unwrap_or_default();
+                (hits > 0 || distance <= request.grid_nm * 24).then_some((
+                    Reverse(hits),
+                    distance,
+                    repair::Displacement {
+                        net: other,
+                        branch: None,
+                    },
+                ))
+            })
+            .collect();
+        candidates.sort_by_key(|&(hits, distance, other)| {
+            (hits, distance, &request.nets[other.net].name)
+        });
+        candidates
+    }
+
+    fn try_repair(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        target: usize,
+        routes: &mut [Option<Copper>],
+        blockers: &[(repair::Displacement, Copper, Copper)],
+    ) -> Result<bool, Error> {
+        let (copper, reason) = self.route_net(request, bounds, target, routes)?;
+        if reason.is_some() {
+            return Ok(false);
+        }
+        routes[target] = Some(copper);
+        for (blocker, original, _) in blockers {
+            let net = &request.nets[blocker.net];
+            let groups = blocker
+                .branch
+                .map(|branch| original.branches[branch].groups);
+            let scoped = groups.map(|groups| Net {
+                groups: groups.map(|group| net.groups[group].clone()).into(),
+                ..net.clone()
+            });
+            let (mut copper, reason) =
+                self.route_net_for(request, bounds, blocker.net, routes, scoped.as_ref())?;
+            if reason.is_some() {
+                return Ok(false);
+            }
+            if let Some(groups) = groups {
+                let Some(branch) = copper.branches.last_mut() else {
+                    return Ok(false);
+                };
+                branch.groups = groups;
+                if !repair::all_groups_connected(request, net, &copper) {
+                    return Ok(false);
+                }
+            }
+            routes[blocker.net] = Some(copper);
+        }
+        Ok(true)
+    }
+
+    fn record_displaced(&mut self, previous: Copper) {
+        const GEOMETRY_LIMIT: usize = 512;
+        let remaining = GEOMETRY_LIMIT - self.displaced.tracks.len() - self.displaced.vias.len();
+        let tracks = previous.tracks.len().min(remaining);
+        let vias = previous.vias.len().min(remaining - tracks);
+        self.metrics.displaced_geometry_truncated |=
+            tracks != previous.tracks.len() || vias != previous.vias.len();
+        self.displaced
+            .tracks
+            .extend(previous.tracks.into_iter().take(tracks));
+        self.displaced
+            .vias
+            .extend(previous.vias.into_iter().take(vias));
+    }
+
+    fn route_net(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &[Option<Copper>],
+    ) -> Result<(Copper, Option<String>), Error> {
+        self.route_net_for(request, bounds, index, routes, None)
+    }
+
+    fn route_net_for(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &[Option<Copper>],
+        branch: Option<&Net>,
+    ) -> Result<(Copper, Option<String>), Error> {
+        let started = Instant::now();
+        let result = self.route_net_inner(request, bounds, index, routes, branch);
+        let mut attempt = std::mem::take(&mut self.attempt);
+        attempt.mode = if self.gpu.is_some() { "gpu" } else { "cpu" };
+        attempt.elapsed_us = started.elapsed().as_micros();
+        self.record_attempt(index, attempt);
+        result
+    }
+
+    fn route_net_inner(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &[Option<Copper>],
+        branch: Option<&Net>,
+    ) -> Result<(Copper, Option<String>), Error> {
+        let net = branch.unwrap_or(&request.nets[index]);
+        self.metrics.net_attempts += 1;
+        if net.groups.is_empty() {
+            return Ok(incomplete("no routable terminal groups"));
+        }
+        if net.groups.len() == 1 && net.decoupling.is_empty() {
+            return Ok((Copper::default(), None));
+        }
+        let layers = routing_layers(request, net);
+        if layers.is_empty() {
+            return Ok(incomplete("no permitted track layers"));
+        }
+        let mut geometry = accepted_geometry(request, routes);
+        let mut copper = branch
+            .and(routes[index].as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let circuit =
+            self.prepare_circuit(request, net, bounds, &layers, &mut geometry, &mut copper)?;
+        if circuit.is_some() {
+            let routed: Vec<_> = copper
+                .decoupling
+                .iter()
+                .filter(|pair| !pair.direct_tracks.is_empty())
+                .collect();
+            let tracks: Vec<_> = routed.iter().flat_map(|pair| &pair.direct_tracks).collect();
+            let pads = routed
+                .iter()
+                .flat_map(|pair| [pair.ic_pad_id.as_str(), pair.capacitor_pad_id.as_str()])
+                .collect();
+            geometry.protect_decoupling(&tracks, &pads);
+        }
+        let groups = circuit.as_deref().unwrap_or(&net.groups);
+        let circuit_unresolved = copper
+            .incomplete
+            .then(|| "a decoupling island could not reach the rail with one shared via".to_owned());
+        if groups.len() < 2 {
+            return Ok((copper, circuit_unresolved));
+        }
+        if power_forest(net) {
+            let (mut remaining, reason) =
+                self.route_power_forest(request, net, groups, bounds, &layers, &mut geometry)?;
+            copper.incomplete |= remaining.incomplete;
+            copper.tracks.append(&mut remaining.tracks);
+            copper.vias.append(&mut remaining.vias);
+            copper.breakouts.append(&mut remaining.breakouts);
+            if net.decoupling.is_empty() {
+                copper.branches = remaining.branches;
+            }
+            return Ok((copper, circuit_unresolved.or(reason)));
+        }
+        let required = groups.len() - 1;
+        let mut linked = 0;
+        let mut connected = vec![false; groups.len()];
+        let mut newly_connected = Some(first_group(groups));
+        let mut pairs = BinaryHeap::new();
+        let mut had_window = false;
+        let mut corridor_attempts = 0;
+        let started = Instant::now();
+        while linked < required {
+            if let Some(a) = newly_connected.take() {
+                connected[a] = true;
+                // Each pair enters the frontier once. Keep the established
+                // distance and group-index order, skipping targets linked since.
+                pairs.extend(
+                    (0..groups.len())
+                        .filter(|&b| !connected[b])
+                        .map(|b| Reverse((group_distance(&groups[a], &groups[b]), a, b))),
+                );
+            }
+            let next = std::iter::from_fn(|| pairs.pop()).find(|Reverse((_, _, b))| !connected[*b]);
+            let Some(Reverse((distance, a, b))) = next else {
+                let reason = if self.attempt.gpu_limited_windows > 0 {
+                    self.evidence[index].budget_limited = true;
+                    "GPU window budget exhausted before routing the net"
+                } else if self.evidence[index].kind() == "pad_exit" {
+                    "no clearance-safe pad exit to the routing grid using horizontal, vertical, or 45-degree segments"
+                } else if had_window {
+                    "no clearance-safe path found on the permitted layers within the bounded search"
+                } else {
+                    "no terminal pair fit the bounded routing window"
+                };
+                let reason = if linked > 0 {
+                    format!("{reason}; linked {linked} of {required} required group connections")
+                } else {
+                    reason.to_owned()
+                };
+                copper.incomplete = true;
+                return Ok((copper, circuit_unresolved.or(Some(reason))));
+            };
+            let original_sizes = copper.sizes();
+            'connection: for pad_fallback in [false, true] {
+                // A close but stranded track tip can exclude the original pads
+                // from every bounded window. Prefer the tips first, then try
+                // the original pads against the same copper and clearance rules.
+                let (source, target) = if pad_fallback {
+                    (pad_terminals(&groups[a]), pad_terminals(&groups[b]))
+                } else {
+                    (
+                        Cow::Borrowed(groups[a].as_slice()),
+                        Cow::Borrowed(groups[b].as_slice()),
+                    )
+                };
+                if pad_fallback
+                    && matches!((&source, &target), (Cow::Borrowed(_), Cow::Borrowed(_)))
+                {
+                    break;
+                }
+                let mut oversized = false;
+                let mut has_anchor_pair = false;
+                let mut built_window = false;
+                let distance = if pad_fallback {
+                    group_distance(&source, &target)
+                } else {
+                    distance
+                };
+                let long_connection = distance > request.grid_nm * 256;
+                let mut previous = None;
+                // Clearance masks remain valid for this pad pair until a
+                // path is accepted and adds copper to the geometry.
+                let mut previous_grid = None;
+                for reach in SEARCH_REACH {
+                    if self.attempt.grid_nodes >= SIGNAL_NODE_LIMIT
+                        || self.attempt.windows_built >= SIGNAL_WINDOW_LIMIT
+                        || started.elapsed() >= SIGNAL_TIME_LIMIT
+                    {
+                        self.evidence[index].budget_limited = true;
+                        copper.incomplete = true;
+                        let reason = format!(
+                            "signal routing search budget reached; linked {linked} of {required} required group connections"
+                        );
+                        return Ok((copper, Some(reason)));
+                    }
+                    let (range, start, end) =
+                        route_window(&source, &target, request.grid_nm * reach);
+                    let extent =
+                        grid_extent(bounds, range, request.grid_nm, request.grid_origin_nm);
+                    if previous.as_ref().is_some_and(
+                        |(old_extent, old_start, old_end): &(_, Vec<&Terminal>, Vec<&Terminal>)| {
+                            extent == *old_extent
+                                && same_terminals(old_start, &start)
+                                && same_terminals(old_end, &end)
+                        },
+                    ) {
+                        self.metrics.duplicate_windows_avoided += 1;
+                        continue;
+                    }
+                    previous = Some((extent, start.clone(), end.clone()));
+                    let preparation = Instant::now();
+                    let Some(mut grid) = self.prepare_serial_grid(
+                        bounds,
+                        range,
+                        request.grid_nm,
+                        &layers,
+                        &geometry,
+                        net,
+                        previous_grid.as_ref(),
+                    ) else {
+                        let elapsed_us = preparation.elapsed().as_micros();
+                        self.metrics.grid_prepare_us += elapsed_us;
+                        self.skip_window(elapsed_us);
+                        self.metrics.oversized_windows += 1;
+                        self.evidence[index].oversized += 1;
+                        oversized = true;
+                        continue;
+                    };
+                    had_window = true;
+                    built_window = true;
+                    self.price_fine_grid(request, net, &mut grid);
+                    let search = Search::new(
+                        &grid,
+                        anchors(request, &geometry, net, &grid, &start),
+                        anchors(request, &geometry, net, &grid, &end),
+                    );
+                    let elapsed_us = preparation.elapsed().as_micros();
+                    self.metrics.grid_prepare_us += elapsed_us;
+                    self.metrics.connection_attempts += 1;
+                    let (path, frontier) = self.find_window(&search, elapsed_us, true)?;
+                    if search.is_empty() {
+                        self.metrics.blocked_pad_windows += 1;
+                        self.evidence[index].empty_anchors += 1;
+                        if search.sources.is_empty() {
+                            self.evidence[index]
+                                .inspect_pad(request, &geometry, net, &layers, &start);
+                        }
+                        if search.targets.is_empty() {
+                            self.evidence[index]
+                                .inspect_pad(request, &geometry, net, &layers, &end);
+                        }
+                    } else {
+                        has_anchor_pair = true;
+                        self.evidence[index].searched += 1;
+                        self.metrics.blocked_frontier_windows += usize::from(!frontier.is_empty());
+                        self.evidence[index].inspect_frontier(&grid, &geometry, net, frontier);
+                        if path.is_none() && distance >= 4_000_000 {
+                            for (anchors, terminals) in
+                                [(&search.sources, &start), (&search.targets, &end)]
+                            {
+                                if search.enclosed_anchors(anchors, bounds, request.grid_nm) {
+                                    self.evidence[index].enclosed_anchors += 1;
+                                    self.metrics.blocked_pad_windows += 1;
+                                    self.evidence[index]
+                                        .inspect_pad(request, &geometry, net, &layers, terminals);
+                                }
+                            }
+                        }
+                    }
+                    if path.is_some_and(|path| {
+                        accept_path(request, net, &grid, path, &mut copper, &mut geometry)
+                    }) {
+                        copper.record_branch([a, b], original_sizes);
+                        linked += 1;
+                        newly_connected = Some(b);
+                        break 'connection;
+                    }
+                    if self.metrics.gpu_grid_reuse {
+                        previous_grid = Some(grid);
+                    }
+                }
+                if (oversized || long_connection) && (has_anchor_pair || !built_window) {
+                    if corridor_attempts < 4 {
+                        corridor_attempts += 1;
+                        let (_, start, end) = route_window(&source, &target, request.grid_nm * 64);
+                        if self.route_corridor(
+                            request,
+                            net,
+                            bounds,
+                            &layers,
+                            &start,
+                            &end,
+                            &mut copper,
+                            &mut geometry,
+                        )? {
+                            copper.record_branch([a, b], original_sizes);
+                            linked += 1;
+                            newly_connected = Some(b);
+                            break 'connection;
+                        }
+                    }
+                    self.evidence[index].budget_limited = true;
+                }
+            }
+        }
+        Ok((copper, circuit_unresolved))
+    }
+
+    fn route_power_forest<'a>(
+        &mut self,
+        request: &Request,
+        net: &'a Net,
+        terminals: &[Vec<Terminal>],
+        bounds: Bounds,
+        layers: &[usize],
+        geometry: &mut Geometry<'a>,
+    ) -> Result<(Copper, Option<String>), Error> {
+        let started = Instant::now();
+        let groups: Vec<Vec<_>> = terminals
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|port| {
+                        !port.via_only || geometry.terminal_via_clear(net, port.position())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        let mut pairs = BinaryHeap::new();
+        for (a, first) in groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| !group.is_empty())
+        {
+            if started.elapsed() >= POWER_TIME_LIMIT {
+                break;
+            }
+            for (b, second) in groups
+                .iter()
+                .enumerate()
+                .skip(a + 1)
+                .filter(|(_, group)| !group.is_empty())
+            {
+                let distance = group_distance(first, second);
+                pairs.push(Reverse((distance, a, b, 0)));
+            }
+        }
+        self.metrics.grid_prepare_us += started.elapsed().as_micros();
+        let mut parents: Vec<_> = (0..groups.len()).collect();
+        let mut missing = groups.len() - 1;
+        let total = missing;
+        let mut windows = 0;
+        let mut grid_nodes = 0;
+        let mut budget_hit = false;
+        let mut copper = Copper::default();
+        while let Some(Reverse((priority, a, b, stage))) = pairs.pop() {
+            if missing == 0 {
+                return Ok((copper, None));
+            }
+            let first = component(&mut parents, a);
+            let second = component(&mut parents, b);
+            if first == second {
+                continue;
+            }
+            if windows >= POWER_WINDOW_LIMIT || started.elapsed() >= POWER_TIME_LIMIT {
+                budget_hit = true;
+                break;
+            }
+            let preparation = Instant::now();
+            let reach = SEARCH_REACH[stage];
+            let (range, start, end) = route_window(&groups[a], &groups[b], request.grid_nm * reach);
+            let Some(nodes) = Grid::window_nodes(
+                bounds,
+                range,
+                request.grid_nm,
+                layers.len(),
+                request.grid_origin_nm,
+            ) else {
+                let elapsed_us = preparation.elapsed().as_micros();
+                self.metrics.grid_prepare_us += elapsed_us;
+                self.skip_window(elapsed_us);
+                continue;
+            };
+            if grid_nodes + nodes > POWER_NODE_LIMIT {
+                let elapsed_us = preparation.elapsed().as_micros();
+                self.metrics.grid_prepare_us += elapsed_us;
+                self.skip_window(elapsed_us);
+                budget_hit = true;
+                continue;
+            }
+            windows += 1;
+            grid_nodes += nodes;
+            let mut grid = Grid::build(bounds, range, request.grid_nm, layers, geometry, net)
+                .expect("prepared routing window fits the fixed node limit");
+            self.price_fine_grid(request, net, &mut grid);
+            let search = Search::new(
+                &grid,
+                anchors(request, geometry, net, &grid, &start),
+                anchors(request, geometry, net, &grid, &end),
+            );
+            let elapsed_us = preparation.elapsed().as_micros();
+            self.metrics.grid_prepare_us += elapsed_us;
+            self.metrics.connection_attempts += 1;
+            let original_sizes = copper.sizes();
+            if self
+                .find(&search, elapsed_us)?
+                .is_some_and(|path| accept_path(request, net, &grid, path, &mut copper, geometry))
+            {
+                copper.record_branch([a, b], original_sizes);
+                parents[second] = first;
+                missing -= 1;
+            } else if let Some(next_reach) = SEARCH_REACH.get(stage + 1) {
+                let penalty = (next_reach - reach) * request.grid_nm;
+                pairs.push(Reverse((priority + penalty, a, b, stage + 1)));
+            }
+        }
+        if missing == 0 {
+            return Ok((copper, None));
+        }
+        copper.incomplete = true;
+        let detail = if budget_hit || started.elapsed() >= POWER_TIME_LIMIT {
+            "power routing search budget reached"
+        } else {
+            "remaining groups have no clearance-safe route in the searched windows"
+        };
+        let linked = total - missing;
+        Ok((
+            copper,
+            Some(format!(
+                "{detail}; linked {linked} of {total} required group connections"
+            )),
+        ))
+    }
+}
+
+fn optimize_routes(
+    request: &Request,
+    order: &[usize],
+    routes: &[Option<Copper>],
+    eligible: bool,
+) -> (Vec<QualityRoute>, OptimizationMetrics) {
+    let started = Instant::now();
+    let deadline =
+        started + Duration::from_millis(request.optimization_budget_ms.unwrap_or(250).into());
+    let mut alternatives: Vec<(usize, QualityRoute)> = Vec::new();
+    let mut metrics = OptimizationMetrics::default();
+    // Keep the baseline intact so native validation can fall back safely.
+    // Check later candidates against both versions of every peer's copper.
+    for &index in order {
+        let Some(copper) = &routes[index] else {
+            continue;
+        };
+        let before = crate::quality::measure(&copper.tracks, &copper.vias);
+        metrics.before += before;
+        metrics.after += before;
+        let net = &request.nets[index];
+        if !eligible
+            || copper.incomplete
+            || copper.locked_recipe
+            || net.pass != Pass::Other
+            || !net.decoupling.is_empty()
+            || request.protected_nets.contains(&net.name)
+            || copper.tracks.is_empty()
+        {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            metrics.deadline_reached = true;
+            continue;
+        }
+        let candidate = {
+            let mut geometry = Geometry::new(request);
+            add_accepted(
+                request,
+                &mut geometry,
+                routes.iter().enumerate().filter(|(peer, _)| *peer != index),
+            );
+            for (peer, candidate) in &alternatives {
+                let clearance = request.nets[*peer].clearance_nm;
+                for track in &candidate.tracks {
+                    geometry.add_track(track, clearance);
+                }
+                for via in &candidate.vias {
+                    geometry.add_via(via, clearance);
+                }
+            }
+            crate::quality::simplify(
+                request,
+                net,
+                &geometry,
+                &copper.tracks,
+                &copper.vias,
+                deadline,
+            )
+        };
+        metrics.deadline_reached |= Instant::now() >= deadline;
+        if let Some(candidate) = candidate {
+            let after = crate::quality::measure(&candidate.tracks, &candidate.vias);
+            metrics.after.tracks -= before.tracks - after.tracks;
+            metrics.after.vias -= before.vias - after.vias;
+            metrics.after.bends -= before.bends - after.bends;
+            metrics.after.length_nm -= before.length_nm - after.length_nm;
+            alternatives.push((index, candidate));
+        }
+    }
+    metrics.proposed_nets = alternatives.len();
+    metrics.elapsed_us = started.elapsed().as_micros();
+    (
+        alternatives
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect(),
+        metrics,
+    )
+}
+
+#[test]
+fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
+    let mut request: Request = serde_json::from_value(serde_json::json!({
+        "version": 1, "backend": "cpu", "optimize": true, "grid_nm": 100_000,
+        "layers": ["F.Cu", "B.Cu"], "routing_layers": ["F.Cu", "B.Cu"],
+        "outline": [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]],
+        "nets": [{"name": "signal", "pass": "other", "width_nm": 100_000,
+                  "clearance_nm": 100_000, "via_diameter_nm": 300_000, "via_drill_nm": 150_000,
+                  "groups": [[{"x_nm": 1_000_000, "y_nm": 2_000_000, "layers": ["F.Cu"]}],
+                             [{"x_nm": 8_000_000, "y_nm": 2_000_000, "layers": ["F.Cu"]}]]}]
+    }))
+    .unwrap();
+    let tracks: Vec<_> = [1, 2, 4, 6, 8]
+        .windows(2)
+        .map(|x| Track {
+            net: "signal".to_owned(),
+            layer: "F.Cu".to_owned(),
+            start: [x[0] * 1_000_000, 2_000_000],
+            end: [x[1] * 1_000_000, 2_000_000],
+            width_nm: 100_000,
+        })
+        .collect();
+    let routes = [Some(Copper {
+        tracks: tracks.clone(),
+        ..Copper::default()
+    })];
+    request.optimization_budget_ms = Some(0);
+    let (alternatives, metrics) = optimize_routes(&request, &[0], &routes, true);
+    assert!(alternatives.is_empty() && metrics.deadline_reached);
+    assert_eq!(metrics.before.tracks, metrics.after.tracks);
+
+    request.optimization_budget_ms = Some(5_000);
+    let (alternatives, metrics) = optimize_routes(&request, &[0], &routes, true);
+    assert_eq!(metrics.proposed_nets, 1);
+    assert_eq!((metrics.before.tracks, metrics.after.tracks), (4, 3));
+    assert_eq!(metrics.before.length_nm, metrics.after.length_nm);
+    assert_eq!(alternatives[0].tracks.len(), 3);
+    assert_eq!(routes[0].as_ref().unwrap().tracks, tracks);
+
+    request.nets[0].pass = Pass::Fast;
+    let (alternatives, _) = optimize_routes(&request, &[0], &routes, true);
+    assert_eq!(alternatives, []);
+}
+
+fn local_revision(routes: &[Option<Copper>], scope: Bounds, overlay_revision: usize) -> u64 {
+    let mut state = DefaultHasher::new();
+    overlay_revision.hash(&mut state);
+    for (index, route) in routes.iter().enumerate() {
+        let Some(route) = route else { continue };
+        for track in &route.tracks {
+            if scope.intersects(Bounds::between(track.start, track.end)) {
+                (index, &track.layer, track.start, track.end, track.width_nm).hash(&mut state);
+            }
+        }
+        for via in &route.vias {
+            if scope.contains(via.at) {
+                (index, via.at, via.diameter_nm, via.drill_nm).hash(&mut state);
+            }
+        }
+    }
+    state.finish()
+}
+
+fn incomplete(reason: &str) -> (Copper, Option<String>) {
+    (
+        Copper {
+            incomplete: true,
+            ..Copper::default()
+        },
+        Some(reason.to_owned()),
+    )
+}
+
+fn power_forest(net: &Net) -> bool {
+    net.pass == Pass::Power && net.groups.len() > 2
+}
+
+fn component(parents: &mut [usize], mut index: usize) -> usize {
+    while parents[index] != index {
+        parents[index] = parents[parents[index]];
+        index = parents[index];
+    }
+    index
+}
+
+fn routing_layers(request: &Request, net: &Net) -> Vec<usize> {
+    request
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(layer, name)| {
+            (request.routing_layers.contains(name)
+                && net
+                    .allowed_layers
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(name)))
+            .then_some(layer)
+        })
+        .collect()
+}
+
+fn accepted_geometry<'a>(request: &'a Request, routes: &'a [Option<Copper>]) -> Geometry<'a> {
+    let mut geometry = Geometry::new(request);
+    add_accepted(request, &mut geometry, routes.iter().enumerate());
+    geometry
+}
+
+fn add_accepted<'a>(
+    request: &Request,
+    geometry: &mut Geometry<'a>,
+    routes: impl Iterator<Item = (usize, &'a Option<Copper>)>,
+) {
+    for (index, copper) in routes.filter_map(|(i, r)| Some((i, r.as_ref()?))) {
+        let margin = request.nets[index].clearance_nm;
+        for track in &copper.tracks {
+            geometry.add_track(track, margin);
+        }
+        for via in &copper.vias {
+            geometry.add_via(via, margin);
+        }
+    }
+}
+
+fn peers_clear(
+    request: &Request,
+    net: &Net,
+    routes: &[Option<Copper>],
+    peers: &[usize],
+    copper: &Copper,
+) -> bool {
+    if peers.is_empty() {
+        return true;
+    }
+    let mut geometry = Geometry::without_obstacles(request);
+    add_accepted(
+        request,
+        &mut geometry,
+        peers.iter().map(|&i| (i, &routes[i])),
+    );
+    copper_clear(request, net, &geometry, copper)
+}
+
+fn copper_clear(request: &Request, net: &Net, geometry: &Geometry<'_>, copper: &Copper) -> bool {
+    routing_geometry_legal(request, &copper.tracks, &copper.vias)
+        && copper.tracks.iter().all(|track| {
+            let layer = request
+                .layers
+                .iter()
+                .position(|layer| *layer == track.layer)
+                .expect("route layer");
+            geometry.track_clear(net, layer, track.start, track.end)
+        })
+        && copper
+            .vias
+            .iter()
+            .all(|via| geometry.via_clear(net, via.at))
+}
+
+fn routing_geometry_legal(request: &Request, tracks: &[Track], vias: &[Via]) -> bool {
+    let mut contacts = HashSet::new();
+    tracks.iter().all(|track| {
+        track_segment_legal(request, &track.net, &track.layer, track.start, track.end)
+            && [track.start, track.end].into_iter().all(|point| {
+                request.on_grid(point) || contacts.insert((track.layer.as_str(), point))
+            })
+    }) && vias
+        .iter()
+        .all(|via| request.on_grid(via.at) && request.on_via_grid(via.at))
+}
+
+fn movement_clear(
+    request: &Request,
+    routes: &[Option<Copper>],
+    previous: &[MovementEdit],
+    proposed: &[MovementEdit],
+) -> bool {
+    let Some(scope) = &request.movement else {
+        return false;
+    };
+    let positions = |edits: &[MovementEdit], id: &str| {
+        edits
+            .iter()
+            .find(|edit| edit.id == id)
+            .map(|edit| edit.after)
+    };
+    let changed_nets: HashSet<_> = scope
+        .items
+        .iter()
+        .filter(|item| positions(previous, &item.id) != positions(proposed, &item.id))
+        .map(|item| item.net.as_str())
+        .collect();
+    let geometry = Geometry::new(request);
+    routes.iter().enumerate().all(|(index, route)| {
+        route.as_ref().is_none_or(|route| {
+            let net = &request.nets[index];
+            // Existing copper can be an attachment point for any accepted
+            // branch of its net. Keep those joints fixed during an overlay.
+            !changed_nets.contains(net.name.as_str())
+                && copper_clear(request, net, &geometry, route)
+        })
+    })
+}
+
+fn first_group(groups: &[Vec<Terminal>]) -> usize {
+    groups
+        .iter()
+        .position(|group| group.iter().any(|terminal| !terminal.via_only))
+        .unwrap_or(0)
+}
+
+fn pad_terminals(group: &[Terminal]) -> Cow<'_, [Terminal]> {
+    let pads = group.iter().filter(|terminal| terminal.pad_id.is_some());
+    let count = pads.clone().count();
+    if count == 0 || count == group.len() {
+        Cow::Borrowed(group)
+    } else {
+        Cow::Owned(pads.cloned().collect())
+    }
+}
+
+fn route_window<'a>(
+    a: &'a [Terminal],
+    b: &'a [Terminal],
+    expansion: i64,
+) -> (Bounds, Vec<&'a Terminal>, Vec<&'a Terminal>) {
+    let (start, end) = local_terminals(a, b, expansion);
+    let positions: Vec<_> = start
+        .iter()
+        .chain(&end)
+        .map(|terminal| terminal.position())
+        .collect();
+    (Bounds::polygon(&positions).grow(expansion), start, end)
+}
+
+fn distance(a: &Terminal, b: &Terminal) -> i64 {
+    (a.x_nm - b.x_nm).abs() + (a.y_nm - b.y_nm).abs()
+}
+
+fn group_distance(a: &[Terminal], b: &[Terminal]) -> i64 {
+    a.iter()
+        .flat_map(|left| b.iter().map(move |right| distance(left, right)))
+        .min()
+        .expect("non-empty terminal groups")
+}
+
+fn same_terminals(a: &[&Terminal], b: &[&Terminal]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| std::ptr::eq(a, b))
+}
+
+fn local_terminals<'a>(
+    a: &'a [Terminal],
+    b: &'a [Terminal],
+    expansion: i64,
+) -> (Vec<&'a Terminal>, Vec<&'a Terminal>) {
+    let best = group_distance(a, b);
+    let select = |group: &'a [Terminal], other: &'a [Terminal]| {
+        let mut terminals: Vec<_> = group
+            .iter()
+            .enumerate()
+            .filter_map(|(index, terminal)| {
+                let distance = other.iter().map(|other| distance(terminal, other)).min()?;
+                (distance <= best + expansion).then_some((distance, index, terminal))
+            })
+            .collect();
+        terminals.sort_by_key(|&(distance, index, _)| (distance, index));
+        terminals
+            .into_iter()
+            .take(24)
+            .map(|(_, _, terminal)| terminal)
+            .collect()
+    };
+    (select(a, b), select(b, a))
+}
+
+fn emit_path(request: &Request, net: &Net, grid: &Grid, path: Path, copper: &mut Copper) {
+    for anchor in [&path.source, &path.target] {
+        if let Some((pad_id, status)) = &anchor.breakout {
+            let local = anchor.lead_layer.unwrap_or_else(|| grid.xyz(anchor.node).2);
+            copper.breakouts.push(PadBreakout {
+                net: net.name.clone(),
+                pad_id: pad_id.clone(),
+                layer: request.layers[grid.layers[local]].clone(),
+                status,
+            });
+        }
+    }
+    let mut add_via = |at| {
+        if !copper.vias.iter().any(|via| via.at == at)
+            && !request
+                .drills
+                .iter()
+                .any(|drill| drill.reusable && drill.at == at && drill.net == net.name)
+        {
+            copper.vias.push(Via {
+                net: net.name.clone(),
+                at,
+                diameter_nm: net.via_diameter_nm,
+                drill_nm: net.via_drill_nm,
+            });
+        }
+    };
+    let mut add_tracks = |local: usize, points: &[Point]| {
+        let layer = &request.layers[grid.layers[local]];
+        let mut segments: Vec<(Point, Point)> = Vec::new();
+        for p in points.windows(2).filter(|p| p[0] != p[1]) {
+            if let Some(last) = segments.last_mut() {
+                let (a, b) = *last;
+                let [x, y] = [i128::from(b[0] - a[0]), i128::from(b[1] - a[1])];
+                let [u, v] = [i128::from(p[1][0] - p[0][0]), i128::from(p[1][1] - p[0][1])];
+                if b == p[0]
+                    && x * v == y * u
+                    && x * u + y * v > 0
+                    && request.on_grid(a)
+                    && request.on_grid(p[1])
+                {
+                    last.1 = p[1];
+                    continue;
+                }
+            }
+            segments.push((p[0], p[1]));
+        }
+        for (start, end) in segments {
+            let uncovered = uncovered_parts(start, end, layer, net.width_nm, &copper.tracks);
+            let pieces = if uncovered
+                .iter()
+                .any(|&(a, b)| !request.on_grid(a) || !request.on_grid(b))
+                && (request.on_grid(start) && request.on_grid(end) || uncovered != [(start, end)])
+            {
+                // Clipping to an earlier pad contact would create an off-grid junction.
+                vec![(start, end)]
+            } else {
+                uncovered
+            };
+            for (start, end) in pieces {
+                copper.tracks.push(Track {
+                    net: net.name.clone(),
+                    layer: layer.clone(),
+                    start,
+                    end,
+                    width_nm: net.width_nm,
+                });
+            }
+        }
+    };
+    if let Some(at) = path.source.via_at {
+        add_via(at);
+    }
+    if let Some(at) = path.target.via_at {
+        add_via(at);
+    }
+    let mut local = grid.xyz(path.source.node).2;
+    let mut points = path.source.points;
+    if let Some(layer) = path.source.lead_layer {
+        add_tracks(layer, &points);
+        points = vec![grid.point(path.source.node)];
+    }
+    for node in path.nodes.into_iter().skip(1) {
+        let next_layer = grid.xyz(node).2;
+        let at = grid.point(node);
+        if next_layer != local {
+            add_tracks(local, &points);
+            add_via(at);
+            local = next_layer;
+            points.clear();
+        }
+        points.push(at);
+    }
+    if let Some(layer) = path.target.lead_layer {
+        add_tracks(layer, &path.target.points);
+    } else {
+        points.extend(path.target.points.into_iter().rev().skip(1));
+    }
+    add_tracks(local, &points);
+}
+
+fn uncovered_parts(
+    start: Point,
+    end: Point,
+    layer: &str,
+    width: i64,
+    existing: &[Track],
+) -> Vec<(Point, Point)> {
+    let axis = usize::from(start[0] == end[0]);
+    let reverse = start[axis] > end[axis];
+    let ordered = |a: Point, b: Point| if a[axis] <= b[axis] { (a, b) } else { (b, a) };
+    let (lower, upper) = ordered(start, end);
+    let mut covered: Vec<_> = existing
+        .iter()
+        .filter_map(|track| {
+            if track.layer != layer
+                || track.width_nm != width
+                || cross(start, end, track.start) != 0
+                || cross(start, end, track.end) != 0
+            {
+                return None;
+            }
+            let (a, b) = ordered(track.start, track.end);
+            (a[axis] < upper[axis] && b[axis] > lower[axis]).then_some((a, b))
+        })
+        .collect();
+    covered.sort_unstable_by_key(|(a, _)| a[axis]);
+    let mut result = Vec::new();
+    let mut next = lower;
+    for (a, b) in covered {
+        if a[axis] > next[axis] {
+            result.push((next, a));
+        }
+        if b[axis] > next[axis] {
+            next = b;
+        }
+    }
+    if next[axis] < upper[axis] {
+        result.push((next, upper));
+    }
+    if reverse {
+        result.reverse();
+        for (a, b) in &mut result {
+            std::mem::swap(a, b);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn reusing_collinear_tracks_emits_only_uncovered_intervals_in_path_order() {
+    let track = |a, b, layer: &str, width_nm| Track {
+        net: "SIGNAL".into(),
+        layer: layer.into(),
+        start: [a, a],
+        end: [b, b],
+        width_nm,
+    };
+    let existing = [
+        track(4, 2, "B.Cu", 2),
+        track(3, 6, "B.Cu", 2),
+        track(8, 11, "B.Cu", 2),
+        track(0, 12, "F.Cu", 2),
+        track(0, 12, "B.Cu", 1),
+    ];
+    assert_eq!(
+        uncovered_parts([10, 10], [0, 0], "B.Cu", 2, &existing),
+        [([8, 8], [6, 6]), ([2, 2], [0, 0])]
+    );
+}
+
+fn new_drills_clear(request: &Request, vias: &[Via]) -> bool {
+    vias.iter().enumerate().all(|(index, via)| {
+        vias[index + 1..].iter().all(|other| {
+            drills_separate(
+                via.at,
+                via.drill_nm,
+                other.at,
+                other.drill_nm,
+                request.min_hole_to_hole_nm,
+            )
+        })
+    })
+}
+
+fn accept_path<'a>(
+    request: &Request,
+    net: &'a Net,
+    grid: &Grid,
+    path: Path,
+    copper: &mut Copper,
+    geometry: &mut Geometry<'a>,
+) -> bool {
+    let initial_tracks = copper.tracks.len();
+    let initial_vias = copper.vias.len();
+    let initial_breakouts = copper.breakouts.len();
+    emit_path(request, net, grid, path, copper);
+    let appended = copper.vias.split_off(initial_vias);
+    copper.vias.extend(
+        appended
+            .into_iter()
+            .filter(|via| !geometry.reuses_drill(net, via.at)),
+    );
+    let new_vias = &copper.vias[initial_vias..];
+    if !routing_geometry_legal(request, &copper.tracks[initial_tracks..], new_vias)
+        || copper.tracks[initial_tracks..].iter().any(|track| {
+            let layer = request
+                .layers
+                .iter()
+                .position(|layer| *layer == track.layer)
+                .expect("route layer");
+            [track.start, track.end]
+                .into_iter()
+                .any(|point| !request.on_grid(point) && geometry.track_ends_at(layer, point))
+        })
+        || !new_drills_clear(request, new_vias)
+    {
+        copper.tracks.truncate(initial_tracks);
+        copper.vias.truncate(initial_vias);
+        copper.breakouts.truncate(initial_breakouts);
+        return false;
+    }
+    for via in new_vias {
+        geometry.add_drill(via.at, via.drill_nm, Some(&net.name));
+    }
+    if net.pass != Pass::Power {
+        for track in &copper.tracks[initial_tracks..] {
+            geometry.add_current_branch(track, net);
+        }
+    }
+    true
+}

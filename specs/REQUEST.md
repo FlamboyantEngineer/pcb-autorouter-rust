@@ -1,0 +1,36 @@
+# Request
+
+The API documentation describes every field. This file has the rules between them.
+
+- **AR-REQ-1** A request outside a limit below is refused as a whole with `Error::Invalid`.
+- **AR-REQ-2** `layers` has all copper layers, top first. `routing_layers` is the part of it that new
+  tracks may use. A via goes through all of `layers`.
+- **AR-REQ-3** The terminals of a group are already connected. A net with *n* groups needs *n* − 1
+  connections. A net with one group needs none.
+- **AR-REQ-4** An obstacle with a net keeps other nets away. One without a net keeps every net away. The
+  distance is the larger of its own clearance and that of the net.
+- **AR-REQ-5** An obstacle marked `zone` is a pour that is filled again later. It is no obstacle. Copper
+  or a keep-out that must stay is not marked.
+- **AR-REQ-6** A pad is an obstacle on each of its layers with a `pad_id`. `pad_contact` is the part of
+  it where a track may end. An empty one means that the shape is not known: then a track can only end at
+  the terminal itself, and only when that is on the grid.
+- **AR-REQ-7** `reusable` drills join all layers and need no new via to change layer there.
+- **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
+
+| What | Limit |
+| --- | --- |
+| Coordinates | ±2 m |
+| `grid_nm` | 10 µm to 5 mm |
+| `track_grid_nm` | divides `grid_nm` |
+| Track width, via size and pair gap | above 0, up to 20 mm |
+| Clearances and hole-to-hole distance | 0 to 20 mm |
+| Edge clearance | 0 to 2 m |
+| Layers | 32 |
+| Points of a polygon | 3 to 65,536, with an area |
+| Groups of a net, terminals of a group | 1,024 and 4,096 |
+| Supply pin and capacitor pairs of a net | 256 |
+| Differential pairs | 256 |
+| `refill_risks` | 64, with 64 nets each |
+| `max_ripups` | 64 |
+| Items that may move, and their travel | 512 and 5 mm |
+| Ids | 128 bytes |
