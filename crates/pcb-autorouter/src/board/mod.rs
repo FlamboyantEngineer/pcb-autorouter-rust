@@ -2,6 +2,7 @@
 
 mod areas;
 mod islands;
+mod lengths;
 mod packages;
 mod pours;
 mod select;
@@ -9,7 +10,7 @@ mod shapes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ecad_model::board::{Board, DiffPair, LengthRule, LengthRuleKind, NetId, Track, Via, ViaMask};
+use ecad_model::board::{Board, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask};
 use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::length::infer_diff_pairs;
@@ -23,6 +24,7 @@ use crate::protocol::{
 };
 use areas::Area;
 use islands::Piece;
+pub use lengths::Impedance;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
 pub use select::{NetKind, NetSelect};
 use shapes::point;
@@ -105,7 +107,9 @@ pub struct BoardOptions {
     pub pairs: Pairs,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
-    /// Route nets with a length rule as well. The router does not look at the rule, except for pairs.
+    /// Tracks with a set impedance, by net name.
+    pub impedance: BTreeMap<String, Impedance>,
+    /// Do not look at the length rules of the board, except for pairs.
     pub ignore_length_rules: bool,
     /// Where the search runs.
     pub backend: Backend,
@@ -138,6 +142,7 @@ impl Default for BoardOptions {
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
             capacitors_first: true,
+            impedance: BTreeMap::new(),
             ignore_length_rules: false,
             backend: Backend::Auto,
             max_ripups: 3,
@@ -731,12 +736,22 @@ impl<'a> Planner<'a> {
         self.drawings();
         self.nets();
         self.pairs();
+        self.impedances();
         self.length_rules();
         self.pours();
         self.capacitors();
         let skipped = &self.skipped;
         let names = &self.names;
         let out: BTreeSet<&str> = skipped.keys().filter_map(|&net| names[net]).collect();
+        self.request
+            .differential_pairs
+            .retain(|pair| !out.contains(pair.positive_net.as_str()));
+        self.request
+            .protected_nets
+            .retain(|net| !out.contains(net.as_str()));
+        self.request
+            .length_matches
+            .retain(|group| !group.nets.iter().any(|net| out.contains(net.as_str())));
         self.request
             .nets
             .retain(|net| !out.contains(net.name.as_str()));
@@ -986,30 +1001,6 @@ impl<'a> Planner<'a> {
         self.request.differential_pairs.push(request);
     }
 
-    fn length_rules(&mut self) {
-        if self.options.ignore_length_rules {
-            return;
-        }
-        let paired: BTreeSet<String> = self
-            .request
-            .differential_pairs
-            .iter()
-            .flat_map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
-            .collect();
-        for rule in self
-            .board
-            .length_rules
-            .iter()
-            .filter(|rule| rule.enabled && bounds_length(rule))
-        {
-            for &net in &rule.nets {
-                if !paired.contains(self.name(Some(net))) {
-                    self.skip(net, &format!("The rule {} limits its length", rule.name));
-                }
-            }
-        }
-    }
-
     /// Lets nets join their pours with a via.
     fn pours(&mut self) {
         let islands = islands::islands(&self.pieces);
@@ -1126,14 +1117,6 @@ impl<'a> Planner<'a> {
 
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.into_iter().chain(b).min()
-}
-
-fn bounds_length(rule: &LengthRule) -> bool {
-    match rule.kind {
-        LengthRuleKind::Length => rule.min.is_some() || rule.target.is_some() || rule.max.is_some(),
-        LengthRuleKind::Matched | LengthRuleKind::Delay => true,
-        LengthRuleKind::Skew => rule.nets.len() > 1,
-    }
 }
 
 /// Whether a zone is a pour that gives way to new tracks. A fixed area of copper is stored as a zone

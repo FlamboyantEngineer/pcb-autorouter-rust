@@ -1,0 +1,18 @@
+# Lengths
+
+- **AR-LEN-1** `length_matches` has groups of nets with a least length, a greatest length and a greatest difference
+  between the longest and the shortest. One of the three is enough. A net can be in several groups.
+- **AR-LEN-2** The length is measured along the centre line, from terminal to terminal, plus the `length_offset_nm` of
+  the net for the way inside the parts. The net has to be one path between two groups, on one layer, without a
+  via or a branch. With only `min_length_nm` 0, a group asks for nothing else than that.
+- **AR-LEN-3** After all nets are routed, nets that are too short get bumps: out at 45 degrees, along, and back. A bump
+  is made on the longest tracks first, on either side, where it keeps all clearances. High bumps are tried
+  before low ones, and one net gets at most 32. Its flat top is wide and it starts away from the ends of the track.
+- **AR-LEN-4** The longest net sets the length. Nothing gets longer than its group needs.
+- **AR-LEN-5** A group that misses a limit loses the tracks of all its nets, and so do the groups and the differential
+  pairs that share a net with it. All other nets stay. These nets are in `Reply::unresolved` with the failure
+  `length_match`.
+- **AR-LEN-6** Half of a differential pair gets no bumps. Its length still counts. [The pair](PAIRS.md) has its own limits.
+- **AR-LEN-7** The clean-up leaves nets with a length alone.
+- **AR-LEN-8** `Reply::length_matches` has the lengths of every group, and `Reply::length_tuning` the nets that
+  got bumps.

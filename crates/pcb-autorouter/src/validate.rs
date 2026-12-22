@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::protocol::{Point, Request, VERSION};
+use crate::protocol::{LengthMatch, Point, Request, VERSION};
 use crate::shove;
 
 const MAX_COORD: i64 = 2_000_000_000;
@@ -135,6 +135,7 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
         if net.name.is_empty()
             || !nets.insert(&net.name)
             || !size(net.width_nm)
+            || !(0..=MAX_COORD).contains(&net.length_offset_nm)
             || !size(net.via_diameter_nm)
             || !size(net.via_drill_nm)
             || net.via_drill_nm >= net.via_diameter_nm
@@ -213,6 +214,25 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
         })
     {
         return Err("invalid differential pair rules or member nets".to_owned());
+    }
+    let invalid_match = |group: &LengthMatch| {
+        let limits = [group.min_length_nm, group.max_length_nm, group.max_skew_nm];
+        let members: HashSet<_> = group.nets.iter().collect();
+        members.is_empty()
+            || members.len() != group.nets.len()
+            || !members.is_subset(&nets)
+            || limits
+                .iter()
+                .flatten()
+                .any(|limit| !(0..=MAX_COORD * 2).contains(limit))
+            || limits.iter().all(Option::is_none)
+            || group
+                .min_length_nm
+                .zip(group.max_length_nm)
+                .is_some_and(|(min, max)| min > max)
+    };
+    if request.length_matches.len() > 4096 || request.length_matches.iter().any(invalid_match) {
+        return Err("invalid length limits or their nets".to_owned());
     }
     shove::validate(request, point, id)
 }

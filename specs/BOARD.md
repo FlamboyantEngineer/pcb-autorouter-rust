@@ -34,9 +34,16 @@ The module `board` (feature `board`, on by default) makes a request from a board
   a supply net counts as a supply pin.
 - **AR-BRD-11** Differential pairs come from the board, or from the net names when it lists none. By default they
   stay open. With a gap they are routed as pairs, and length and skew rules of the board apply to them.
-- **AR-BRD-12** A net with a length rule stays open, unless `ignore_length_rules` is set. A net without a name, or
-  with the name of another, stays open too. `Plan::skipped` has all of them, with the reason.
-
+- **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
+  inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
+  are open have to be in the same call. A net with a rule stays open when it joins more than two pads,
+  has copper already, or has no track layer that both pads reach, and so does the rest of its group. So does a net whose
+  rule limits the delay. `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
+- **AR-BRD-17** A net in `impedance` is one track of that width on that layer, in the fast pass. The layer has to be beside
+  a ground plane as in AR-BRD-16. Otherwise the net stays open, with the other half of its pair. The library does not
+  calculate the width.
+- **AR-BRD-18** A net without a name, or with the name of another, stays open. `Plan::skipped` has all nets that stay
+  open, with the reason.
 - **AR-BRD-15** `nets` chooses what one call routes: by id, name, class, kind, part, or a combination of these. In names,
   classes and parts `*` stands for any text and `?` for one character, and upper and lower case differ. A name
   also fits by its part after the last `/`. The copper of all other nets stays as it is. The library has no
