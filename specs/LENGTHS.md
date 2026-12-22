@@ -2,8 +2,9 @@
 
 - **AR-LEN-1** `length_matches` has groups of nets with a least length, a greatest length and a greatest difference
   between the longest and the shortest. One of the three is enough. A net can be in several groups.
-- **AR-LEN-2** The length is measured along the centre line, from terminal to terminal, plus the `length_offset_nm` of
-  the net for the way inside the parts. The net has to be one path between two groups, on one layer, without a
+- **AR-LEN-2** The length is measured along the centre line, from terminal to terminal. Where a track ends elsewhere
+  in a pad, the rest of the way inside it counts too, and so does the `length_offset_nm` of
+  the net, for the way inside the parts. The net has to be one path between two groups, on one layer, without a
   via or a branch. With only `min_length_nm` 0, a group asks for nothing else than that.
 - **AR-LEN-3** After all nets are routed, nets that are too short get bumps: out at 45 degrees, along, and back. A bump
   is made on the longest tracks first, on either side, where it keeps all clearances. High bumps are tried

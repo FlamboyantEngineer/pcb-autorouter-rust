@@ -32,6 +32,7 @@ gives the same to other languages, as JSON.
 | Ways out of pads | Along a long pad, outward from a package, or to a via between the balls of a grid array |
 | Choice of nets | One net, or many by name, prefix, class, kind or part. Call it again for the next group |
 | Pours | Ground planes, supplies that share a plane, and copper areas, filled with clearances and thermal reliefs |
+| Check | Fills the pours again after routing, and repairs or takes back what cut a connection |
 | Order | Power, then fast signals, then the others; the nets with the fewest ways out first |
 | Differential pairs | Side by side on one layer, with limits on length and difference in length |
 | Lengths | Limits for one net, or equal lengths over a group, with bumps where a net is too short |
@@ -125,6 +126,22 @@ for nets in [NetSelect::prefix("DDR_"), NetSelect::Component("U3".into()), NetSe
 let pours = suggest_pours(&board); // ground on the free layers, or your own list
 add_pours(&mut board, &pours, &options)?;
 fill_pours(&mut board, &options)?;
+# Ok(())
+# }
+```
+
+Once there are pours, `route_board` does a whole call. It fills the pours again after routing, and new tracks
+that would part a pour take another way or are left out:
+
+```rust
+# #[cfg(feature = "board")]
+# fn step(mut board: ecad_model::board::Board) -> Result<(), pcb_autorouter::Error> {
+use pcb_autorouter::board::{BoardOptions, NetSelect, route_board};
+
+let options = BoardOptions { nets: NetSelect::Class("SPI".into()), ..BoardOptions::default() };
+for net in route_board(&mut board, &options)?.open {
+    println!("{} is open: {}", board.nets[net.net].name, net.reason);
+}
 # Ok(())
 # }
 ```

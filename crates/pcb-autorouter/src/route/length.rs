@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::SQRT_2;
 
 use super::{Copper, Geometry, Net, Point, Request, Track, add_accepted};
-use crate::geometry::distance_squared;
-use crate::protocol::{LengthMatchResult, LengthTuning};
+use crate::geometry::{covers, distance_squared};
+use crate::protocol::{LengthMatchResult, LengthTuning, Terminal};
 
 /// Tracks of a net where a bump is tried, the longest first.
 const MAX_TRACKS: usize = 32;
@@ -35,7 +35,7 @@ pub(super) fn match_lengths(
     let measure = |routes: &[Option<Copper>], unresolved: &[Option<String>], net: usize| {
         let copper = routes[net].as_ref().filter(|_| unresolved[net].is_none())?;
         let net = &request.nets[net];
-        Some(path_length(net, copper)? + net.length_offset_nm as f64)
+        Some(path_length(request, net, copper)? + net.length_offset_nm as f64)
     };
     for (rule, members) in request.length_matches.iter().zip(&groups) {
         if members
@@ -177,12 +177,16 @@ fn failure(rule: &crate::protocol::LengthMatch, lengths: &[f64]) -> Option<&'sta
 }
 
 fn length(track: &Track) -> f64 {
-    let [x, y] = [0, 1].map(|axis| (track.end[axis] - track.start[axis]) as f64);
+    distance(track.start, track.end)
+}
+
+fn distance(from: Point, to: Point) -> f64 {
+    let [x, y] = [0, 1].map(|axis| (to[axis] - from[axis]) as f64);
     x.hypot(y)
 }
 
-/// The length of a net that is one path on one layer between its two groups.
-fn path_length(net: &Net, copper: &Copper) -> Option<f64> {
+/// The length of a net that is one path on one layer between its two groups, up to the terminals.
+fn path_length(request: &Request, net: &Net, copper: &Copper) -> Option<f64> {
     let [from, to] = net.groups.as_slice() else {
         return None;
     };
@@ -195,23 +199,33 @@ fn path_length(net: &Net, copper: &Copper) -> Option<f64> {
         ends.entry(track.start).or_default().push(index);
         ends.entry(track.end).or_default().push(index);
     }
-    let at_group = |group: &[crate::protocol::Terminal], at: Point| {
-        group
+    // From an end to the terminal: nothing, or the rest of the way inside the pad.
+    let rest = |group: &[Terminal], at: Point| {
+        let own = group
             .iter()
-            .any(|terminal| terminal.position() == at && terminal.layers.contains(layer))
+            .filter(|terminal| terminal.layers.contains(layer));
+        own.filter(|terminal| {
+            terminal.position() == at
+                || terminal.pad_id.is_some()
+                    && request.obstacles.iter().any(|item| {
+                        item.pad_id == terminal.pad_id
+                            && item.layer == *layer
+                            && covers(&item.polygon, at)
+                    })
+        })
+        .map(|terminal| distance(terminal.position(), at))
+        .min_by(f64::total_cmp)
     };
     let mut loose = ends
         .iter()
         .filter(|(_, tracks)| tracks.len() == 1)
         .map(|(at, _)| *at);
     let (first, last) = (loose.next()?, loose.next()?);
-    if loose.next().is_some()
-        || ends.values().any(|tracks| tracks.len() > 2)
-        || !(at_group(from, first) && at_group(to, last)
-            || at_group(from, last) && at_group(to, first))
-    {
+    if loose.next().is_some() || ends.values().any(|tracks| tracks.len() > 2) {
         return None;
     }
+    let both = |a, b| Some(rest(from, a)? + rest(to, b)?);
+    let rest = both(first, last).or_else(|| both(last, first))?;
     let (mut at, mut previous, mut steps) = (first, usize::MAX, 0);
     while let Some(&index) = ends[&at].iter().find(|&&index| index != previous) {
         let track = &copper.tracks[index];
@@ -226,7 +240,8 @@ fn path_length(net: &Net, copper: &Copper) -> Option<f64> {
             return None;
         }
     }
-    (steps == copper.tracks.len()).then(|| copper.tracks.iter().map(length).sum())
+    let tracks: f64 = copper.tracks.iter().map(length).sum();
+    (steps == copper.tracks.len()).then_some(tracks + rest)
 }
 
 /// The tracks of a net with bumps, so that its length is within the limits.
@@ -237,14 +252,17 @@ fn lengthen(
     limits: [f64; 2],
 ) -> Option<Vec<Track>> {
     let net = &request.nets[index];
-    let [lower, upper] = limits.map(|limit| limit - net.length_offset_nm as f64);
+    let mut tracks = routes[index].as_ref()?.tracks.clone();
+    let fixed = path_length(request, net, routes[index].as_ref()?)?
+        - tracks.iter().map(length).sum::<f64>()
+        + net.length_offset_nm as f64;
+    let [lower, upper] = limits.map(|limit| limit - fixed);
     let mut geometry = Geometry::new(request);
     let others = routes
         .iter()
         .enumerate()
         .filter(|(other, _)| *other != index);
     add_accepted(request, &mut geometry, others);
-    let mut tracks = routes[index].as_ref()?.tracks.clone();
     for _ in 0..MAX_BUMPS {
         let now: f64 = tracks.iter().map(length).sum();
         if now + TOLERANCE_NM >= lower {

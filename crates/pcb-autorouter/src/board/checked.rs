@@ -1,0 +1,516 @@
+//! Routing that looks at the pours afterwards, and repairs or takes back what cut them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ecad_model::board::{Board, NetId, Track, Via};
+
+use super::islands::islands;
+use super::shapes;
+use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
+use crate::error::Error;
+use crate::geometry::distance_squared;
+use crate::protocol::{Point, Polygon, RefillRisk, Reply};
+use crate::router::{CancelToken, Router};
+
+/// Attempts to find other ways for tracks that cut a pour.
+const DETOURS: u32 = 3;
+/// Extra cost of a step near a cut, for the first attempt.
+const PENALTY: u32 = 4000;
+const MAX_RISKS: usize = 64;
+/// Times the pours are filled to find out which nets have to go.
+const MAX_FILLS: usize = 32;
+/// How near a pad is to the track that took its pour away.
+const PAD_REACH: f64 = 1_250_000.0;
+const SLACK: f64 = 50_000.0;
+
+/// What [`route_board`] did.
+#[derive(Clone, Debug)]
+pub struct Routed {
+    /// The reply of the first job. Later jobs replaced part of its copper: what counts is on the board.
+    pub reply: Reply,
+    /// The new tracks are those of the board from this index on.
+    pub first_track: usize,
+    /// The new vias are those of the board from this index on.
+    pub first_via: usize,
+    /// The chosen nets that still have open connections.
+    pub open: Vec<Skipped>,
+    /// Nets that took another way because the first one cut a pour.
+    pub detours: Vec<NetId>,
+    /// Nets whose pour was cut and that got tracks or vias to join it again. They need not be among the
+    /// chosen ones.
+    pub mended: Vec<NetId>,
+    /// Nets that were taken back because nothing else kept the pours whole.
+    pub withheld: Vec<NetId>,
+}
+
+/// Routes the chosen nets, fills the pours again, and makes sure that no pads are parted that were connected
+/// before. New tracks that cut a pour are routed another way. If that fails, the net of the pour gets
+/// tracks or vias. If that fails too, the tracks that cut it are left out.
+///
+/// The board gets the new copper and the new fill of its pours. After an error it is as it was.
+///
+/// # Errors
+///
+/// Those of [`Plan::new`] and [`Router::route`].
+pub fn route_board(board: &mut Board, options: &BoardOptions) -> Result<Routed, Error> {
+    let mut fill = |board: &mut Board| fill_pours(board, options);
+    route_board_with(
+        board,
+        options,
+        &mut Router::new(),
+        &CancelToken::new(),
+        &mut fill,
+    )
+}
+
+/// [`route_board`] with a router to keep, a way to stop, and another way to fill the pours, such as the design
+/// tool itself.
+///
+/// # Errors
+///
+/// Those of [`route_board`] and of `fill`, and [`Error::Cancelled`].
+pub fn route_board_with(
+    board: &mut Board,
+    options: &BoardOptions,
+    router: &mut Router,
+    cancel: &CancelToken,
+    fill: &mut dyn FnMut(&mut Board) -> Result<(), Error>,
+) -> Result<Routed, Error> {
+    let mut base = board.clone();
+    fill(&mut base)?;
+    let mut work = Work {
+        before: Joined::new(&base, options)?,
+        base,
+        options,
+        router,
+        cancel,
+        fill,
+        fills: 0,
+        bonds: Vec::new(),
+        reasons: BTreeMap::new(),
+    };
+    let (mut copper, reply) = work.route(&Copper::new(), options.nets.clone(), &[])?;
+    let mut state = work.check(copper.clone())?;
+
+    let mut detours = BTreeSet::new();
+    let mut risks: Vec<RefillRisk> = Vec::new();
+    for round in 1..=DETOURS {
+        if state.cost.0 == 0 {
+            break;
+        }
+        // Wider each time, so that the way right beside the last one is not the next try.
+        let blamed = work.blame(&state, 4_i64.pow(round - 1));
+        if blamed.is_empty() {
+            break;
+        }
+        for (net, places) in &blamed {
+            for (layer, bounds) in places {
+                risks.push(RefillRisk {
+                    layer: layer.clone(),
+                    bounds: *bounds,
+                    penalty: PENALTY * round,
+                    nets: vec![work.base.nets[*net].name.clone()],
+                });
+            }
+        }
+        // The latest cuts matter most.
+        let extra = risks.len().saturating_sub(MAX_RISKS);
+        risks.drain(..extra);
+        let nets = work.with_bonds(blamed.keys().copied());
+        copper = state.copper.clone();
+        copper.retain(|net, _| !nets.contains(net));
+        let (found, _) = work.route(
+            &copper,
+            NetSelect::Nets(nets.iter().copied().collect()),
+            &risks,
+        )?;
+        copper.extend(found);
+        let next = work.check(copper)?;
+        if next.cost < state.cost {
+            detours.extend(nets);
+            state = next;
+        }
+    }
+
+    let mut mended = BTreeSet::new();
+    if state.cost.0 > 0 {
+        let nets = NetSelect::Nets(state.lost.iter().copied().collect());
+        let (found, _) = work.route(&state.copper, nets, &[])?;
+        let mut copper = state.copper.clone();
+        for (net, (tracks, vias)) in found.clone() {
+            let own = copper.entry(net).or_default();
+            own.0.extend(tracks);
+            own.1.extend(vias);
+        }
+        let next = work.check(copper)?;
+        if next.cost.0 < state.cost.0 {
+            mended.extend(found.into_keys());
+            state = next;
+        }
+    }
+
+    let withheld = work.withhold(&mut state)?;
+    for net in &withheld {
+        detours.remove(net);
+        mended.remove(net);
+        let reason = "Its tracks would cut a pour that connects other pads".to_owned();
+        work.reasons.insert(*net, reason);
+    }
+    let open = options
+        .nets
+        .nets(&state.board)
+        .into_iter()
+        .filter(|net| state.after.parts.get(net).is_some_and(|parts| *parts > 1))
+        .map(|net| Skipped {
+            net,
+            reason: work
+                .reasons
+                .get(&net)
+                .cloned()
+                .unwrap_or_else(|| "Its pour does not reach all of its pads".to_owned()),
+        })
+        .collect();
+    let routed = Routed {
+        reply,
+        first_track: work.base.tracks.len(),
+        first_via: work.base.vias.len(),
+        open,
+        detours: detours.into_iter().collect(),
+        mended: mended.into_iter().collect(),
+        withheld: withheld.into_iter().collect(),
+    };
+    *board = state.board;
+    Ok(routed)
+}
+
+/// New tracks and vias by net.
+type Copper = BTreeMap<NetId, (Vec<Track>, Vec<Via>)>;
+/// Layer and box.
+type Place = (String, [i64; 4]);
+
+/// Which copper hangs together.
+struct Joined {
+    pieces: Vec<Piece>,
+    /// The island of each piece.
+    islands: Vec<usize>,
+    /// The piece of each pad with a net.
+    pads: BTreeMap<usize, usize>,
+    /// Islands with a pad, by net.
+    parts: BTreeMap<NetId, usize>,
+}
+
+impl Joined {
+    fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
+        let mut planner = Planner::new(board, options)?;
+        planner.pads();
+        planner.tracks();
+        planner.vias();
+        planner.zones();
+        planner.drawings();
+        let pieces = planner.pieces;
+        let mut joined = Self {
+            islands: vec![0; pieces.len()],
+            pads: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            pieces,
+        };
+        let all = islands(&joined.pieces);
+        let all = all
+            .into_iter()
+            .flat_map(|(net, islands)| islands.into_iter().map(move |island| (net, island)));
+        for (index, (net, island)) in all.enumerate() {
+            let mut has_pad = false;
+            for piece in island {
+                joined.islands[piece] = index;
+                if let Some(pad) = joined.pieces[piece].pad {
+                    joined.pads.insert(pad, piece);
+                    has_pad = true;
+                }
+            }
+            *joined.parts.entry(net).or_default() += usize::from(has_pad);
+        }
+        Ok(joined)
+    }
+}
+
+/// A board with new copper and filled pours.
+struct State {
+    copper: Copper,
+    board: Board,
+    after: Joined,
+    /// Nets with pads that are no longer connected.
+    lost: BTreeSet<NetId>,
+    /// Connections that are lost, and connections that are open.
+    cost: (usize, usize),
+}
+
+struct Work<'a> {
+    base: Board,
+    before: Joined,
+    options: &'a BoardOptions,
+    router: &'a mut Router,
+    cancel: &'a CancelToken,
+    fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
+    fills: usize,
+    /// Nets that are routed together or not at all.
+    bonds: Vec<BTreeSet<NetId>>,
+    /// Why nets stay open.
+    reasons: BTreeMap<NetId, String>,
+}
+
+impl Work<'_> {
+    fn board(&mut self, copper: &Copper) -> Result<Board, Error> {
+        let mut board = self.base.clone();
+        for (tracks, vias) in copper.values() {
+            board.tracks.extend_from_slice(tracks);
+            board.vias.extend_from_slice(vias);
+        }
+        if !copper.is_empty() {
+            self.fills += 1;
+            (self.fill)(&mut board)?;
+        }
+        Ok(board)
+    }
+
+    fn route(
+        &mut self,
+        copper: &Copper,
+        nets: NetSelect,
+        risks: &[RefillRisk],
+    ) -> Result<(Copper, Reply), Error> {
+        let board = self.board(copper)?;
+        let options = BoardOptions {
+            nets,
+            ..self.options.clone()
+        };
+        let mut plan = Plan::new(&board, &options)?;
+        plan.request.refill_risks = risks.to_vec();
+        let reply = self
+            .router
+            .route_with(&plan.request, self.cancel, |_, _| {})?;
+        let id = |name: &String| board.nets.iter().position(|net| net.name == *name);
+        let pairs = plan.request.differential_pairs.iter();
+        let pairs = pairs.map(|pair| vec![&pair.positive_net, &pair.negative_net]);
+        let groups = plan.request.length_matches.iter();
+        let groups = groups.map(|group| group.nets.iter().collect());
+        self.bonds.extend(
+            pairs
+                .chain(groups)
+                .map(|nets| nets.into_iter().filter_map(id).collect()),
+        );
+        for skipped in &plan.skipped {
+            self.reasons.insert(skipped.net, skipped.reason.clone());
+        }
+        for open in &reply.unresolved {
+            if let Some(net) = id(&open.net) {
+                self.reasons.insert(net, open.reason.clone());
+            }
+        }
+        let mut found = Copper::new();
+        let (tracks, vias) = plan.copper(&board, &reply);
+        for track in tracks {
+            found
+                .entry(track.net.unwrap_or_default())
+                .or_default()
+                .0
+                .push(track);
+        }
+        for via in vias {
+            found
+                .entry(via.net.unwrap_or_default())
+                .or_default()
+                .1
+                .push(via);
+        }
+        Ok((found, reply))
+    }
+
+    fn check(&mut self, copper: Copper) -> Result<State, Error> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let board = self.board(&copper)?;
+        let after = Joined::new(&board, self.options)?;
+        let mut parts: BTreeMap<usize, (NetId, BTreeSet<usize>)> = BTreeMap::new();
+        for (pad, &piece) in &self.before.pads {
+            let now = after.islands[after.pads[pad]];
+            let net = self.before.pieces[piece].net;
+            let entry = parts.entry(self.before.islands[piece]);
+            entry.or_insert((net, BTreeSet::new())).1.insert(now);
+        }
+        let split = || parts.values().filter(|(_, parts)| parts.len() > 1);
+        let open = after
+            .parts
+            .values()
+            .map(|parts| parts.saturating_sub(1))
+            .sum();
+        Ok(State {
+            lost: split().map(|(net, _)| *net).collect(),
+            cost: (split().map(|(_, parts)| parts.len() - 1).sum(), open),
+            copper,
+            board,
+            after,
+        })
+    }
+
+    fn with_bonds(&self, nets: impl Iterator<Item = NetId>) -> BTreeSet<NetId> {
+        let mut nets: BTreeSet<NetId> = nets.collect();
+        loop {
+            let count = nets.len();
+            for bond in &self.bonds {
+                if !bond.is_disjoint(&nets) {
+                    nets.extend(bond);
+                }
+            }
+            if nets.len() == count {
+                return nets;
+            }
+        }
+    }
+
+    /// The new copper that parted something, by net: the pieces between two parts or beside a pad that fell off, or
+    /// when there are none, all pieces in the pour.
+    fn blame(&self, state: &State, spread: i64) -> BTreeMap<NetId, Vec<Place>> {
+        let layers = self.base.copper_layers();
+        let mut blamed: BTreeMap<NetId, Vec<Place>> = BTreeMap::new();
+        for &lost in &state.lost {
+            let old: Vec<&(usize, Polygon)> = self
+                .before
+                .pieces
+                .iter()
+                .filter(|piece| piece.net == lost)
+                .filter_map(|piece| piece.pour.as_ref())
+                .collect();
+            let now: Vec<(usize, &Piece)> = state
+                .after
+                .pieces
+                .iter()
+                .enumerate()
+                .filter(|(_, piece)| {
+                    piece.net == lost && (piece.pour.is_some() || piece.pad.is_some())
+                })
+                .collect();
+            let mut near = Vec::new();
+            let mut inside = Vec::new();
+            for (&net, copper) in state.copper.iter().filter(|(net, _)| **net != lost) {
+                for (layer, line, width) in items(copper, &layers) {
+                    if !old
+                        .iter()
+                        .any(|(own, area)| *own == layer && distance(line, area) <= width / 2.0)
+                    {
+                        continue;
+                    }
+                    let clearance = self
+                        .options
+                        .pours
+                        .min_width
+                        .max(self.options.rules.clearance);
+                    let reach = width / 2.0 + clearance as f64 + SLACK;
+                    let parts: BTreeSet<usize> =
+                        now.iter()
+                            .filter(|(_, piece)| {
+                                let reach = if piece.pad.is_some() {
+                                    PAD_REACH
+                                } else {
+                                    reach
+                                };
+                                piece.copper.iter().any(|(own, area)| {
+                                    *own == layer && distance(line, area) <= reach
+                                })
+                            })
+                            .map(|&(index, _)| state.after.islands[index])
+                            .collect();
+                    let margin = (width / 2.0) as i64 + 3 * spread * self.options.grid;
+                    let place = (
+                        layers[layer].key(),
+                        [
+                            line[0][0].min(line[1][0]) - margin,
+                            line[0][1].min(line[1][1]) - margin,
+                            line[0][0].max(line[1][0]) + margin,
+                            line[0][1].max(line[1][1]) + margin,
+                        ],
+                    );
+                    if parts.len() > 1 {
+                        near.push((net, place));
+                    } else {
+                        inside.push((net, place));
+                    }
+                }
+            }
+            for (net, place) in if near.is_empty() { inside } else { near } {
+                let places = blamed.entry(net).or_default();
+                if !places.contains(&place) {
+                    places.push(place);
+                }
+            }
+        }
+        blamed
+    }
+
+    /// Takes nets out until nothing is lost, and puts back those that did no harm.
+    fn withhold(&mut self, state: &mut State) -> Result<BTreeSet<NetId>, Error> {
+        let mut out = Copper::new();
+        let limit = self.fills + MAX_FILLS;
+        while state.cost.0 > 0 && !state.copper.is_empty() {
+            let blamed = self.blame(state, 1);
+            let worst = blamed
+                .iter()
+                .max_by_key(|(net, places)| (places.len(), std::cmp::Reverse(**net)))
+                .map(|(net, _)| *net);
+            let nets = match worst {
+                Some(net) if self.fills < limit => self.with_bonds([net].into_iter()),
+                _ => state.copper.keys().copied().collect(),
+            };
+            let mut copper = state.copper.clone();
+            let gone = copper.extract_if(.., |net, _| nets.contains(net));
+            out.extend(gone);
+            *state = self.check(copper)?;
+        }
+        let mut withheld = BTreeSet::new();
+        while let Some((&net, _)) = out.first_key_value() {
+            let nets = self.with_bonds([net].into_iter());
+            let back: Copper = out.extract_if(.., |net, _| nets.contains(net)).collect();
+            if self.fills < limit {
+                let mut copper = state.copper.clone();
+                copper.extend(back.clone());
+                let next = self.check(copper)?;
+                if next.cost.0 == 0 {
+                    *state = next;
+                    continue;
+                }
+            }
+            withheld.extend(back.into_keys());
+        }
+        Ok(withheld)
+    }
+}
+
+/// The straight pieces of new copper: layer, ends and width.
+fn items<'a>(
+    (tracks, vias): &'a (Vec<Track>, Vec<Via>),
+    layers: &'a [ecad_model::layer::Layer],
+) -> impl Iterator<Item = (usize, [Point; 2], f64)> + 'a {
+    let tracks = tracks.iter().filter_map(|track| {
+        let layer = layers.iter().position(|layer| *layer == track.layer)?;
+        let line = shapes::track(track).0;
+        Some((layer, [*line.first()?, *line.last()?], track.width as f64))
+    });
+    let vias = vias.iter().flat_map(|via| {
+        let at = shapes::point(via.position);
+        (0..layers.len()).map(move |layer| (layer, [at, at], via.diameter as f64))
+    });
+    tracks.chain(vias)
+}
+
+/// From a line to an area, 0 inside.
+fn distance(line: [Point; 2], area: &[Point]) -> f64 {
+    if crate::geometry::inside(line[0], area) {
+        return 0.0;
+    }
+    let next = area.iter().cycle().skip(1);
+    area.iter()
+        .zip(next)
+        .map(|(&a, &b)| distance_squared(line[0], line[1], a, b))
+        .fold(f64::INFINITY, f64::min)
+        .sqrt()
+}
