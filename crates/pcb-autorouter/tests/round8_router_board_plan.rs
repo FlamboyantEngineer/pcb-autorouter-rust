@@ -694,6 +694,48 @@ fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
     );
 }
 
+/// AR-BRD-12
+#[test]
+fn a_matched_group_can_have_half_of_a_pair() {
+    let options = BoardOptions {
+        pairs: Pairs::Coupled { gap: mm(0.2) },
+        ..BoardOptions::default()
+    };
+    let mut board = pair_board();
+    let single = board.nets.len();
+    board.nets.push(Net {
+        name: "DQ".to_owned(),
+        class: None,
+    });
+    board.pads.extend([pad(2, 3.0, 8.0), pad(2, 17.0, 8.0)]);
+    board.length_rules = vec![LengthRule {
+        kind: LengthRuleKind::Matched,
+        tolerance: Some(mm(0.5)),
+        ..length(&[0, 1, single])
+    }];
+    let plan = Plan::new(&board, &options).unwrap();
+    assert_eq!(plan.skipped, []);
+    assert_eq!(plan.request.length_matches[0].nets, ["DQ", "D_N", "D_P"]);
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.length_matches[0].status, "matched");
+    assert_eq!(reply.length_tuning[0].net, "DQ");
+
+    // The single net has no track layer in common, so there is no group, and the pair is as it was.
+    board.pads.truncate(5);
+    board.pads.push(Pad {
+        copper: Some(LayerSpan {
+            from: Layer::BOTTOM_COPPER,
+            to: Layer::BOTTOM_COPPER,
+        }),
+        ..pad(2, 17.0, 8.0)
+    });
+    let plan = Plan::new(&board, &options).unwrap();
+    assert_eq!(plan.request.differential_pairs.len(), 1);
+    let open: Vec<_> = plan.skipped.iter().map(|skipped| skipped.net).collect();
+    assert_eq!(open, [single]);
+}
+
 /// AR-BRD-4
 #[test]
 fn a_fill_with_holes_of_its_own_is_a_pour() {

@@ -45,7 +45,9 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
   inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
   are open have to be in the same call. A net with a rule stays open when it joins more than two pads,
-  has copper already, or has no track layer that both pads reach, and so does the rest of its group. So does a net whose
+  has copper already, or has no track layer that both pads reach, and so does the rest of its group. A group can have
+  halves of pairs: their length counts, and the single nets get the bumps. When the group misses its limits, the
+  pair stays open too. So does a net whose
   rule limits the delay, contradicts itself or has a limit below 0. Of several rules of one kind only one applies to a
   net: the one with the lowest priority number, and among those without a number the last one.
   `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.

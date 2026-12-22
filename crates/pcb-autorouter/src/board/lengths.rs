@@ -172,8 +172,6 @@ impl Planner<'_> {
                     if let Some(&other) = waiting {
                         let name = &board.nets[other].name;
                         Err(format!("{name} has to be routed in the same call"))
-                    } else if single.len() < open.len() {
-                        Err("part of it is a differential pair".to_owned())
                     } else if let Some(tolerance) = limits.tolerance.or(limits.max) {
                         let measured = routed.get_or_insert_with(|| length::compute(board));
                         let mut limits = LengthMatch {
@@ -211,11 +209,14 @@ impl Planner<'_> {
             });
             match limits {
                 Ok(limits) => {
-                    let names = single
+                    // The limits of a pair are in the pair, but its halves count in a group with others.
+                    let own = rule.kind == LengthRuleKind::Length;
+                    let members = if own { &single } else { &open };
+                    let names = members
                         .iter()
                         .map(|&(_, index)| self.request.nets[index].name.clone());
                     let mut names: Vec<String> = names.collect();
-                    if rule.kind == LengthRuleKind::Length {
+                    if own {
                         for name in names {
                             self.request.length_matches.push(LengthMatch {
                                 nets: vec![name],
@@ -246,16 +247,24 @@ impl Planner<'_> {
                     .keys()
                     .any(|&id| planner.names[id] == Some(name.as_str()))
             };
-            let next = self.request.length_matches.iter().find_map(|group| {
-                let gone = group.nets.iter().find(|name| out(self, name))?;
-                let left = group.nets.iter().find(|name| !out(self, name))?;
-                Some((gone.clone(), left.clone()))
-            });
-            let Some((gone, left)) = next else { break };
-            self.skip_name(
-                &left,
-                &format!("It has to be as long as {gone}, which stays open"),
-            );
+            let split = |nets: &[&String]| {
+                let gone = nets.iter().find(|name| out(self, name))?;
+                let left = nets.iter().find(|name| !out(self, name))?;
+                Some([(*gone).clone(), (*left).clone()])
+            };
+            let mut groups = self.request.length_matches.iter();
+            let mut pairs = self.request.differential_pairs.iter();
+            let next = groups
+                .find_map(|group| split(&group.nets.iter().collect::<Vec<_>>()))
+                .map(|nets| (nets, "It has to be as long as"))
+                .or_else(|| {
+                    let nets = pairs.find_map(|p| split(&[&p.positive_net, &p.negative_net]))?;
+                    Some((nets, "It is a pair with"))
+                });
+            let Some(([gone, left], why)) = next else {
+                break;
+            };
+            self.skip_name(&left, &format!("{why} {gone}, which stays open"));
         }
     }
 
