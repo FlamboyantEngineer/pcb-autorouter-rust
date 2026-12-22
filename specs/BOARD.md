@@ -85,3 +85,7 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.
 - **AR-BRD-26** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
   everything that fits. When the router fails it gives no changes, and `errors` has the reason.
+- **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
+  of one are laid or none.
+- **AR-BRD-29** `again` finds the pads and nets that the options name by index by their part, number and name, since the lists of
+  the board can have another order by then. When a pad of `connection` is gone, that is an error.

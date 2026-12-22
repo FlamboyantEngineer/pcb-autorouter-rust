@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_edit::{Change, Conflict, NetRule, Snapshot, copper};
+use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
-use super::{BoardOptions, NetSelect, Rules, fill_pours, route_board_with};
+use super::{BoardOptions, NetSelect, Pass, Rules, fill_pours, route_board_with};
 use crate::{CancelToken, Error, Router};
 
 impl From<&NetRule> for Rules {
@@ -48,8 +49,10 @@ impl From<&ecad_edit::Rules> for BoardOptions {
 ///     let start = target.read()?;
 ///     let mut router = Autoroute::new(BoardOptions::from(&start.rules));
 ///     let changes = router.route(&start)?;
+///     // Both nets of a pair or none.
+///     let options = Options { bonded: router.bonded.clone(), ..Options::default() };
 ///     // Whatever happened to the board in the meantime, only the nets that no longer fit are routed again.
-///     let report = run(target, &start, changes, &Options::default(), |now, conflicts| {
+///     let report = run(target, &start, changes, &options, |now, conflicts| {
 ///         router.again(now, conflicts)
 ///     })?;
 ///     println!("{} changes, {} conflicts", report.applied.len(), report.conflicts.len());
@@ -68,7 +71,93 @@ pub struct Autoroute {
     pub mended: BTreeSet<String>,
     /// Stops the routing. A token stays cancelled: give a new one before the next call.
     pub cancel: CancelToken,
+    /// Nets that [`route`](Self::route) laid as a pair or with matched lengths, for
+    /// [`Options::bonded`](ecad_edit::Options::bonded).
+    pub bonded: Vec<Vec<String>>,
     router: Router,
+    named: Option<Named>,
+}
+
+/// A pad in every version of a board: its part and number, or its place when it has no part.
+#[derive(Clone)]
+struct PadName {
+    part: Option<String>,
+    number: String,
+    at: Point,
+}
+
+impl PadName {
+    fn of(board: &Board, pad: usize) -> Option<Self> {
+        let pad = board.pads.get(pad)?;
+        let part = pad.component.and_then(|c| board.components.get(c));
+        Some(Self {
+            part: part.map(|c| c.designator.clone()),
+            number: pad.number.clone(),
+            at: pad.position,
+        })
+    }
+
+    fn find(&self, board: &Board) -> Option<usize> {
+        let same = (0..board.pads.len()).filter(|&i| {
+            Self::of(board, i).is_some_and(|p| p.part == self.part && p.number == self.number)
+        });
+        // Several pads of a part can share a number.
+        let far = |i: usize| board.pads[i].position.distance(self.at);
+        let nearest = same.min_by(|&a, &b| far(a).total_cmp(&far(b)));
+        nearest.filter(|&i| self.part.is_some() || far(i) < 1000.0)
+    }
+}
+
+/// What the options say by index, for a board where the pads and nets have other places in their lists.
+struct Named {
+    connection: Option<[Option<PadName>; 2]>,
+    vias_in_pads: Vec<PadName>,
+    capacitors: Vec<[PadName; 2]>,
+    passes: Vec<(String, Pass)>,
+}
+
+impl Named {
+    fn new(options: &BoardOptions, board: &Board) -> Self {
+        let pad = |&i: &usize| PadName::of(board, i);
+        let capacitors = options.capacitors.iter();
+        let passes = options.passes.iter();
+        Self {
+            connection: options.connection.map(|ends| ends.map(|i| pad(&i))),
+            vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
+            capacitors: capacitors
+                .filter_map(|[a, b]| Some([pad(a)?, pad(b)?]))
+                .collect(),
+            passes: passes
+                .filter_map(|(net, pass)| Some((board.nets.get(*net)?.name.clone(), *pass)))
+                .collect(),
+        }
+    }
+
+    /// The options for another version of the board.
+    ///
+    /// # Errors
+    /// When a pad of the connection is gone.
+    fn on(&self, board: &Board, options: &BoardOptions) -> Result<BoardOptions, Error> {
+        let find = |pad: &PadName| pad.find(board);
+        let connection = self.connection.as_ref().map(|[a, b]| {
+            let end = |pad: &Option<PadName>| pad.as_ref().and_then(find);
+            let gone = || Error::Invalid("a pad of the connection is gone".to_owned());
+            Ok([end(a).ok_or_else(gone)?, end(b).ok_or_else(gone)?])
+        });
+        let passes = self.passes.iter();
+        let capacitors = self.capacitors.iter();
+        Ok(BoardOptions {
+            connection: connection.transpose()?,
+            vias_in_pads: self.vias_in_pads.iter().filter_map(find).collect(),
+            capacitors: capacitors
+                .filter_map(|[a, b]| Some([find(a)?, find(b)?]))
+                .collect(),
+            passes: passes
+                .filter_map(|(net, pass)| Some((board.net_by_name(net)?, *pass)))
+                .collect(),
+            ..options.clone()
+        })
+    }
 }
 
 impl Autoroute {
@@ -87,11 +176,16 @@ impl Autoroute {
     pub fn route(&mut self, board: &Snapshot) -> Result<Vec<Change>, Error> {
         self.open.clear();
         self.mended.clear();
+        self.bonded.clear();
         let options = self.options.clone();
-        self.with(board, &options)
+        self.named = Some(Named::new(&options, &board.board));
+        let (changes, bonded) = self.with(board, &options)?;
+        self.bonded = bonded;
+        Ok(changes)
     }
 
-    /// New copper for the nets of the conflicts, on the board as it is now.
+    /// New copper for the nets of the conflicts, on the board as it is now. Pads and nets that the options name by
+    /// index are those of the board that [`route`](Self::route) had.
     pub fn again(&mut self, now: &Snapshot, conflicts: &[Conflict]) -> Vec<Change> {
         let nets = conflicts.iter().filter_map(|c| c.net.as_deref());
         let nets = nets.filter_map(|name| now.board.net_by_name(name));
@@ -99,22 +193,42 @@ impl Autoroute {
         if nets.is_empty() {
             return Vec::new();
         }
-        for net in &nets {
-            let name = &now.board.nets[*net].name;
-            self.open.remove(name);
-            self.mended.remove(name);
-        }
-        let options = BoardOptions {
-            nets: NetSelect::Nets(nets.into_iter().collect()),
-            ..self.options.clone()
+        let options = match &self.named {
+            Some(named) => named.on(&now.board, &self.options),
+            None => Ok(self.options.clone()),
         };
-        self.with(now, &options).unwrap_or_else(|error| {
+        let changes = options.and_then(|options| {
+            // A connection counts in place of the nets.
+            let other = |[pad, _]: [usize; 2]| {
+                let net = now.board.pads.get(pad).and_then(|p| p.net);
+                net.is_none_or(|net| !nets.contains(&net))
+            };
+            if options.connection.is_some_and(other) {
+                return Ok(Vec::new());
+            }
+            for net in &nets {
+                let name = &now.board.nets[*net].name;
+                self.open.remove(name);
+                self.mended.remove(name);
+            }
+            let options = BoardOptions {
+                nets: NetSelect::Nets(nets.iter().copied().collect()),
+                ..options
+            };
+            self.with(now, &options).map(|(changes, _)| changes)
+        });
+        changes.unwrap_or_else(|error| {
             self.errors.push(error);
             Vec::new()
         })
     }
 
-    fn with(&mut self, on: &Snapshot, options: &BoardOptions) -> Result<Vec<Change>, Error> {
+    /// The changes, and the nets that go together.
+    fn with(
+        &mut self,
+        on: &Snapshot,
+        options: &BoardOptions,
+    ) -> Result<(Vec<Change>, Vec<Vec<String>>), Error> {
         // The changes only add copper, so nothing on the board may move for it.
         let options = BoardOptions {
             movable: None,
@@ -133,8 +247,11 @@ impl Autoroute {
         let open = routed.open.into_iter();
         self.open.extend(open.map(|s| (name(s.net), s.reason)));
         self.mended.extend(routed.mended.into_iter().map(name));
+        let bonds = routed.bonds.into_iter();
+        let bonds = bonds.map(|nets| nets.into_iter().map(name).collect());
         let tracks = &board.tracks[routed.first_track..];
-        Ok(copper(&on.board, tracks, &board.vias[routed.first_via..]))
+        let changes = copper(&on.board, tracks, &board.vias[routed.first_via..]);
+        Ok((changes, bonds.collect()))
     }
 }
 
@@ -266,5 +383,89 @@ mod tests {
 
         router.cancel.cancel();
         assert_eq!(router.route(&board()), Err(Error::Cancelled));
+    }
+
+    fn across(x: f64, y: [f64; 2]) -> Track {
+        Track {
+            layer: Layer::TOP_COPPER,
+            width: 200_000,
+            shape: Shape::Line {
+                start: Point::from_mm(x, y[0]),
+                end: Point::from_mm(x, y[1]),
+            },
+            net: None,
+            component: None,
+        }
+    }
+
+    /// AR-BRD-28
+    #[test]
+    fn a_pair_is_laid_whole_or_not_at_all() {
+        let mut start = board();
+        start.board.nets.truncate(2);
+        start.board.nets[0].name = "D_P".into();
+        start.board.nets[1].name = "D_N".into();
+        start.board.pads.truncate(4);
+        for (pad, y) in start.board.pads.iter_mut().zip([5.3, 5.3, 4.7, 4.7]) {
+            pad.position.y = Point::from_mm(0.0, y).y;
+            pad.shape = ecad_model::board::PadShape::Rect;
+            pad.size.height = 300_000;
+        }
+        let mut router = Autoroute::new(BoardOptions {
+            pairs: super::super::Pairs::Coupled { gap: 200_000 },
+            ..BoardOptions::from(&start.rules)
+        });
+        let changes = router.route(&start).unwrap();
+        assert_eq!(router.bonded, [["D_P", "D_N"]]);
+        assert_eq!(router.open, BTreeMap::new());
+
+        // Something is in the way of one of them.
+        let mut target = Memory(start.clone());
+        target.0.board.tracks = vec![across(10.0, [5.35, 6.0])];
+        let options = Options {
+            bonded: router.bonded.clone(),
+            ..Options::default()
+        };
+        let report = run(&mut target, &start, changes, &options, |now, c| {
+            assert_eq!(c.len(), 2);
+            router.again(now, c)
+        });
+        report.unwrap();
+        let tracks = target.0.board.tracks.iter();
+        let nets: BTreeSet<_> = tracks.filter_map(|t| t.net).collect();
+        assert_ne!(nets.len(), 1, "{:?}", router.open);
+    }
+
+    /// AR-BRD-29
+    #[test]
+    fn indices_in_the_options_are_those_of_the_first_board() {
+        let start = board();
+        let mut router = Autoroute::new(BoardOptions {
+            connection: Some([0, 1]),
+            ..BoardOptions::from(&start.rules)
+        });
+        let changes = router.route(&start).unwrap();
+        let mut target = Memory(start.clone());
+        target.0.board.tracks = vec![across(10.0, [4.0, 6.0])];
+        target.0.board.pads.reverse();
+        let options = Options::default();
+        let report = run(&mut target, &start, changes, &options, |now, c| {
+            router.again(now, c)
+        });
+        assert_eq!(report.unwrap().conflicts, []);
+        assert_eq!(router.errors, []);
+        let mut new = target.0.board.tracks[1..].iter();
+        assert!(new.all(|t| t.net == Some(0)));
+
+        // One end is gone.
+        target.0.board.pads.retain(|p| p.net != Some(0));
+        let conflict = ecad_edit::Conflict {
+            changes: Vec::new(),
+            net: Some("N0".into()),
+            component: None,
+            reason: ecad_edit::Reason::NetChanged,
+        };
+        assert_eq!(router.again(&target.0, &[conflict]), []);
+        assert_eq!(router.errors.len(), 1);
     }
 }
