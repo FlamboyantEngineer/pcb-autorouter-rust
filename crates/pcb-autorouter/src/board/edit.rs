@@ -262,7 +262,7 @@ mod tests {
         let mut router = Autoroute::new(options);
         assert_eq!(router.route(&start).unwrap(), []);
         assert_eq!(router.open.keys().collect::<Vec<_>>(), ["N1"]);
-        assert!(!router.open["N1"].is_empty());
+        assert_ne!(router.open["N1"], "");
 
         router.cancel.cancel();
         assert_eq!(router.route(&board()), Err(Error::Cancelled));
