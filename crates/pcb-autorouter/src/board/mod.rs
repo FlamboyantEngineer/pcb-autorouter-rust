@@ -1,6 +1,7 @@
 //! From a board of `ecad-model` to a routing job, and from the reply back to tracks and vias.
 
 mod areas;
+mod checked;
 mod islands;
 mod lengths;
 mod packages;
@@ -23,6 +24,7 @@ use crate::protocol::{
     Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
+pub use checked::{Routed, route_board, route_board_with};
 use islands::Piece;
 pub use lengths::Impedance;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
