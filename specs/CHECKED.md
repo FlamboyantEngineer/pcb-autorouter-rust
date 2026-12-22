@@ -19,3 +19,23 @@
   take, such as nets that share a name, are among them.
 - **AR-CHK-8** `route_board_with` takes the function that fills the pours. A design tool can fill them itself that way.
 - **AR-CHK-9** After an error the board is as it was.
+
+## Desktop checks
+
+KiCad 11.0.0-rc1 on Windows 11 24H2 opened board copies in its API server. Each check
+started with a zone refill and DRC, removed editable signal copper, ran `Autoroute` with
+the board's own sizes, applied the edits, then refilled and ran DRC again.
+
+On generated two- and four-layer boards, three pre-existing open connections remained
+outside the signal job. On six layers the open count fell from five to two. Both were
+on a pair excluded from the job. All three jobs connected every selected signal. None
+added a clearance, short, hole, edge or width violation.
+
+On a generated six-layer board the router and KiCad each filled one ground polygon with
+four spokes per ground pad. With 0.2 mm clearance, a line sampled from a different pad
+at 0.001 mm intervals first reached copper at 0.204 mm in the router fill and 0.201 mm in
+KiCad's. On a larger board KiCad reported additional `starved_thermal` errors after refill.
+Check the result with the design tool, including project rules the reader cannot supply.
+
+Two Altium board copies were routed and read back through `BoardFile`. Designer 26.3.0.6
+was installed. Repour, resave and DRC inside Designer remain unverified.
