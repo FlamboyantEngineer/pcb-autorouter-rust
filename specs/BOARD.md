@@ -60,6 +60,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-21** `capacitors` names pairs of a supply pin and a capacitor. They come before those of AR-BRD-10. A pair whose pads
   are not both open on one net is ignored.
 - **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
+- **AR-BRD-23** `negotiate` is on: nets are [laid at once](ROUTING.md#all-nets-at-once) first. In a plain request it is off.
 
 ## Packages
 
@@ -77,7 +78,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.
 
-- **AR-BRD-19** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
+- **AR-BRD-25** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
   the defaults. `Autoroute::route` gives the new copper as changes.
-- **AR-BRD-20** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
+- **AR-BRD-24** `Autoroute` moves nothing on the board, whatever `movable` says.
+- **AR-BRD-26** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
   everything that fits. When the router fails it gives no changes, and `errors` has the reason.

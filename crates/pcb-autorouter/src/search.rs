@@ -1,4 +1,5 @@
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
 
 use crate::geometry::{Bounds, Geometry, covers, legal_corner_departure, pad_access_segment};
 use crate::grid::Grid;
@@ -292,6 +293,175 @@ impl<'a> Search<'a> {
             nodes,
         })
     }
+}
+
+/// Costs that stay allocated from one [`quick`] search to the next.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    nodes: Vec<Seen>,
+    touched: Vec<u32>,
+}
+
+/// The best way to a node so far.
+#[derive(Clone, Copy)]
+struct Seen {
+    cost: u32,
+    /// The heading it was entered with.
+    heading: u8,
+    /// The step that led there: a direction, `VIA_FROM` and the layer before, or `START`.
+    step: u8,
+}
+
+/// Nodes of a window from which [`quick`] trades a little length for time: it overrates the way that is left.
+const LARGE: usize = 300_000;
+const GREED: [u32; 2] = [19, 16];
+const VIA_FROM: u8 = 16;
+const START: u8 = 255;
+const UNSEEN: Seen = Seen {
+    cost: INF,
+    heading: NO_HEADING as u8,
+    step: START,
+};
+
+/// A search like [`Search::cpu`] for large windows. It keeps one heading for each node, not all nine, and so it can
+/// miss a path or find one that is a little longer. It returns the number of expanded nodes too.
+pub(crate) fn quick(
+    grid: &Grid,
+    sources: &[Anchor],
+    targets: &[Anchor],
+    scratch: &mut Scratch,
+) -> (Option<Path>, u64) {
+    let mut goals: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut area: Option<(usize, usize, usize, usize, u32)> = None;
+    for (index, anchor) in targets.iter().enumerate() {
+        let (x, y, layer) = grid.xyz(anchor.node);
+        let (min_x, min_y, max_x, max_y, layers) = area.unwrap_or((x, y, x, y, 0));
+        area = Some((
+            min_x.min(x),
+            min_y.min(y),
+            max_x.max(x),
+            max_y.max(y),
+            layers | (1 << layer),
+        ));
+        goals.entry(anchor.node).or_default().push(index);
+    }
+    let Some((min_x, min_y, max_x, max_y, layers)) = area else {
+        return (None, 0);
+    };
+    let [above, below] = if grid.edges.len() > LARGE {
+        GREED
+    } else {
+        [1, 1]
+    };
+    let estimate = |x: usize, y: usize, layer: usize| {
+        heuristic(
+            x.abs_diff(x.clamp(min_x, max_x)) as u32,
+            y.abs_diff(y.clamp(min_y, max_y)) as u32,
+            layers & (1 << layer) != 0,
+        ) / below
+            * above
+    };
+    let Scratch { nodes, touched } = scratch;
+    for node in touched.drain(..) {
+        nodes[node as usize] = UNSEEN;
+    }
+    if nodes.len() < grid.edges.len() {
+        nodes.resize(grid.edges.len(), UNSEEN);
+    }
+    // Nearest first, and of those the one that has come furthest.
+    let mut open = BinaryHeap::new();
+    let entry = |node: usize, cost: u32, rest: u32| {
+        let order = (u64::from(cost + rest) << 32) | u64::from(INF - cost);
+        Reverse((order, node as u32))
+    };
+    let mut origins: BTreeMap<usize, usize> = BTreeMap::new();
+    for (index, anchor) in sources.iter().enumerate() {
+        let seen = &mut nodes[anchor.node];
+        if anchor.cost < seen.cost {
+            if seen.cost == INF {
+                touched.push(anchor.node as u32);
+            }
+            *seen = Seen {
+                cost: anchor.cost,
+                heading: anchor.heading as u8,
+                step: START,
+            };
+            origins.insert(anchor.node, index);
+            let (x, y, layer) = grid.xyz(anchor.node);
+            open.push(entry(anchor.node, anchor.cost, estimate(x, y, layer)));
+        }
+    }
+    let mut best: Option<(u32, usize, usize)> = None;
+    let mut expanded = 0;
+    while let Some(Reverse((order, node))) = open.pop() {
+        let (cost, node) = (INF - (order as u32), node as usize);
+        let seen = nodes[node];
+        if cost != seen.cost {
+            continue;
+        }
+        if best.is_some_and(|(least, ..)| (order >> 32) as u32 >= least) {
+            break;
+        }
+        expanded += 1;
+        let heading = usize::from(seen.heading);
+        for &goal in goals.get(&node).into_iter().flatten() {
+            let anchor = &targets[goal];
+            let fits = anchor.heading == NO_HEADING
+                || step_cost(heading, (anchor.heading + 4) % 8).is_some();
+            let total = cost + anchor.cost;
+            if fits && best.is_none_or(|(least, ..)| total < least) {
+                best = Some((total, node, goal));
+            }
+        }
+        let (x, y, layer) = grid.xyz(node);
+        grid.successors(node * HEADINGS + heading, |next, step| {
+            let (next, heading) = (next / HEADINGS, next % HEADINGS);
+            let total = cost + step;
+            let known = &mut nodes[next];
+            if total >= known.cost {
+                return;
+            }
+            if known.cost == INF {
+                touched.push(next as u32);
+            }
+            let (step, rest) = if heading == NO_HEADING {
+                let rest = estimate(x, y, next / grid.plane());
+                (VIA_FROM + layer as u8, rest)
+            } else {
+                let (dx, dy) = DIRECTIONS[heading];
+                let x = x.wrapping_add_signed(dx as isize);
+                let y = y.wrapping_add_signed(dy as isize);
+                (heading as u8, estimate(x, y, layer))
+            };
+            *known = Seen {
+                cost: total,
+                heading: heading as u8,
+                step,
+            };
+            open.push(entry(next, total, rest));
+        });
+    }
+    let Some((_, mut node, target)) = best else {
+        return (None, expanded);
+    };
+    let mut way = vec![node];
+    while nodes[node].step != START {
+        let step = nodes[node].step;
+        node = if step >= VIA_FROM {
+            usize::from(step - VIA_FROM) * grid.plane() + node % grid.plane()
+        } else {
+            let (dx, dy) = DIRECTIONS[usize::from(step)];
+            node.wrapping_add_signed(-(dx as isize) - dy as isize * grid.width as isize)
+        };
+        way.push(node);
+    }
+    way.reverse();
+    let path = Path {
+        source: sources[origins[&node]].clone(),
+        target: targets[target].clone(),
+        nodes: way,
+    };
+    (Some(path), expanded)
 }
 
 pub(crate) fn heading(a: Point, b: Point) -> usize {

@@ -34,6 +34,7 @@ gives the same to other languages, as JSON.
 | Pours | Ground planes, supplies that share a plane, and copper areas, filled with clearances and thermal reliefs |
 | Check | Fills the pours again after routing, and repairs or takes back what cut a connection |
 | Order | Power, then fast signals, then the others; the nets with the fewest ways out first |
+| Many nets | Laid at once, crossing at first, and giving way to each other round by round until none cross |
 | Differential pairs | Side by side on one layer, with limits on length and difference in length |
 | Lengths | Limits for one net, or equal lengths over a group, with bumps where a net is too short |
 | Impedance | One width on one layer beside a ground plane, when you give the width |
