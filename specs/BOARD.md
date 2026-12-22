@@ -46,3 +46,12 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-13** `Plan::apply` adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
 - **AR-BRD-14** New vias are covered by solder mask.
+
+## Boards that change meanwhile
+
+With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.
+
+- **AR-BRD-15** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
+  the defaults. `Autoroute::route` gives the new copper as changes.
+- **AR-BRD-16** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
+  everything that fits. When the router fails it gives no changes, and `errors` has the reason.

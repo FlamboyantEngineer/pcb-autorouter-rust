@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/FlamboyantEngineer/pcb-autorouter-rust"
 
 [workspace.dependencies]
+ecad-edit = { path = "../pcb-viewer-rust/crates/ecad-edit", default-features = false }
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", default-features = false }
 pcb-autorouter = { path = "crates/pcb-autorouter", version = "0.1.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

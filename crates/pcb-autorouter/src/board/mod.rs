@@ -1,5 +1,7 @@
 //! From a board of `ecad-model` to a routing job, and from the reply back to tracks and vias.
 
+#[cfg(feature = "edit")]
+mod edit;
 mod islands;
 mod packages;
 mod shapes;
@@ -11,6 +13,9 @@ use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::length::{infer_diff_pairs, is_power_net};
 use ecad_model::outline::board_regions;
+
+#[cfg(feature = "edit")]
+pub use edit::Autoroute;
 
 use crate::error::Error;
 use crate::geometry::Geometry;
