@@ -3,12 +3,14 @@
 ## Clearance
 
 - **AR-GEO-1** New copper keeps the clearance of AR-REQ-4 to all copper of other nets, measured on the
-  shapes themselves, not on grid cells. Exactly the clearance is enough.
+  shapes themselves, not on grid cells. Exactly the clearance is enough, beside a track, a pad, a via and any
+  other copper. Without a clearance it still does not touch copper of other nets.
 - **AR-GEO-2** New copper stays inside the outline and outside the cut-outs. Its distance to them is at
-  least the larger of `edge_clearance_nm` and the net's clearance.
+  least the larger of `edge_clearance_nm` and the net's clearance. Without both it still does not touch them.
 - **AR-GEO-3** A new via keeps its clearance on every layer of the board.
 - **AR-GEO-4** The wall of a new hole keeps `min_hole_to_hole_nm` to the wall of every other hole, also on
-  its own net. A slot counts as the circle around it.
+  its own net. A slot counts as the circle around it. `drills` keep only new holes away: a hole that tracks have
+  to avoid also needs an obstacle.
 - **AR-GEO-5** The whole land of a new via stays off every pad, also of its own net, unless the pad is in
   `via_in_pad_approved`.
 

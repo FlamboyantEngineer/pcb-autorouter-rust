@@ -588,6 +588,8 @@ fn copper_that_may_shift_makes_room() {
         pad(1, 2.0, 9.0),
         pad(1, 18.0, 9.0),
     ];
+    // No way around the pads of B.
+    board.outlines = vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 9.8))];
     // B dips so low that A does not fit between it and the keep-out below.
     let way = [[2.0, 9.0], [5.0, 6.0], [5.8, 5.2], [14.2, 5.2], [18.0, 9.0]];
     board.tracks = way
