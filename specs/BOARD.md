@@ -8,12 +8,18 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out.
   Arcs become lines that are at most 0.5 µm off, and clearances make up for it.
 - **AR-BRD-2** Pads, tracks, vias, holes, copper drawings and copper texts are obstacles with their own shape
-  on each layer. A text counts as a box. A drawing that erases copper is not used.
+  on each layer. A text counts as a box. A drawing that erases copper is not used. A pad's hole that is not all
+  inside its land is in the way by itself, on every layer: with the net of the pad when it is plated, else for all nets.
 - **AR-BRD-3** New tracks go on all copper layers without a plane. A plane is a layer that the board lists as
   negative, or an inner layer with a pour of a net and no tracks. `routing_layers` replaces this choice.
-- **AR-BRD-4** A pour is no obstacle: it is filled again after routing. A zone whose one fill is its outline,
-  and a zone of a component, is a fixed area and stays in the way.
+- **AR-BRD-4** A pour is no obstacle: it is filled again after routing. A zone whose one fill is its outline with the
+  same holes, and a zone of a component, is a fixed area and stays in the way.
 - **AR-BRD-5** A keep-out for tracks or for vias keeps both away. Other keep-outs do not count.
+- **AR-BRD-28** The direction in which an outline or a hole is drawn has no meaning.
+- **AR-BRD-29** One odd item does not refuse the board. A hole of size 0 is no hole. Copper more than 2 m from the
+  origin is cut off there. A net number that the board does not have counts as no net. A capacitor pair that is
+  named twice counts once, and a pad without copper cannot be in `vias_in_pads`. The outline, the grid and the
+  distances in the options have to be inside the [limits](REQUEST.md) of a request.
 
 ## Nets
 
@@ -21,9 +27,11 @@ The module `board` (feature `board`, on by default) makes a request from a board
   the job when its pads are in more than one connected part. New tracks can start at a pad, and at vias and
   track ends on the grid.
 - **AR-BRD-7** A pour with a fill connects what the fill touches. A pour without a fill counts only on a plane,
-  where it connects the plated holes and vias inside it. Smaller pours inside it are left out.
+  where it connects the plated holes and vias inside it. Where a pour of another net wins, it connects nothing: that is
+  the one with the higher priority, and with the same priority the smaller one.
 - **AR-BRD-8** Pads outside a pour of their net can reach it with a via. Up to 256 places for one are offered,
-  near the pads and clear of everything.
+  near the pads and clear of everything. After 500,000 places of one net that do not fit the search ends with what it
+  has.
 - **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: named `GND`, `AGND`, `DGND`, `PGND`, `VSS` or
   `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a clock name (`CLK`, `SCK`,
   `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
@@ -61,6 +69,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
   are not both open on one net is ignored.
 - **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
 - **AR-BRD-23** `negotiate` is on: nets are [laid at once](ROUTING.md#all-nets-at-once) first. In a plain request it is off.
+- **AR-BRD-26** A net stays open when one of its pads should have copper but has a size of 0 or is more than 2 m from the
+  origin. So does `connection` when one of its pads has no copper.
+- **AR-BRD-27** A net whose pads are all connected is in the job when it has a plane that they do not reach, filled or not:
+  it gets a via. When there is no place for one, it stays open.
 
 ## Packages
 
@@ -73,6 +85,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
 - **AR-BRD-14** New vias are covered by solder mask.
+- **AR-BRD-30** `Plan::bonds` names the nets that are routed together
+  or not at all, and `Plan::shifted` the copper that made room.
 
 ## Boards that change meanwhile
 

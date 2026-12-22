@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use ecad_model::board::{Board, NetId};
+use ecad_model::board::{Board, NetId, Track, Via};
 use ecad_model::geometry::Shape;
 
 use super::{NetSelect, Planner, shapes};
@@ -24,6 +24,15 @@ pub struct Movable {
     pub region: Option<[ecad_model::Point; 2]>,
     /// How far any point may go, in nanometres. At most 5 mm.
     pub distance: i64,
+}
+
+/// Tracks and vias of a board that made room, each with its index on the board and as it is afterwards.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shifted {
+    /// The tracks.
+    pub tracks: Vec<(usize, Track)>,
+    /// The vias.
+    pub vias: Vec<(usize, Via)>,
 }
 
 impl Planner<'_> {
@@ -135,6 +144,18 @@ impl Planner<'_> {
 
 /// Puts the tracks and vias of the board where the edits say.
 pub(super) fn apply(board: &mut Board, moves: &[MovementEdit]) {
+    let Shifted { tracks, vias } = shifted(board, moves);
+    for (index, track) in tracks {
+        board.tracks[index] = track;
+    }
+    for (index, via) in vias {
+        board.vias[index] = via;
+    }
+}
+
+/// The tracks and vias of the board that the edits shift, by index.
+pub(super) fn shifted(board: &Board, moves: &[MovementEdit]) -> Shifted {
+    let mut shifted = Shifted::default();
     for edit in moves {
         let Some((kind, index)) = edit.id.split_once(':') else {
             continue;
@@ -144,19 +165,24 @@ pub(super) fn apply(board: &mut Board, moves: &[MovementEdit]) {
         };
         match (kind, edit.after) {
             ("track", MovementPosition::Track { start, end }) => {
-                if let Some(track) = board.tracks.get_mut(index) {
-                    track.shape = Shape::Line {
+                shifted.tracks.extend(board.tracks.get(index).map(|track| {
+                    let shape = Shape::Line {
                         start: shapes::model_point(start),
                         end: shapes::model_point(end),
                     };
-                }
+                    let track = track.clone();
+                    (index, Track { shape, ..track })
+                }));
             }
             ("via", MovementPosition::Via { at }) => {
-                if let Some(via) = board.vias.get_mut(index) {
-                    via.position = shapes::model_point(at);
-                }
+                shifted.vias.extend(board.vias.get(index).map(|via| {
+                    let position = shapes::model_point(at);
+                    let via = via.clone();
+                    (index, Via { position, ..via })
+                }));
             }
             _ => {}
         }
     }
+    shifted
 }

@@ -212,7 +212,10 @@ pub(super) fn capacitors(board: &Board, rail: impl Fn(NetId) -> bool) -> Vec<(us
             .component
             .and_then(|component| board.components.get(component))
     };
-    let ground = |net: Option<NetId>| net.is_some_and(|net| is_ground(&board.nets[net].name));
+    let ground = |net: Option<NetId>| {
+        net.and_then(|net| board.nets.get(net))
+            .is_some_and(|net| is_ground(&net.name))
+    };
     let by_component = pads_by_component(board);
     let mut capacitors = Vec::new();
     for pads in by_component.values() {

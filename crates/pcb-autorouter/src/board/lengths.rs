@@ -198,7 +198,7 @@ impl Planner<'_> {
             let mut pieces = island.iter();
             pieces.any(|&piece| self.pieces[piece].pad.is_some())
         };
-        islands(&self.pieces)
+        islands(&self.pieces, &self.claims)
             .into_iter()
             .filter(|(_, islands)| islands.iter().filter(has_pad).count() > 1)
             .map(|(net, _)| net)

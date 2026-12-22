@@ -6,11 +6,10 @@ use ecad_model::board::{Board, NetId, Track, Via};
 
 use super::islands::islands;
 use super::movable;
-use super::shapes;
+use super::shapes::{self, Region};
 use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
 use crate::error::Error;
-use crate::geometry::distance_squared;
-use crate::protocol::{Point, Polygon, RefillRisk, Reply};
+use crate::protocol::{Point, RefillRisk, Reply};
 use crate::router::{CancelToken, Router};
 
 /// Attempts to find other ways for tracks that cut a pour.
@@ -28,7 +27,7 @@ const SLACK: f64 = 50_000.0;
 #[derive(Clone, Debug)]
 pub struct Routed {
     /// The reply of the first job. Later jobs replaced part of its copper: what counts is on the board. Its
-    /// `moves` are the tracks and vias that were shifted.
+    /// `moves` are the tracks and vias that were shifted. There are none when all new copper was taken back.
     pub reply: Reply,
     /// The new tracks are those of the board from this index on.
     pub first_track: usize,
@@ -91,10 +90,13 @@ pub fn route_board_with(
         cancel,
         fill,
         fills: 0,
+        shifted: false,
+        skipped: BTreeSet::new(),
         bonds: Vec::new(),
         reasons: BTreeMap::new(),
     };
-    let (mut copper, reply) = work.route(&Copper::new(), options.nets.clone(), Job::First, &[])?;
+    let (mut copper, mut reply) =
+        work.route(&Copper::new(), options.nets.clone(), Job::First, &[])?;
     let mut state = work.check(copper.clone())?;
 
     let mut detours = BTreeSet::new();
@@ -162,22 +164,32 @@ pub fn route_board_with(
         let reason = "Its tracks would cut a pour that connects other pads".to_owned();
         work.reasons.insert(*net, reason);
     }
-    if state.cost.0 > 0 {
-        // Nothing new is left, so it is the shifted copper that did it.
+    if work.shifted && state.copper.is_empty() {
+        // Nothing new is left that needs the room.
         work.base = start;
+        work.shifted = false;
+        reply.moves.clear();
         state = work.check(Copper::new())?;
     }
-    let chosen = match options.connection {
+    let mut open: Vec<NetId> = match options.connection {
         Some(pads) => {
-            let [from, to] = pads.map(|pad| state.after.islands[state.after.pads[&pad]]);
-            let net = state.board.pads[pads[0]].net;
-            net.filter(|_| from != to).into_iter().collect()
+            let islands = pads.map(|pad| {
+                let piece = state.after.pads.get(&pad)?;
+                Some(state.after.islands[*piece])
+            });
+            let net = state.board.pads.get(pads[0]).and_then(|pad| pad.net);
+            net.filter(|_| islands[0].is_none() || islands[0] != islands[1])
+                .into_iter()
+                .collect()
         }
         None => options.nets.nets(&state.board),
     };
-    let open = chosen
+    if options.connection.is_none() {
+        let parted = |net: &NetId| state.after.parts.get(net).is_some_and(|parts| *parts > 1);
+        open.retain(|net| parted(net) || work.skipped.contains(net));
+    }
+    let open = open
         .into_iter()
-        .filter(|net| state.after.parts.get(net).is_some_and(|parts| *parts > 1))
         .map(|net| Skipped {
             net,
             reason: work
@@ -234,14 +246,14 @@ impl Joined {
         planner.vias();
         planner.zones();
         planner.drawings();
-        let pieces = planner.pieces;
+        let pieces = std::mem::take(&mut planner.pieces);
         let mut joined = Self {
             islands: vec![0; pieces.len()],
             pads: BTreeMap::new(),
             parts: BTreeMap::new(),
             pieces,
         };
-        let all = islands(&joined.pieces);
+        let all = islands(&joined.pieces, &planner.claims);
         let all = all
             .into_iter()
             .flat_map(|(net, islands)| islands.into_iter().map(move |island| (net, island)));
@@ -279,6 +291,10 @@ struct Work<'a> {
     cancel: &'a CancelToken,
     fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
     fills: usize,
+    /// Copper of the base is not where it was when the pours were filled.
+    shifted: bool,
+    /// Nets that the first job left out.
+    skipped: BTreeSet<NetId>,
     /// Nets that are routed together or not at all.
     bonds: Vec<BTreeSet<NetId>>,
     /// Why nets stay open.
@@ -292,7 +308,7 @@ impl Work<'_> {
             board.tracks.extend_from_slice(tracks);
             board.vias.extend_from_slice(vias);
         }
-        if !copper.is_empty() {
+        if self.shifted || !copper.is_empty() {
             self.fills += 1;
             (self.fill)(&mut board)?;
         }
@@ -320,15 +336,12 @@ impl Work<'_> {
             .router
             .route_with(&plan.request, self.cancel, |_, _| {})?;
         let id = |name: &String| board.nets.iter().position(|net| net.name == *name);
-        let pairs = plan.request.differential_pairs.iter();
-        let pairs = pairs.map(|pair| vec![&pair.positive_net, &pair.negative_net]);
-        let groups = plan.request.length_matches.iter();
-        let groups = groups.map(|group| group.nets.iter().collect());
-        self.bonds.extend(
-            pairs
-                .chain(groups)
-                .map(|nets| nets.into_iter().filter_map(id).collect()),
-        );
+        let bonds = plan.bonds().into_iter();
+        self.bonds
+            .extend(bonds.map(|nets| nets.iter().filter_map(id).collect()));
+        if job == Job::First {
+            self.skipped.extend(plan.skipped.iter().map(|net| net.net));
+        }
         for skipped in &plan.skipped {
             self.reasons.insert(skipped.net, skipped.reason.clone());
         }
@@ -338,6 +351,7 @@ impl Work<'_> {
             }
         }
         movable::apply(&mut self.base, &reply.moves);
+        self.shifted |= !reply.moves.is_empty();
         let mut found = Copper::new();
         let (tracks, vias) = plan.copper(&board, &reply);
         for track in tracks {
@@ -363,9 +377,10 @@ impl Work<'_> {
         }
         let board = self.board(&copper)?;
         let after = Joined::new(&board, self.options)?;
-        let mut parts: BTreeMap<usize, (NetId, BTreeSet<usize>)> = BTreeMap::new();
+        let mut parts: BTreeMap<usize, (NetId, BTreeSet<Option<usize>>)> = BTreeMap::new();
         for (pad, &piece) in &self.before.pads {
-            let now = after.islands[after.pads[pad]];
+            // Pads do not change, but the function that fills the pours can do anything.
+            let now = after.pads.get(pad).map(|&piece| after.islands[piece]);
             let net = self.before.pieces[piece].net;
             let entry = parts.entry(self.before.islands[piece]);
             entry.or_insert((net, BTreeSet::new())).1.insert(now);
@@ -406,12 +421,12 @@ impl Work<'_> {
         let layers = self.base.copper_layers();
         let mut blamed: BTreeMap<NetId, Vec<Place>> = BTreeMap::new();
         for &lost in &state.lost {
-            let old: Vec<&(usize, Polygon)> = self
+            let old: Vec<&(usize, Region)> = self
                 .before
                 .pieces
                 .iter()
-                .filter(|piece| piece.net == lost)
-                .filter_map(|piece| piece.pour.as_ref())
+                .filter(|piece| piece.net == lost && piece.pour.is_some())
+                .flat_map(|piece| &piece.copper)
                 .collect();
             let now: Vec<(usize, &Piece)> = state
                 .after
@@ -428,7 +443,7 @@ impl Work<'_> {
                 for (layer, line, width) in items(copper, &layers) {
                     if !old
                         .iter()
-                        .any(|(own, area)| *own == layer && distance(line, area) <= width / 2.0)
+                        .any(|(own, area)| *own == layer && area.is_near(line, width / 2.0))
                     {
                         continue;
                     }
@@ -438,20 +453,19 @@ impl Work<'_> {
                         .min_width
                         .max(self.options.rules.clearance);
                     let reach = width / 2.0 + clearance as f64 + SLACK;
-                    let parts: BTreeSet<usize> =
-                        now.iter()
-                            .filter(|(_, piece)| {
-                                let reach = if piece.pad.is_some() {
-                                    PAD_REACH
-                                } else {
-                                    reach
-                                };
-                                piece.copper.iter().any(|(own, area)| {
-                                    *own == layer && distance(line, area) <= reach
-                                })
-                            })
-                            .map(|&(index, _)| state.after.islands[index])
-                            .collect();
+                    let parts: BTreeSet<usize> = now
+                        .iter()
+                        .filter(|(_, piece)| {
+                            let reach = if piece.pad.is_some() {
+                                PAD_REACH
+                            } else {
+                                reach
+                            };
+                            let mut copper = piece.copper.iter();
+                            copper.any(|(own, area)| *own == layer && area.is_near(line, reach))
+                        })
+                        .map(|&(index, _)| state.after.islands[index])
+                        .collect();
                     let margin = (width / 2.0) as i64 + 3 * spread * self.options.grid;
                     let place = (
                         layers[layer].key(),
@@ -532,17 +546,4 @@ fn items<'a>(
         (0..layers.len()).map(move |layer| (layer, [at, at], via.diameter as f64))
     });
     tracks.chain(vias)
-}
-
-/// From a line to an area, 0 inside.
-fn distance(line: [Point; 2], area: &[Point]) -> f64 {
-    if crate::geometry::inside(line[0], area) {
-        return 0.0;
-    }
-    let next = area.iter().cycle().skip(1);
-    area.iter()
-        .zip(next)
-        .map(|(&a, &b)| distance_squared(line[0], line[1], a, b))
-        .fold(f64::INFINITY, f64::min)
-        .sqrt()
 }
