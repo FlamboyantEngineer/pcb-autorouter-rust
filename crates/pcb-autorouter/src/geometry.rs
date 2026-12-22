@@ -55,7 +55,7 @@ pub(crate) fn cross(a: Point, b: Point, c: Point) -> i128 {
         - i128::from(b[1] - a[1]) * i128::from(c[0] - a[0])
 }
 
-fn edges(polygon: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
+pub(crate) fn edges(polygon: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     polygon
         .iter()
         .copied()

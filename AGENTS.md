@@ -1,7 +1,7 @@
 # Build instructions
 
-- Use Python 3.11+ and Rust 1.95+ from this repository root. The build script needs a checkout of
-  `pcb-viewer-rust` beside this one. Read the commands in [README.md](README.md).
+- Use Python 3.11+ and Rust 1.95+ from this repository root. Cargo needs
+  `../pcb-viewer-rust/crates/ecad-model`, and the build script is in that repository too. Read the commands in [README.md](README.md).
 - Run every top-level compile, check, test, lint, benchmark, release and WASM build through
   `python scripts/clean-build.py` (use `python3` on Linux and WSL). It runs the script of the same name in
   `../pcb-viewer-rust` for this checkout; change and test it there. Only formatting and other non-compiling

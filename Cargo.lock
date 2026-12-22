@@ -150,6 +150,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecad-model"
+version = "0.1.0"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -484,6 +488,7 @@ name = "pcb-autorouter"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "ecad-model",
  "pollster",
  "serde",
  "serde_json",

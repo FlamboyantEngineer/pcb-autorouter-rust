@@ -42,10 +42,11 @@ A program that contains the library must carry this notice.
 
 ## Dependencies
 
-Cargo fetches them; no source is committed here.
+Cargo fetches them; no source is committed here. `ecad-model` comes from a checkout of pcb-viewer-rust.
 
 | Crate | Use | License |
 | --- | --- | --- |
+| `ecad-model` | The board, only with `board` | MIT OR Apache-2.0 |
 | `serde` | The JSON form of requests and replies | MIT OR Apache-2.0 |
 | `serde_json` | JSON in the program and the tests | MIT OR Apache-2.0 |
 | `wgpu` | GPU search, only with the feature `gpu` | MIT OR Apache-2.0 |

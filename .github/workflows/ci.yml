@@ -23,7 +23,7 @@ jobs:
           cd pcb-autorouter-rust
           git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch origin "${GITHUB_REF}"
           git checkout --detach "${GITHUB_SHA}"
-      # The build script comes from a sibling checkout of pcb-viewer-rust: the branch with the same
+      # ecad-model and the build script come from a sibling checkout of pcb-viewer-rust: the branch with the same
       # name when there is one, then dev, then main. Set SIBLING_REPO_TOKEN (read access to
       # pcb-viewer-rust) when that repository is private.
       - name: Check out pcb-viewer-rust next to it
@@ -47,7 +47,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
       - name: Format
         working-directory: pcb-autorouter-rust
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Lint, test, document and check the library for the web in one clean build
         working-directory: pcb-autorouter-rust
         env:
@@ -56,6 +56,7 @@ jobs:
         run: >-
           python3 scripts/clean-build.py clippy --locked --workspace --all-targets -- -D warnings
           ::: clippy --locked --workspace --all-targets --all-features -- -D warnings
+          ::: clippy --locked --package pcb-autorouter --all-targets --no-default-features -- -D warnings
           ::: test --locked --workspace
           ::: test --locked --workspace --all-features -- --include-ignored
           ::: doc --locked --workspace --no-deps --all-features

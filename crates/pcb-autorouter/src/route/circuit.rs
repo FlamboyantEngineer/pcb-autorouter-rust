@@ -227,8 +227,9 @@ impl CircuitSearch<'_, '_> {
         source: &[Terminal],
         target: &[Terminal],
     ) -> Result<bool, Error> {
-        if self.same_layer(router, source, target, false)?.is_some()
-            || self.same_layer(router, source, target, true)?.is_some()
+        // A via beside the pads is a shorter way to the rail than a track to a distant pad.
+        if self.same_layer(router, source, target, true)?.is_some()
+            || self.same_layer(router, source, target, false)?.is_some()
         {
             return Ok(true);
         }

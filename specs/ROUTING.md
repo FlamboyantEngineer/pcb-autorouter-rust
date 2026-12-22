@@ -33,7 +33,7 @@
 ## Supply pins and capacitors
 
 - **AR-RT-11** A pair is joined by a track on its own layer when the two pads are at most 12 mm apart. Then
-  one via, off the pads, feeds both from the rail.
+  one via, off the pads, feeds both from the rail. A plane of the rail is tried before its other pads.
 - **AR-RT-12** Other branches of the rail do not join that track or those pads.
 
 ## Making room

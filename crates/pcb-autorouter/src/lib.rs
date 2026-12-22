@@ -5,6 +5,9 @@
 //! board edge, the copper that is there, the rules and the nets. The [`Reply`] has the new copper,
 //! the nets that stay open and what was in their way.
 //!
+//! For a board of `ecad-model`, the module `board` (a default feature) makes the request and puts the
+//! result back.
+//!
 //! ```
 //! use pcb_autorouter::{Net, Request, Terminal, route};
 //!
@@ -32,6 +35,8 @@
 //! The router checks clearances to everything in the request, but it does not know every rule of a
 //! design tool. Fill the pours again and run the tool's own check before you keep the result.
 
+#[cfg(feature = "board")]
+pub mod board;
 mod clock;
 mod error;
 mod geometry;
