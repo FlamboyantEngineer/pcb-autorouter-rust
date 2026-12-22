@@ -151,6 +151,7 @@ name = "pcb-autorouter"
 version = "0.1.0"
 dependencies = [
  "ecad-model",
+ "i_overlay",
  "serde",
 ]
 

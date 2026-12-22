@@ -244,7 +244,7 @@ pub(super) fn touch(a: &[Point], b: &[Point]) -> bool {
             .any(|(c, d)| edges(few).any(|(a, b)| lines_meet(a, b, c, d)))
 }
 
-fn lines_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
+pub(super) fn lines_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
     Bounds::between(a, b).intersects(Bounds::between(c, d))
         && cross(a, b, c).signum() * cross(a, b, d).signum() <= 0
         && cross(c, d, a).signum() * cross(c, d, b).signum() <= 0

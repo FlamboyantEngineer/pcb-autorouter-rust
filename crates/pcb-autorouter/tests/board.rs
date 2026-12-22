@@ -370,7 +370,7 @@ fn only_the_chosen_nets_are_routed() {
         board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
     }
     let options = BoardOptions {
-        nets: Some(vec![1]),
+        nets: vec![1].into(),
         ..BoardOptions::default()
     };
     let plan = Plan::new(&board, &options).unwrap();
