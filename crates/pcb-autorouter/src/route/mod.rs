@@ -578,6 +578,13 @@ impl Job {
                 pair_attempted[pair_index] = true;
                 let pair = &request.differential_pairs[pair_index];
                 let members = pair_members[pair_index];
+                if self.cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                for member in members {
+                    let net = &request.nets[member];
+                    progress(&net.name, net.pass);
+                }
                 let (result, copper) = differential::route(
                     movement.as_ref().unwrap_or(request),
                     pair,
@@ -680,6 +687,9 @@ impl Job {
                 }
             }
         }
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let routed: Vec<bool> = unresolved.iter().map(Option::is_none).collect();
         let (length_matches, length_tuning) = length::match_lengths(
             movement.as_ref().unwrap_or(request),
@@ -718,7 +728,11 @@ impl Job {
                 &order,
                 &routes,
                 moves.is_empty() && unresolved.iter().all(Option::is_none),
+                &self.cancel,
             );
+            if self.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             self.metrics.optimization = Some(metrics);
             alternatives
         } else {
@@ -1520,6 +1534,7 @@ fn optimize_routes(
     order: &[usize],
     routes: &[Option<Copper>],
     eligible: bool,
+    cancel: &CancelToken,
 ) -> (Vec<QualityRoute>, OptimizationMetrics) {
     let started = Instant::now();
     let deadline =
@@ -1547,7 +1562,7 @@ fn optimize_routes(
         {
             continue;
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || cancel.is_cancelled() {
             metrics.deadline_reached = true;
             continue;
         }
@@ -1624,12 +1639,14 @@ fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
         ..Copper::default()
     })];
     request.optimization_budget_ms = Some(0);
-    let (alternatives, metrics) = optimize_routes(&request, &[0], &routes, true);
+    let (alternatives, metrics) =
+        optimize_routes(&request, &[0], &routes, true, &CancelToken::new());
     assert!(alternatives.is_empty() && metrics.deadline_reached);
     assert_eq!(metrics.before.tracks, metrics.after.tracks);
 
     request.optimization_budget_ms = Some(5_000);
-    let (alternatives, metrics) = optimize_routes(&request, &[0], &routes, true);
+    let (alternatives, metrics) =
+        optimize_routes(&request, &[0], &routes, true, &CancelToken::new());
     assert_eq!(metrics.proposed_nets, 1);
     assert_eq!((metrics.before.tracks, metrics.after.tracks), (4, 3));
     assert_eq!(metrics.before.length_nm, metrics.after.length_nm);
@@ -1637,7 +1654,7 @@ fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
     assert_eq!(routes[0].as_ref().unwrap().tracks, tracks);
 
     request.nets[0].pass = Pass::Fast;
-    let (alternatives, _) = optimize_routes(&request, &[0], &routes, true);
+    let (alternatives, _) = optimize_routes(&request, &[0], &routes, true, &CancelToken::new());
     assert_eq!(alternatives, []);
 }
 
