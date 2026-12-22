@@ -4,6 +4,7 @@ mod areas;
 mod checked;
 mod islands;
 mod lengths;
+mod movable;
 mod packages;
 mod pours;
 mod select;
@@ -27,6 +28,7 @@ use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
 use islands::Piece;
 pub use lengths::Impedance;
+pub use movable::Movable;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
 pub use select::{NetKind, NetSelect};
 use shapes::point;
@@ -90,6 +92,11 @@ pub struct BoardOptions {
     pub class_order: Vec<String>,
     /// The nets to route. The copper of all others stays and is in the way.
     pub nets: NetSelect,
+    /// Route only between these two pads, as indices into [`Board::pads`], in place of `nets`. The rest of their
+    /// net stays as it is.
+    pub connection: Option<[usize; 2]>,
+    /// Tracks and vias on the board that may shift to make room.
+    pub movable: Option<Movable>,
     /// The pass of nets where the choice by name is wrong.
     pub passes: BTreeMap<NetId, Pass>,
     /// Layers for new tracks. `None`: all without a plane. An inner layer with a pour and no tracks is a plane.
@@ -107,6 +114,9 @@ pub struct BoardOptions {
     pub vias_in_pads: Vec<usize>,
     /// Differential pairs.
     pub pairs: Pairs,
+    /// A supply pin and its capacitor, as indices into [`Board::pads`], to connect with each other first. They are in
+    /// addition to those that `capacitors_first` finds.
+    pub capacitors: Vec<[usize; 2]>,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
     /// Tracks with a set impedance, by net name.
@@ -135,6 +145,8 @@ impl Default for BoardOptions {
             net_rules: BTreeMap::new(),
             class_order: Vec::new(),
             nets: NetSelect::All,
+            connection: None,
+            movable: None,
             passes: BTreeMap::new(),
             routing_layers: None,
             grid: 100_000,
@@ -143,6 +155,7 @@ impl Default for BoardOptions {
             hole_to_hole: 250_000,
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
+            capacitors: Vec::new(),
             capacitors_first: true,
             impedance: BTreeMap::new(),
             ignore_length_rules: false,
@@ -229,8 +242,9 @@ impl Plan {
         (tracks.collect(), vias.collect())
     }
 
-    /// Adds the new tracks and vias of a reply to the board.
+    /// Adds the new tracks and vias of a reply to the board, and shifts those that made room.
     pub fn apply(&self, board: &mut Board, reply: &Reply) {
+        movable::apply(board, &reply.moves);
         let (tracks, vias) = self.copper(board, reply);
         board.tracks.extend(tracks);
         board.vias.extend(vias);
@@ -359,8 +373,10 @@ impl<'a> Planner<'a> {
         if polygon.len() < 3 || shapes::double_area(&polygon) == 0 {
             return None;
         }
+        let clearance_nm = net.map_or(0, |net| self.rules(net).clearance);
         let net = self.name(net).to_owned();
         self.request.obstacles.push(Obstacle {
+            clearance_nm,
             layer: self.request.layers[layer].clone(),
             item_id: Some(id.to_owned()),
             net,
@@ -527,6 +543,8 @@ impl<'a> Planner<'a> {
                 ..Default::default()
             };
             self.drill(via.position, &drill, via.net, through);
+            let hole = self.request.drills.last_mut().expect("just added");
+            hole.item_id = Some(id);
             self.piece(
                 via.net,
                 Piece {
@@ -736,12 +754,13 @@ impl<'a> Planner<'a> {
         self.vias();
         self.zones();
         self.drawings();
-        self.nets();
+        self.nets()?;
         self.pairs();
         self.impedances();
         self.length_rules();
         self.pours();
         self.capacitors();
+        self.movable();
         let skipped = &self.skipped;
         let names = &self.names;
         let out: BTreeSet<&str> = skipped.keys().filter_map(|&net| names[net]).collect();
@@ -768,10 +787,13 @@ impl<'a> Planner<'a> {
     }
 
     /// The open nets, each with its islands.
-    fn nets(&mut self) {
+    fn nets(&mut self) -> Result<(), Error> {
         let fanouts = packages::fanouts(self.board);
         let islands = islands::islands(&self.pieces);
-        let chosen: BTreeSet<NetId> = self.options.nets.nets(self.board).into_iter().collect();
+        let chosen: BTreeSet<NetId> = match self.options.connection {
+            Some(pads) => self.connected_net(pads)?.into_iter().collect(),
+            None => self.options.nets.nets(self.board).into_iter().collect(),
+        };
         let beside_ground = if self.options.fast_beside_ground {
             self.beside_ground()
         } else {
@@ -798,13 +820,13 @@ impl<'a> Planner<'a> {
                 continue;
             };
             // Copper without a pad is no reason to route.
-            let islands: Vec<&Vec<usize>> = all
-                .iter()
-                .filter(|island| island.iter().any(|&piece| self.pieces[piece].pad.is_some()))
-                .collect();
-            let loose = all.iter().flatten().any(|&piece| {
-                self.pieces[piece].unfilled && !islands.iter().any(|island| island.contains(&piece))
-            });
+            let islands: Vec<&Vec<usize>> =
+                all.iter().filter(|island| self.wants(island)).collect();
+            let loose = self.options.connection.is_none()
+                && all.iter().flatten().any(|&piece| {
+                    self.pieces[piece].unfilled
+                        && !islands.iter().any(|island| island.contains(&piece))
+                });
             if islands.is_empty() || islands.len() == 1 && !loose {
                 continue;
             }
@@ -878,6 +900,30 @@ impl<'a> Planner<'a> {
                 ..Net::default()
             });
         }
+        Ok(())
+    }
+
+    /// The net that two pads share.
+    fn connected_net(&self, pads: [usize; 2]) -> Result<Option<NetId>, Error> {
+        let [from, to] = pads.map(|pad| self.board.pads.get(pad).and_then(|pad| pad.net));
+        if from.is_none() || from != to || pads[0] == pads[1] {
+            return Err(Error::Invalid(format!(
+                "pads {} and {} are not two pads of one net",
+                pads[0], pads[1]
+            )));
+        }
+        Ok(from)
+    }
+
+    /// Whether an island has a pad that is to be connected.
+    fn wants(&self, island: &[usize]) -> bool {
+        island.iter().any(|&piece| {
+            let pad = self.pieces[piece].pad;
+            pad.is_some_and(|pad| {
+                let chosen = self.options.connection;
+                chosen.is_none_or(|pads| pads.contains(&pad))
+            })
+        })
     }
 
     fn terminals(
@@ -1018,7 +1064,10 @@ impl<'a> Planner<'a> {
             };
             let mut group = 0;
             for island in islands.get(&id).into_iter().flatten() {
-                let has_pad = island.iter().any(|&piece| self.pieces[piece].pad.is_some());
+                let has_pad = self.wants(island);
+                if !has_pad && self.options.connection.is_some() {
+                    continue;
+                }
                 let own = has_pad.then_some(group);
                 group += usize::from(has_pad);
                 let others: Vec<Vec<Point>> = net
@@ -1080,10 +1129,22 @@ impl<'a> Planner<'a> {
     }
 
     fn capacitors(&mut self) {
-        if !self.options.capacitors_first {
-            return;
+        let mut pairs: Vec<(usize, usize)> = self
+            .options
+            .capacitors
+            .iter()
+            .map(|&[pin, capacitor]| (pin, capacitor))
+            .filter(|(pin, _)| *pin < self.board.pads.len())
+            .collect();
+        if self.options.capacitors_first {
+            let found = packages::capacitors(self.board, |net| self.pass(net) == Pass::Power);
+            let free = |&(a, b): &(usize, usize)| {
+                let taken = pairs.iter().flat_map(|&(pin, capacitor)| [pin, capacitor]);
+                !taken.clone().any(|pad| pad == a) && !taken.clone().any(|pad| pad == b)
+            };
+            let found: Vec<_> = found.into_iter().filter(free).collect();
+            pairs.extend(found);
         }
-        let pairs = packages::capacitors(self.board, |net| self.pass(net) == Pass::Power);
         for (pin, capacitor) in pairs {
             let name = self.name(self.board.pads[pin].net);
             let on_top = packages::surface_layer(self.board, pin).map(Layer::key);

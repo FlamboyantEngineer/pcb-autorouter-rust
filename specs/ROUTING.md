@@ -43,7 +43,7 @@
   them cannot be connected again, everything goes back to what it was. `max_ripups` counts attempts.
 - **AR-RT-14** Existing copper stays, unless `movement` lists it. Then straight tracks can shift between
   their fixed ends, and a through via with its tracks. Both stay in the region and within the travel, and keep
-  all their connections. A joint of three tracks, a joint with other copper, and a net that is being
+  all their connections. The tracks that a shifted one meets keep their direction and get longer or shorter. A joint of three tracks, a joint with other copper, and a net that is being
   routed do not move.
 
 ## Clean-up

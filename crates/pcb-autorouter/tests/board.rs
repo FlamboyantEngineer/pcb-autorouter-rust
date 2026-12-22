@@ -9,7 +9,7 @@ use ecad_model::board::{
 };
 use ecad_model::geometry::{Contour, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
-use pcb_autorouter::board::{BoardOptions, Pairs, Plan, Rules};
+use pcb_autorouter::board::{BoardOptions, Movable, Pairs, Plan, Rules};
 use pcb_autorouter::{Error, Fanout, Pass, route};
 
 /// A 20 by 10 mm board with two layers and nets by these names.
@@ -532,4 +532,130 @@ fn nets_that_cannot_be_one_path_stay_open_with_their_group() {
             .contains("D1: it does not join two pads")
     );
     assert_eq!(plan.request.length_matches, []);
+}
+
+#[test]
+fn only_two_pads_are_connected() {
+    let mut board = blank(&["A", "B"]);
+    board.pads = vec![
+        pad(0, 2.0, 2.0),
+        pad(0, 8.0, 2.0),
+        pad(0, 14.0, 2.0),
+        pad(1, 2.0, 8.0),
+        pad(1, 8.0, 8.0),
+    ];
+    let options = |connection| BoardOptions {
+        connection: Some(connection),
+        ..BoardOptions::default()
+    };
+    let plan = Plan::new(&board, &options([1, 2])).unwrap();
+    assert_eq!(plan.request.nets.len(), 1);
+    let reply = route(&plan.request).unwrap();
+    plan.apply(&mut board, &reply);
+    assert!(board.tracks.iter().all(|track| {
+        let bounds = track.shape.bbox();
+        track.net == Some(0) && bounds.min.x > mm(7.0)
+    }));
+    // They are connected now, and the rest of the net is not.
+    let again = Plan::new(&board, &options([1, 2])).unwrap();
+    assert_eq!(again.request.nets, []);
+    let rest = Plan::new(&board, &BoardOptions::default()).unwrap();
+    assert_eq!(rest.request.nets.len(), 2);
+    let checked = pcb_autorouter::board::route_board(&mut board, &options([0, 1])).unwrap();
+    assert_eq!(checked.open, []);
+    assert_eq!(
+        Plan::new(&board, &BoardOptions::default())
+            .unwrap()
+            .request
+            .nets
+            .len(),
+        1
+    );
+    for wrong in [[0, 3], [0, 0], [0, 99]] {
+        assert!(matches!(
+            Plan::new(&board, &options(wrong)),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn copper_that_may_shift_makes_room() {
+    let mut board = blank(&["A", "B"]);
+    board.pads = vec![
+        pad(0, 2.0, 5.0),
+        pad(0, 18.0, 5.0),
+        pad(1, 2.0, 9.0),
+        pad(1, 18.0, 9.0),
+    ];
+    // B dips so low that A does not fit between it and the keep-out below.
+    let way = [[2.0, 9.0], [5.0, 6.0], [5.8, 5.2], [14.2, 5.2], [18.0, 9.0]];
+    board.tracks = way
+        .windows(2)
+        .map(|ends| Track {
+            layer: Layer::TOP_COPPER,
+            width: mm(0.2),
+            shape: Shape::Line {
+                start: Point::from_mm(ends[0][0], ends[0][1]),
+                end: Point::from_mm(ends[1][0], ends[1][1]),
+            },
+            net: Some(1),
+            component: None,
+        })
+        .collect();
+    board.zones.push(Zone {
+        keepout: Some(KeepOut {
+            tracks: true,
+            vias: true,
+            ..KeepOut::default()
+        }),
+        ..zone(None, Layer::TOP_COPPER, [6.0, 0.0], [14.0, 4.7])
+    });
+    let options = |movable| BoardOptions {
+        nets: vec![0].into(),
+        routing_layers: Some(vec![Layer::TOP_COPPER]),
+        movable,
+        ..BoardOptions::default()
+    };
+    let fixed = Plan::new(&board, &options(None)).unwrap();
+    assert_eq!(route(&fixed.request).unwrap().unresolved.len(), 1);
+
+    let movable = Movable {
+        nets: vec![1].into(),
+        region: None,
+        distance: mm(2.0),
+    };
+    let mut checked = board.clone();
+    let options = options(Some(movable));
+    let routed = pcb_autorouter::board::route_board(&mut checked, &options).unwrap();
+    assert_eq!(routed.open, []);
+    let plan = Plan::new(&board, &options).unwrap();
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    let before = board.clone();
+    plan.apply(&mut board, &reply);
+    assert_ne!(board.tracks[..4], before.tracks[..]);
+    assert_eq!(checked.tracks, board.tracks);
+    let after = Plan::new(&board, &BoardOptions::default()).unwrap();
+    assert_eq!(after.request.nets, []);
+}
+
+#[test]
+fn a_capacitor_can_be_named() {
+    let mut board = blank(&["VCC"]);
+    board.pads = vec![pad(0, 2.0, 2.0), pad(0, 5.0, 2.0), pad(0, 15.0, 8.0)];
+    let options = BoardOptions {
+        capacitors: vec![[0, 1]],
+        ..BoardOptions::default()
+    };
+    let plan = Plan::new(&board, &options).unwrap();
+    let pairs = &plan.request.nets[0].decoupling;
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(
+        (&*pairs[0].ic_pad_id, &*pairs[0].capacitor_pad_id),
+        ("pad:0", "pad:1")
+    );
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.decoupling.len(), 1);
 }

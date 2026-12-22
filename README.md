@@ -30,7 +30,7 @@ gives the same to other languages, as JSON.
 | Tracks | Horizontal, vertical and 45 degrees, on a grid, with exact clearances to the copper, the board edge and other holes |
 | Vias | Through all layers. Never in a pad, unless the job approves that pad |
 | Ways out of pads | Along a long pad, outward from a package, or to a via between the balls of a grid array |
-| Choice of nets | One net, or many by name, prefix, class, kind or part. Call it again for the next group |
+| Choice of nets | One connection between two pads, one net, or many by name, prefix, class, kind or part. Call it again for the next group |
 | Pours | Ground planes, supplies that share a plane, and copper areas, filled with clearances and thermal reliefs |
 | Check | Fills the pours again after routing, and repairs or takes back what cut a connection |
 | Order | Power, then fast signals, then the others; the nets with the fewest ways out first |

@@ -301,6 +301,73 @@ fn plan(
         _ => return None,
     }
 
+    let shifted = moving_nodes
+        .iter()
+        .map(|&node| (node, translate(node.1, delta)))
+        .collect();
+    shift(request, scope, current, seed, delta, &shifted).or_else(|| {
+        let slid = slide(scope, current, seed, delta, &moving_nodes, &joints)?;
+        shift(request, scope, current, seed, delta, &slid)
+    })
+}
+
+/// Where the ends of a track go when it shifts by `delta` and each end stays on the line of the track that it meets
+/// there. That one gets longer or shorter and keeps its direction.
+fn slide<'a>(
+    scope: &MovementScope,
+    current: &[MovementPosition],
+    seed: usize,
+    delta: Point,
+    nodes: &BTreeSet<Node<'a>>,
+    joints: &BTreeMap<Node<'a>, Joint>,
+) -> Option<BTreeMap<Node<'a>, Point>> {
+    let MovementGeometry::Track { .. } = scope.items[seed].geometry else {
+        return None;
+    };
+    let [start, end] = current[seed].points();
+    let direction = difference(end, start);
+    let mut slid = BTreeMap::new();
+    for &node in nodes {
+        // A node of a longer straight chain is not an end of the seed, or has a peer in line with it.
+        let peer = joints[&node].tracks.iter().find(|&&peer| peer != seed)?;
+        let [a, b] = current[*peer].points();
+        let far = if a == node.1 { b } else { a };
+        let line = difference(node.1, far);
+        let across = cross(direction, line);
+        if across == 0 || ![start, end].contains(&node.1) {
+            return None;
+        }
+        let along = |value: i64| {
+            let product = i128::from(value) * cross(direction, delta);
+            (product % across == 0).then(|| i64::try_from(product / across).ok())?
+        };
+        let to = translate(node.1, [along(line[0])?, along(line[1])?]);
+        if dot(difference(to, far), line) <= 0 {
+            return None;
+        }
+        slid.insert(node, to);
+    }
+    let at = |point| {
+        slid.iter()
+            .find(|(node, _)| node.1 == point)
+            .map(|(_, to)| *to)
+    };
+    (dot(difference(at(end)?, at(start)?), direction) > 0).then_some(slid)
+}
+
+fn dot([x, y]: Point, [u, v]: Point) -> i128 {
+    i128::from(x) * i128::from(u) + i128::from(y) * i128::from(v)
+}
+
+/// The new positions when joints move as told.
+fn shift(
+    request: &Request,
+    scope: &MovementScope,
+    current: &[MovementPosition],
+    seed: usize,
+    delta: Point,
+    moving_nodes: &BTreeMap<Node<'_>, Point>,
+) -> Option<Vec<MovementPosition>> {
     let mut planned = current.to_vec();
     let max_distance = i128::from(scope.max_displacement_nm).pow(2);
     let mut moved = 0;
@@ -312,8 +379,8 @@ fn plan(
         let after = match (&item.geometry, current[index]) {
             (MovementGeometry::Track { layer, .. }, MovementPosition::Track { start, end }) => {
                 let move_endpoint = |point| {
-                    if moving_nodes.contains(&(layer.as_str(), point)) {
-                        translate(point, delta)
+                    if let Some(&to) = moving_nodes.get(&(layer.as_str(), point)) {
+                        to
                     } else {
                         point
                     }
@@ -634,12 +701,12 @@ fn displacements(pitch: i64, limit: i64) -> impl Iterator<Item = Point> {
         [-1, -1],
     ];
     let step = pitch.min(limit);
-    [step, (2 * step).min(limit), limit]
+    let sizes = [1, 2, 4, 8].map(|times| (times * step).min(limit));
+    let sizes = [sizes[0], sizes[1], sizes[2], sizes[3], limit];
+    sizes
         .into_iter()
         .enumerate()
-        .filter(move |&(index, amount)| {
-            index == 0 || amount > [step, (2 * step).min(limit)][index - 1]
-        })
+        .filter(move |&(index, amount)| index == 0 || amount > sizes[index - 1])
         .flat_map(move |(_, amount)| directions.map(|[x, y]| [x * amount, y * amount]))
         .filter(move |&delta| length_squared(delta) <= i128::from(limit).pow(2))
 }
