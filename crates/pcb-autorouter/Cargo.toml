@@ -1,0 +1,27 @@
+[package]
+name = "pcb-autorouter"
+description = "Autorouter for printed circuit boards: 45-degree tracks, vias, differential pairs, rip-up and optional GPU search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["pcb", "autorouter", "eda", "routing"]
+categories = ["algorithms", "wasm"]
+
+[features]
+# Search on a GPU with wgpu.
+gpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu"]
+
+[dependencies]
+bytemuck = { version = "1", optional = true }
+pollster = { version = "0.4", optional = true }
+serde = { workspace = true }
+wgpu = { version = "30", optional = true, default-features = false, features = ["dx12", "metal", "std", "vulkan", "wgsl"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

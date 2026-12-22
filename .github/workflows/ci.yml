@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this repository
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pcb-autorouter-rust
+          cd pcb-autorouter-rust
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch origin "${GITHUB_REF}"
+          git checkout --detach "${GITHUB_SHA}"
+      # The build script comes from a sibling checkout of pcb-viewer-rust: the branch with the same
+      # name when there is one, then dev, then main. Set SIBLING_REPO_TOKEN (read access to
+      # pcb-viewer-rust) when that repository is private.
+      - name: Check out pcb-viewer-rust next to it
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: |
+          url="https://x-access-token:${TOKEN}@github.com/FlamboyantEngineer/pcb-viewer-rust.git"
+          git clone --depth 1 --branch "$BRANCH" "$url" pcb-viewer-rust \
+            || git clone --depth 1 --branch dev "$url" pcb-viewer-rust \
+            || git clone --depth 1 "$url" pcb-viewer-rust
+
+      # Bumped on purpose, together with the fixes its new lints ask for.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      # A software driver, for the tests that need a GPU.
+      - name: Install a Vulkan driver
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
+      - name: Format
+        working-directory: pcb-autorouter-rust
+        run: cargo fmt --all --check
+      - name: Lint, test, document and check the library for the web in one clean build
+        working-directory: pcb-autorouter-rust
+        env:
+          RUSTDOCFLAGS: -D warnings
+          PCB_AUTOROUTER_GPU_ADAPTER: llvmpipe
+        run: >-
+          python3 scripts/clean-build.py clippy --locked --workspace --all-targets -- -D warnings
+          ::: clippy --locked --workspace --all-targets --all-features -- -D warnings
+          ::: test --locked --workspace
+          ::: test --locked --workspace --all-features -- --include-ignored
+          ::: doc --locked --workspace --no-deps --all-features
+          ::: check --locked --package pcb-autorouter --target wasm32-unknown-unknown
+      # `rust-version` in Cargo.toml.
+      - name: Check with the oldest supported Rust
+        working-directory: pcb-autorouter-rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 check --locked --workspace --all-features
