@@ -11,8 +11,8 @@ use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::outline::point_in_polygon;
 use pcb_autorouter::board::{
-    BoardOptions, NetKind, NetSelect, Plan, Pour, PourRules, Rules, add_pours, fill_pours,
-    suggest_pours,
+    BoardOptions, Impedance, NetKind, NetSelect, Plan, Pour, PourRules, Rules, add_pours,
+    fill_pours, suggest_pours,
 };
 use pcb_autorouter::{Error, route};
 
@@ -476,4 +476,42 @@ fn fast_nets_stay_beside_the_ground_plane() {
         ..options
     };
     assert_eq!(layers(&free), [None, None]);
+}
+
+#[test]
+fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
+    let mut board = blank(&["GND", "+3V3", "RF"], 4);
+    for net in 0..3 {
+        let y = 2.0 + net as f64 * 2.0;
+        board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
+    }
+    let options = |layer| BoardOptions {
+        nets: vec![2].into(),
+        impedance: [(
+            "RF".to_owned(),
+            Impedance {
+                layer,
+                width: mm(0.35),
+            },
+        )]
+        .into(),
+        ..BoardOptions::default()
+    };
+    let top = options(Layer::TOP_COPPER);
+    let without = Plan::new(&board, &top).unwrap();
+    assert!(without.skipped[0].reason.contains("no ground plane beside"));
+    assert_eq!(without.request.nets, []);
+
+    let pours = suggest_pours(&board);
+    add_pours(&mut board, &pours, &top).unwrap();
+    let plan = Plan::new(&board, &top).unwrap();
+    assert_eq!(plan.skipped, []);
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.length_matches[0].status, "matched");
+    assert!(reply.tracks.iter().all(|track| track.width_nm == mm(0.35)));
+    assert_eq!(reply.vias, []);
+
+    let bottom = Plan::new(&board, &options(Layer::BOTTOM_COPPER)).unwrap();
+    assert_eq!(bottom.skipped.len(), 1);
 }

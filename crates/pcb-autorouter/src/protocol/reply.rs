@@ -37,6 +37,12 @@ pub struct Reply {
     /// One entry for each differential pair.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub differential_pairs: Vec<DifferentialPairResult>,
+    /// One entry for each of [`Request::length_matches`](super::Request::length_matches).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub length_matches: Vec<LengthMatchResult>,
+    /// Nets that were made longer for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub length_tuning: Vec<LengthTuning>,
     /// Counts and times.
     pub metrics: Metrics,
 }
@@ -122,7 +128,8 @@ pub struct Unresolved {
     /// What went wrong, in words.
     pub reason: String,
     /// The kind of failure: `pad_exit` (no way out of a pad), `blocked_frontier` (something is in
-    /// the way), `search_budget` (too large or too slow), `no_path` or `differential_pair`.
+    /// the way), `search_budget` (too large or too slow), `no_path`, `differential_pair` or `length_match` (it was routed, but
+    /// its group missed a limit).
     pub failure: &'static str,
     /// What stopped the search, most frequent first. At most 24.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -205,6 +212,33 @@ pub struct DifferentialPairResult {
     pub negative_length_nm: Option<f64>,
     /// Difference between the two.
     pub skew_nm: Option<f64>,
+}
+
+/// What happened to a [`LengthMatch`](super::LengthMatch).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LengthMatchResult {
+    /// The nets from the request.
+    pub nets: Vec<String>,
+    /// `matched` or `unresolved`.
+    pub status: &'static str,
+    /// Why it failed: `too_long`, `too_short`, `too_different`, `not_one_path` (a net is open, has a via or a
+    /// branch) or `related_net_failed` (the limits are met, but a net is also in a group or pair that failed).
+    pub reason: Option<&'static str>,
+    /// The length of each net that was one path.
+    pub lengths_nm: Vec<Option<f64>>,
+    /// Longest minus shortest, when all of several nets have a length.
+    pub skew_nm: Option<f64>,
+}
+
+/// A net that got bumps.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LengthTuning {
+    /// Net name.
+    pub net: String,
+    /// Its length before.
+    pub before_nm: f64,
+    /// Its length now.
+    pub after_nm: f64,
 }
 
 /// Simpler copper for one net.

@@ -39,6 +39,7 @@ const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
 mod circuit;
 mod corridor;
 mod differential;
+mod length;
 mod planner;
 mod repair;
 
@@ -83,6 +84,14 @@ pub(crate) struct Job {
     cancel: CancelToken,
     #[cfg(test)]
     simulate_batches: bool,
+}
+
+impl Copper {
+    /// Puts other tracks along the same way. They are no longer in branches.
+    fn set_tracks(&mut self, tracks: Vec<Track>) {
+        self.tracks = tracks;
+        self.branches.clear();
+    }
 }
 
 impl Job {
@@ -527,6 +536,7 @@ impl Job {
             });
         }
         let mut pair_results = Vec::new();
+        let mut pair_order = Vec::new();
         let mut pair_attempted = vec![false; pair_members.len()];
         let mut movement = None;
         let mut moves = Vec::new();
@@ -558,6 +568,7 @@ impl Job {
                     routes[members[1]] = Some(negative);
                 }
                 pair_results.push(result);
+                pair_order.push(members);
                 continue;
             }
             let batch_limit = remaining
@@ -641,6 +652,19 @@ impl Job {
                 }
             }
         }
+        let routed: Vec<bool> = unresolved.iter().map(Option::is_none).collect();
+        let (length_matches, length_tuning) = length::match_lengths(
+            movement.as_ref().unwrap_or(request),
+            &pair_members,
+            &mut routes,
+            &mut unresolved,
+        );
+        for (result, members) in pair_results.iter_mut().zip(&pair_order) {
+            if result.reason.is_none() && routes[members[0]].is_none() {
+                result.status = "unresolved";
+                result.reason = Some("pair_length_or_skew_unmet");
+            }
+        }
         if !moves.is_empty() {
             let cleanup = crate::shove::cleanup_candidates(request, &moves)
                 .take(4)
@@ -683,6 +707,8 @@ impl Job {
             decoupling: Vec::new(),
             pad_breakouts: Vec::new(),
             differential_pairs: pair_results,
+            length_matches,
+            length_tuning,
             moves,
             quality_routes,
             movement_version: request.movement.as_ref().map(|scope| scope.version),
@@ -719,6 +745,8 @@ impl Job {
                     reason,
                     failure: if pair_for_net[index].is_some() {
                         "differential_pair"
+                    } else if routed[index] {
+                        "length_match"
                     } else {
                         self.evidence[index].kind()
                     },
@@ -1486,6 +1514,7 @@ fn optimize_routes(
             || net.pass != Pass::Other
             || !net.decoupling.is_empty()
             || request.protected_nets.contains(&net.name)
+            || request.has_length(&net.name)
             || copper.tracks.is_empty()
         {
             continue;

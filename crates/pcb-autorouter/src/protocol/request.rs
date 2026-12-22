@@ -94,6 +94,9 @@ pub struct Request {
     /// Pairs of `nets` to route side by side.
     #[serde(default)]
     pub differential_pairs: Vec<DifferentialPair>,
+    /// Nets with a length to keep, together or on their own.
+    #[serde(default)]
+    pub length_matches: Vec<LengthMatch>,
     /// How many times the job may take up its own copper to make room. At most 64.
     #[serde(default = "default_ripups")]
     pub max_ripups: usize,
@@ -133,11 +136,17 @@ impl Request {
             netclass_order: HashMap::new(),
             protected_nets: HashSet::new(),
             differential_pairs: Vec::new(),
+            length_matches: Vec::new(),
             max_ripups: default_ripups(),
             movement: None,
             optimize: false,
             optimization_budget_ms: None,
         }
+    }
+
+    pub(crate) fn has_length(&self, net: &str) -> bool {
+        let mut nets = self.length_matches.iter().flat_map(|group| &group.nets);
+        nets.any(|name| name == net)
     }
 
     pub(crate) fn on_grid(&self, point: Point) -> bool {
@@ -183,6 +192,23 @@ pub struct DifferentialPair {
     #[serde(default)]
     pub max_length_nm: Option<i64>,
     /// Greatest difference between the two lengths.
+    #[serde(default)]
+    pub max_skew_nm: Option<i64>,
+}
+
+/// Limits for the length of nets, measured along the middle of their tracks. Each of the nets joins two groups on
+/// one layer. Short ones get bumps. When a limit cannot be met, none of the nets is routed.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct LengthMatch {
+    /// Names of the nets, at least one.
+    pub nets: Vec<String>,
+    /// Least length of each.
+    #[serde(default)]
+    pub min_length_nm: Option<i64>,
+    /// Greatest length of each.
+    #[serde(default)]
+    pub max_length_nm: Option<i64>,
+    /// Greatest difference between the longest and the shortest.
     #[serde(default)]
     pub max_skew_nm: Option<i64>,
 }
@@ -366,6 +392,9 @@ pub struct Net {
     /// Supply pins to connect to their capacitor first.
     #[serde(default)]
     pub decoupling: Vec<Decoupling>,
+    /// Length inside the parts at both ends, which counts for [`Request::length_matches`].
+    #[serde(default)]
+    pub length_offset_nm: i64,
 }
 
 /// A supply pin and its capacitor: they are joined on their own layer, then fed from the rail.

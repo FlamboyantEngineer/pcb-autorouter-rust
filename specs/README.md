@@ -11,6 +11,7 @@ its requirement and its tests in the same pull request.
 | [GEOMETRY.md](GEOMETRY.md) | Clearances, angles and grids that every track and via keeps | `geometry.rs`, `grid.rs` | `tests.rs` |
 | [ROUTING.md](ROUTING.md) | Order of nets, ways out of pads, search, making room, clean-up | `route/`, `search.rs`, `shove.rs`, `quality.rs` | `tests.rs`, `quality.rs`, `shove.rs` |
 | [PAIRS.md](PAIRS.md) | Differential pairs | `route/differential.rs` | `tests.rs` |
+| [LENGTHS.md](LENGTHS.md) | Lengths of nets, on their own or in a group | `route/length.rs`, `board/lengths.rs` | `tests.rs`, `tests/board.rs` |
 | [GPU.md](GPU.md) | The optional GPU search | `gpu/` | `gpu/device/tests.rs`, `tests.rs` |
 | [PROGRAM.md](PROGRAM.md) | The program `pcb-autorouter` | `crates/autorouter-cli` | `crates/autorouter-cli/tests` |
 
