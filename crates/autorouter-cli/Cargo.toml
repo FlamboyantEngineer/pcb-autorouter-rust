@@ -11,6 +11,8 @@ publish = false
 [[bin]]
 name = "pcb-autorouter"
 path = "src/main.rs"
+# Its page would take the place of the library's, which has the same name.
+doc = false
 
 [features]
 # Search on a GPU with wgpu.

@@ -2,10 +2,22 @@
 
 [![CI](https://github.com/FlamboyantEngineer/pcb-autorouter-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/FlamboyantEngineer/pcb-autorouter-rust/actions/workflows/ci.yml)
 
-A Rust library that routes circuit boards. It gets the board edge, the copper that is there, the rules and the
-nets to connect, and returns tracks and vias, with a reason for every net it could not finish. It knows no
-design tool and no file format, has no unsafe code and also runs in a browser (WebAssembly). A small program
+A Rust library that routes circuit boards. It takes the
+[`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust) board that the KiCad and Altium readers
+of this family produce, or a plain list of copper, rules and nets, and returns tracks and vias, with a reason
+for every net it could not finish. It knows no design tool, has no unsafe code and also runs in a browser (WebAssembly). A small program
 gives the same to other languages, as JSON.
+
+<img src="docs/images/routed.webp" width="640" alt="A small board after routing: a square controller in the middle, tracks to a ball grid array on the right, tracks to a pin header on the left, and a differential pair to four pads at the bottom">
+
+*Red is the top layer, blue the bottom. The two inner layers are planes for ground and supply.*
+
+| | |
+| --- | --- |
+| <img src="docs/images/open.webp" width="400" alt="The same board before routing: only pads"> | <img src="docs/images/supply.webp" width="400" alt="The supply net in full colour: each supply pin runs straight to its capacitor, with one via on the way"> |
+| The board as it came in. | The supply net: each pin goes to its capacitor first, and one via takes both to the plane. |
+
+[How the pictures are made](docs/images/README.md).
 
 ## What it does
 
@@ -27,17 +39,67 @@ result.
 
 ## Install
 
-The crate is not on crates.io.
+The crate is not on crates.io. It finds the board model in a checkout beside it:
+
+```sh
+git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
+git clone https://github.com/FlamboyantEngineer/pcb-autorouter-rust
+```
 
 ```toml
 [dependencies]
-pcb-autorouter = { git = "https://github.com/FlamboyantEngineer/pcb-autorouter-rust" }
+pcb-autorouter = { path = "../pcb-autorouter-rust/crates/pcb-autorouter" }
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 ```
 
-Rust 1.95 or newer. The only dependency is `serde`. The feature `gpu`, off by default, adds the GPU search and
-`wgpu`.
+Rust 1.95 or newer.
+
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `board` | yes | Jobs from boards of `ecad-model`. Without it, `serde` is the only dependency |
+| `gpu` | no | GPU search, with `wgpu` |
 
 ## Use
+
+Route a board. The model has no widths or clearances, so they come from you.
+
+```rust
+# #[cfg(feature = "board")]
+# fn main() -> Result<(), pcb_autorouter::Error> {
+use ecad_model::Point;
+use ecad_model::board::{Board, Net, Pad};
+use ecad_model::geometry::{Contour, Size, mm};
+use pcb_autorouter::board::{BoardOptions, Plan, Rules};
+
+let mut board = Board { copper_layer_count: 2, ..Board::default() }; // or from a reader
+board.outlines.push(Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0)));
+board.nets.push(Net { name: "CLK".into(), class: None });
+for x in [2.0, 18.0] {
+    let size = Size::new(mm(1.0), mm(1.0));
+    board.pads.push(Pad { position: Point::from_mm(x, 5.0), size, net: Some(0), ..Pad::default() });
+}
+
+let options = BoardOptions {
+    rules: Rules { width: mm(0.15), clearance: mm(0.15), ..Rules::default() },
+    ..BoardOptions::default()
+};
+let plan = Plan::new(&board, &options)?;
+let reply = pcb_autorouter::route(&plan.request)?;
+for net in &reply.unresolved {
+    println!("{} is open: {}", net.net, net.reason);
+}
+plan.apply(&mut board, &reply);
+assert_eq!(board.tracks.len(), 1);
+# Ok(())
+# }
+# #[cfg(not(feature = "board"))]
+# fn main() {}
+```
+
+`BoardOptions` also has sizes for net classes and nets, the grid, the layers, the nets to route and what to do
+with differential pairs. `Plan::skipped` names the nets that were left out.
+
+Or describe the job yourself, without a board.
 
 ```rust
 use pcb_autorouter::{Net, Obstacle, Request, Terminal, route};
@@ -82,7 +144,7 @@ cargo run --release --bin pcb-autorouter < request.json > reply.json
 
 ## Documentation
 
-- [Specification](specs/README.md): what a job holds, the rules that every result keeps, the order, the costs
+- [Specification](specs/README.md): how a board is read, what a job holds, the rules that every result keeps, the order, the costs
   and the limits.
 - API: `cargo doc --no-deps --open`.
 - [CI](.github/workflows/ci.yml) checks format, Clippy, tests (the GPU search too, on a software driver),
@@ -90,9 +152,9 @@ cargo run --release --bin pcb-autorouter < request.json > reply.json
 
 ## Building
 
-Use Rust 1.95 or newer and Python 3.11 or newer. The build script is a launcher for the one in
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust), so keep a checkout of that repository
-beside this one. In PowerShell, use `python` in place of `python3`.
+Use Rust 1.95 or newer and Python 3.11 or newer. Keep a checkout of
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) beside this one: Cargo finds
+`ecad-model` there, and the build script is a launcher for the one in it. In PowerShell, use `python` in place of `python3`.
 
 ```sh
 python3 scripts/clean-build.py build --locked --release

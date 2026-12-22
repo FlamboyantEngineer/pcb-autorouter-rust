@@ -1,0 +1,1099 @@
+//! From a board of `ecad-model` to a routing job, and from the reply back to tracks and vias.
+
+mod islands;
+mod packages;
+mod shapes;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ecad_model::board::{Board, DiffPair, LengthRule, LengthRuleKind, NetId, Track, Via, ViaMask};
+use ecad_model::geometry::Shape;
+use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::length::{infer_diff_pairs, is_power_net};
+use ecad_model::outline::board_regions;
+
+use crate::error::Error;
+use crate::geometry::Geometry;
+use crate::protocol::{
+    Backend, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point, Polygon,
+    Reply, Request, StraightTrack, Terminal,
+};
+use islands::Piece;
+use shapes::point;
+
+const MAX_GROUPS: usize = 1024;
+const MAX_TERMINALS: usize = 4096;
+const MAX_CAPACITORS: usize = 256;
+
+/// Sizes of new copper, in nanometres. The board model has none, so they come from you.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    /// Track width.
+    pub width: i64,
+    /// Clearance to other nets.
+    pub clearance: i64,
+    /// Copper diameter of vias.
+    pub via_diameter: i64,
+    /// Hole diameter of vias.
+    pub via_drill: i64,
+}
+
+impl Default for Rules {
+    /// 0.2 mm tracks and clearance, 0.6 mm vias with a 0.3 mm hole.
+    fn default() -> Self {
+        Self {
+            width: 200_000,
+            clearance: 200_000,
+            via_diameter: 600_000,
+            via_drill: 300_000,
+        }
+    }
+}
+
+/// What to do with differential pairs. They come from [`Board::diff_pairs`], or from the net names when
+/// that is empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pairs {
+    /// Leave them open. [`Plan::skipped`] names them.
+    #[default]
+    Skip,
+    /// Side by side, with this space between the tracks. The space and a track width together must be
+    /// a multiple of the grid.
+    Coupled {
+        /// Edge to edge, in nanometres.
+        gap: i64,
+    },
+    /// As two nets that have nothing to do with each other.
+    Single,
+}
+
+/// How to route a board.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardOptions {
+    /// Sizes for nets without their own.
+    pub rules: Rules,
+    /// Sizes for net classes, by [`Net::class`](ecad_model::board::Net::class).
+    pub class_rules: BTreeMap<String, Rules>,
+    /// Sizes for nets, by name. They win over those of the class.
+    pub net_rules: BTreeMap<String, Rules>,
+    /// Net classes to route first within a pass, in this order.
+    pub class_order: Vec<String>,
+    /// The nets to route. `None`: all.
+    pub nets: Option<Vec<NetId>>,
+    /// The pass of nets where the choice by name is wrong.
+    pub passes: BTreeMap<NetId, Pass>,
+    /// Layers for new tracks. `None`: all without a plane. An inner layer with a pour and no tracks is a plane.
+    pub routing_layers: Option<Vec<Layer>>,
+    /// Pitch of the grid for tracks and vias.
+    pub grid: i64,
+    /// A point of the grid.
+    pub grid_origin: ecad_model::Point,
+    /// Least distance to the board edge.
+    pub edge_clearance: i64,
+    /// Least distance between the walls of two holes.
+    pub hole_to_hole: i64,
+    /// Pads that may take a via, as indices into [`Board::pads`], such as the one under a power part. All
+    /// others keep vias out.
+    pub vias_in_pads: Vec<usize>,
+    /// Differential pairs.
+    pub pairs: Pairs,
+    /// Connect a supply pin to the capacitor beside it first.
+    pub capacitors_first: bool,
+    /// Route nets with a length rule as well. The router does not look at the rule, except for pairs.
+    pub ignore_length_rules: bool,
+    /// Where the search runs.
+    pub backend: Backend,
+    /// How many times the job may take up its own copper. At most 64.
+    pub max_ripups: usize,
+    /// Look for simpler routes afterwards.
+    pub optimize: bool,
+}
+
+impl Default for BoardOptions {
+    /// [`Rules::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes, no pairs.
+    fn default() -> Self {
+        Self {
+            rules: Rules::default(),
+            class_rules: BTreeMap::new(),
+            net_rules: BTreeMap::new(),
+            class_order: Vec::new(),
+            nets: None,
+            passes: BTreeMap::new(),
+            routing_layers: None,
+            grid: 100_000,
+            grid_origin: ecad_model::Point::ZERO,
+            edge_clearance: 300_000,
+            hole_to_hole: 250_000,
+            vias_in_pads: Vec::new(),
+            pairs: Pairs::Skip,
+            capacitors_first: true,
+            ignore_length_rules: false,
+            backend: Backend::Auto,
+            max_ripups: 3,
+            optimize: true,
+        }
+    }
+}
+
+/// A net that has open connections and is not in the job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// The net.
+    pub net: NetId,
+    /// Why.
+    pub reason: String,
+}
+
+/// A routing job for a board.
+///
+/// Ids in the request say what an item is: `pad:4`, `track:0`, `via:2`, `zone:1`, `graphic:7`, `text:3` and
+/// `hole:5` are indices into the lists of the board.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// The job. Change it as you like before you route it.
+    pub request: Request,
+    /// Nets that stay as they are.
+    pub skipped: Vec<Skipped>,
+}
+
+impl Plan {
+    /// Makes the job for all connections of a board that are still open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the board has no outline or several, or when nothing can be routed on it.
+    pub fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
+        Planner::new(board, options)?.plan()
+    }
+
+    /// The new tracks and vias of a reply, with the simpler version of a net where there is one.
+    pub fn copper(&self, board: &Board, reply: &Reply) -> (Vec<Track>, Vec<Via>) {
+        let layers: HashMap<&str, Layer> = self
+            .request
+            .layers
+            .iter()
+            .map(String::as_str)
+            .zip(board.copper_layers())
+            .collect();
+        let nets: HashMap<&str, NetId> = board
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(id, net)| (net.name.as_str(), id))
+            .collect();
+        let mut reply = reply.clone();
+        reply.apply_quality_routes();
+        let tracks = reply.tracks.iter().filter_map(|track| {
+            Some(Track {
+                layer: *layers.get(track.layer.as_str())?,
+                width: track.width_nm,
+                shape: Shape::Line {
+                    start: shapes::model_point(track.start),
+                    end: shapes::model_point(track.end),
+                },
+                net: Some(*nets.get(track.net.as_str())?),
+                component: None,
+            })
+        });
+        let vias = reply.vias.iter().filter_map(|via| {
+            Some(Via {
+                position: shapes::model_point(via.at),
+                diameter: via.diameter_nm,
+                drill: via.drill_nm,
+                span: LayerSpan::THROUGH,
+                net: Some(*nets.get(via.net.as_str())?),
+                mask: [ViaMask::Covered; 2],
+                layer_diameters: Vec::new(),
+            })
+        });
+        (tracks.collect(), vias.collect())
+    }
+
+    /// Adds the new tracks and vias of a reply to the board.
+    pub fn apply(&self, board: &mut Board, reply: &Reply) {
+        let (tracks, vias) = self.copper(board, reply);
+        board.tracks.extend(tracks);
+        board.vias.extend(vias);
+    }
+}
+
+struct Planner<'a> {
+    board: &'a Board,
+    options: &'a BoardOptions,
+    layers: Vec<Layer>,
+    request: Request,
+    /// Net names that belong to one net only. Copper of other nets keeps everything away.
+    names: Vec<Option<&'a str>>,
+    /// Copper with a net.
+    pieces: Vec<Piece>,
+    skipped: BTreeMap<NetId, String>,
+}
+
+impl<'a> Planner<'a> {
+    fn new(board: &'a Board, options: &'a BoardOptions) -> Result<Self, Error> {
+        let layers = board.copper_layers();
+        let regions = board_regions(&board.outlines, &board.cutouts);
+        let [region] = regions.as_slice() else {
+            return Err(Error::Invalid(format!(
+                "the board needs one outline, it has {}",
+                regions.len()
+            )));
+        };
+        let outline = &board.outlines[region.outline];
+        let cutouts: Vec<_> = region
+            .cutouts
+            .iter()
+            .map(|&index| &board.cutouts[index])
+            .collect();
+        let mut request = Request::new(
+            shapes::ring(outline),
+            layers.iter().map(|layer| layer.key()).collect(),
+        );
+        request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
+        request.backend = options.backend;
+        request.grid_nm = options.grid;
+        request.grid_origin_nm = point(options.grid_origin);
+        request.edge_clearance_nm = options.edge_clearance;
+        if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
+            request.edge_clearance_nm += shapes::TOLERANCE;
+        }
+        request.min_hole_to_hole_nm = options.hole_to_hole;
+        request.max_ripups = options.max_ripups;
+        request.optimize = options.optimize;
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for net in &board.nets {
+            *counts.entry(&net.name).or_default() += 1;
+        }
+        let names = board
+            .nets
+            .iter()
+            .map(|net| {
+                (!net.name.is_empty() && counts[net.name.as_str()] == 1)
+                    .then_some(net.name.as_str())
+            })
+            .collect();
+        let mut planner = Self {
+            board,
+            options,
+            layers,
+            request,
+            names,
+            pieces: Vec::new(),
+            skipped: BTreeMap::new(),
+        };
+        planner.request.routing_layers = planner.routing_layers();
+        Ok(planner)
+    }
+
+    fn is_negative(&self, layer: Layer) -> bool {
+        self.board.negative_planes.contains(&layer)
+    }
+
+    fn routing_layers(&self) -> Vec<String> {
+        let board = self.board;
+        let plane = |layer: Layer| {
+            self.is_negative(layer)
+                || layer.side().is_none()
+                    && board
+                        .zones
+                        .iter()
+                        .any(|zone| zone.layer == layer && zone.net.is_some() && is_pour(zone))
+                    && !board.tracks.iter().any(|track| track.layer == layer)
+        };
+        self.layers
+            .iter()
+            .filter(|&&layer| match &self.options.routing_layers {
+                Some(chosen) => chosen.contains(&layer),
+                None => !plane(layer),
+            })
+            .map(|layer| layer.key())
+            .collect()
+    }
+
+    fn name(&self, net: Option<NetId>) -> &'a str {
+        net.and_then(|net| self.names.get(net).copied().flatten())
+            .unwrap_or("")
+    }
+
+    /// Layers that an item on `layer` is on: one, or all copper for a keep-out layer.
+    fn indices(&self, layer: Layer) -> Vec<usize> {
+        if layer == Layer::KeepOut {
+            return (0..self.layers.len()).collect();
+        }
+        self.layers
+            .iter()
+            .position(|&own| own == layer)
+            .into_iter()
+            .collect()
+    }
+
+    fn obstacle(
+        &mut self,
+        id: &str,
+        layer: usize,
+        net: Option<NetId>,
+        polygon: Polygon,
+    ) -> Option<&mut Obstacle> {
+        if polygon.len() < 3 || shapes::double_area(&polygon) == 0 {
+            return None;
+        }
+        let net = self.name(net).to_owned();
+        self.request.obstacles.push(Obstacle {
+            layer: self.request.layers[layer].clone(),
+            item_id: Some(id.to_owned()),
+            net,
+            polygon,
+            ..Obstacle::default()
+        });
+        self.request.obstacles.last_mut()
+    }
+
+    fn piece(&mut self, net: Option<NetId>, piece: Piece) {
+        if let Some(net) = net.filter(|&net| !self.name(Some(net)).is_empty())
+            && !piece.copper.is_empty()
+        {
+            self.pieces.push(Piece { net, ..piece });
+        }
+    }
+
+    fn drill(
+        &mut self,
+        at: ecad_model::Point,
+        drill: &ecad_model::board::Drill,
+        net: Option<NetId>,
+        reusable: bool,
+    ) {
+        let net = self.name(net).to_owned();
+        self.request.drills.push(Drill {
+            at: point(at),
+            diameter_nm: drill.slot_length.unwrap_or(0).max(drill.diameter),
+            reusable: reusable && !net.is_empty() && drill.slot_length.is_none(),
+            net,
+            item_id: None,
+        });
+    }
+
+    fn pads(&mut self) {
+        for (index, pad) in self.board.pads.iter().enumerate() {
+            let id = format!("pad:{index}");
+            let mut copper = Vec::new();
+            let mut full = true;
+            for layer in 0..self.layers.len() {
+                if let Some(shape) = pad.copper_on(self.layers[layer]) {
+                    let (polygons, contact) = shapes::pad(pad, &shape);
+                    let single = polygons.len() == 1;
+                    full &= pad.drill.is_none_or(|drill| !shape.within_hole(&drill));
+                    for polygon in polygons {
+                        if let Some(obstacle) = self.obstacle(&id, layer, pad.net, polygon.clone())
+                        {
+                            obstacle.pad_id = Some(id.clone());
+                            obstacle.pad_contact =
+                                Some(contact.clone().filter(|_| single).unwrap_or_default());
+                            copper.push((layer, polygon));
+                        }
+                    }
+                } else {
+                    full = false;
+                    if let Some(drill) = &pad.drill {
+                        let polygon = shapes::hole(drill, pad.position, pad.rotation);
+                        let net = pad.net.filter(|_| pad.has_plated_hole());
+                        self.obstacle(&id, layer, net, polygon.clone());
+                        if pad.has_plated_hole() {
+                            copper.push((layer, polygon));
+                        }
+                    }
+                }
+            }
+            let barrel = pad.has_plated_hole();
+            if let Some(drill) = &pad.drill {
+                let center = drill.center(pad.position, pad.rotation);
+                self.drill(
+                    center,
+                    drill,
+                    pad.net,
+                    full && barrel && center == pad.position,
+                );
+            }
+            self.piece(
+                pad.net,
+                Piece {
+                    copper,
+                    pad: Some(index),
+                    barrel,
+                    ..Piece::default()
+                },
+            );
+        }
+    }
+
+    fn tracks(&mut self) {
+        for (index, track) in self.board.tracks.iter().enumerate() {
+            if self.is_negative(track.layer) {
+                continue;
+            }
+            let id = format!("track:{index}");
+            let (line, polygons) = shapes::track(track);
+            for layer in self.indices(track.layer) {
+                let straight = match (&track.shape, line.as_slice()) {
+                    (Shape::Line { .. }, &[start, end]) if start != end && track.width > 0 => {
+                        Some(StraightTrack {
+                            start,
+                            end,
+                            width_nm: track.width,
+                        })
+                    }
+                    _ => None,
+                };
+                for polygon in &polygons {
+                    if let Some(obstacle) = self.obstacle(&id, layer, track.net, polygon.clone()) {
+                        obstacle.straight_track.clone_from(&straight);
+                    }
+                }
+                let ends = line.first().into_iter().chain(line.last());
+                self.piece(
+                    track.net,
+                    Piece {
+                        copper: polygons
+                            .iter()
+                            .map(|polygon| (layer, polygon.clone()))
+                            .collect(),
+                        ends: ends.map(|&at| (at, vec![layer])).collect(),
+                        ..Piece::default()
+                    },
+                );
+                let name = self.name(track.net);
+                if line.len() < 2 || name.is_empty() {
+                    continue;
+                }
+                let last = line.len() - 1;
+                for (at, next) in [(line[0], line[1]), (line[last], line[last - 1])] {
+                    let direction = [next[0] - at[0], next[1] - at[1]];
+                    if direction != [0, 0] {
+                        self.request.corner_guards.push(CornerGuard {
+                            net: name.to_owned(),
+                            layer: self.request.layers[layer].clone(),
+                            at,
+                            direction,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn vias(&mut self) {
+        for (index, via) in self.board.vias.iter().enumerate() {
+            let id = format!("via:{index}");
+            let at = point(via.position);
+            let mut copper = Vec::new();
+            let mut lands = Vec::new();
+            for layer in 0..self.layers.len() {
+                if !via.span.contains(self.layers[layer]) {
+                    continue;
+                }
+                let land = via.land_on(self.layers[layer]);
+                let diameter = land.unwrap_or(via.drill);
+                let polygon = shapes::capsule(at, at, diameter as f64 / 2.0);
+                self.obstacle(&id, layer, via.net, polygon.clone());
+                copper.push((layer, polygon));
+                lands.extend(land.map(|_| layer));
+            }
+            let through = lands.len() == self.layers.len();
+            let drill = ecad_model::board::Drill {
+                diameter: via.drill,
+                plated: true,
+                ..Default::default()
+            };
+            self.drill(via.position, &drill, via.net, through);
+            self.piece(
+                via.net,
+                Piece {
+                    copper,
+                    ends: if lands.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(at, lands)]
+                    },
+                    barrel: true,
+                    ..Piece::default()
+                },
+            );
+        }
+    }
+
+    fn zones(&mut self) {
+        for (index, zone) in self.board.zones.iter().enumerate() {
+            let id = format!("zone:{index}");
+            let drawn = || ecad_model::geometry::Polygon {
+                outline: zone.outline.clone(),
+                holes: zone.holes.clone(),
+            };
+            for layer in self.indices(zone.layer) {
+                if let Some(keepout) = zone.keepout {
+                    if keepout.tracks || keepout.vias {
+                        self.obstacle(&id, layer, None, shapes::slit(&drawn()));
+                    }
+                    continue;
+                }
+                let pour = is_pour(zone);
+                let unfilled = zone.fill.is_empty();
+                if unfilled
+                    && self
+                        .request
+                        .routing_layers
+                        .contains(&self.request.layers[layer])
+                {
+                    continue; // Nobody knows yet what the pour will reach between the tracks.
+                }
+                let areas = if unfilled {
+                    vec![drawn()]
+                } else {
+                    zone.fill.clone()
+                };
+                for area in areas {
+                    let polygon = shapes::slit(&area);
+                    if polygon.len() < 3 {
+                        continue;
+                    }
+                    if !pour {
+                        self.obstacle(&id, layer, zone.net, polygon.clone());
+                    }
+                    self.piece(
+                        zone.net,
+                        Piece {
+                            copper: vec![(layer, polygon.clone())],
+                            pour: pour.then_some((layer, polygon)),
+                            unfilled,
+                            ..Piece::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn drawings(&mut self) {
+        for (index, graphic) in self.board.graphics.iter().enumerate() {
+            let on_board = match graphic.keepout {
+                Some(keepout) => keepout.tracks || keepout.vias,
+                None => {
+                    graphic.layer.is_copper() && !graphic.clear && !self.is_negative(graphic.layer)
+                }
+            };
+            if !on_board {
+                continue;
+            }
+            let id = format!("graphic:{index}");
+            let net = graphic.net.filter(|_| graphic.keepout.is_none());
+            let polygons = shapes::graphic(graphic);
+            for layer in self.indices(graphic.layer) {
+                for polygon in &polygons {
+                    self.obstacle(&id, layer, net, polygon.clone());
+                }
+                self.piece(
+                    net,
+                    Piece {
+                        copper: polygons
+                            .iter()
+                            .map(|polygon| (layer, polygon.clone()))
+                            .collect(),
+                        ..Piece::default()
+                    },
+                );
+            }
+        }
+        for (index, text) in self.board.texts.iter().enumerate() {
+            if !text.layer.is_copper() || self.is_negative(text.layer) || !text.text.visible {
+                continue;
+            }
+            let bounds = ecad_model::board::text_bbox(&text.text);
+            if bounds.is_empty() {
+                continue;
+            }
+            let polygon =
+                shapes::ring(&ecad_model::geometry::Contour::rect(bounds.min, bounds.max));
+            for layer in self.indices(text.layer) {
+                self.obstacle(&format!("text:{index}"), layer, None, polygon.clone());
+            }
+        }
+        for (index, hole) in self.board.holes.iter().enumerate() {
+            let polygon = shapes::hole(&hole.drill, hole.position, 0.0);
+            for layer in 0..self.layers.len() {
+                if hole
+                    .span
+                    .is_none_or(|span| span.contains(self.layers[layer]))
+                {
+                    self.obstacle(&format!("hole:{index}"), layer, None, polygon.clone());
+                }
+            }
+            self.drill(
+                hole.drill.center(hole.position, 0.0),
+                &hole.drill,
+                None,
+                false,
+            );
+        }
+    }
+
+    fn pass(&self, net: NetId) -> Pass {
+        if let Some(&pass) = self.options.passes.get(&net) {
+            return pass;
+        }
+        let net = &self.board.nets[net];
+        let class = net
+            .class
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if is_power_net(&net.name, net.class.as_deref()) || packages::is_ground(&net.name) {
+            return Pass::Power;
+        }
+        let name = net
+            .name
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let clock = name
+            .split('_')
+            .any(|word| matches!(word, "CLK" | "SCLK" | "SCK" | "MCLK"));
+        let fast = [
+            "fast",
+            "highspeed",
+            "high speed",
+            "high_speed",
+            "high-speed",
+            "clock",
+        ]
+        .iter()
+        .any(|word| class.contains(word));
+        if clock || fast {
+            Pass::Fast
+        } else {
+            Pass::Other
+        }
+    }
+
+    fn rules(&self, net: NetId) -> Rules {
+        let net = &self.board.nets[net];
+        let class = net.class.as_ref();
+        *self
+            .options
+            .net_rules
+            .get(&net.name)
+            .or_else(|| self.options.class_rules.get(class?))
+            .unwrap_or(&self.options.rules)
+    }
+
+    fn plan(mut self) -> Result<Plan, Error> {
+        if self.request.routing_layers.is_empty() {
+            return Err(Error::Invalid(
+                "the board has no layer for tracks".to_owned(),
+            ));
+        }
+        self.pads();
+        let approved = self
+            .options
+            .vias_in_pads
+            .iter()
+            .map(|pad| format!("pad:{pad}"));
+        self.request.via_in_pad_approved = approved.collect();
+        self.tracks();
+        self.vias();
+        self.zones();
+        self.drawings();
+        self.nets();
+        self.pairs();
+        self.length_rules();
+        self.pours();
+        self.capacitors();
+        let skipped = &self.skipped;
+        let names = &self.names;
+        let out: BTreeSet<&str> = skipped.keys().filter_map(|&net| names[net]).collect();
+        self.request
+            .nets
+            .retain(|net| !out.contains(net.name.as_str()));
+        Ok(Plan {
+            request: self.request,
+            skipped: self
+                .skipped
+                .into_iter()
+                .map(|(net, reason)| Skipped { net, reason })
+                .collect(),
+        })
+    }
+
+    /// The open nets, each with its islands.
+    fn nets(&mut self) {
+        let fanouts = packages::fanouts(self.board);
+        let islands = islands::islands(&self.pieces);
+        for (id, net) in self.board.nets.iter().enumerate() {
+            let wanted = self
+                .options
+                .nets
+                .as_ref()
+                .is_none_or(|nets| nets.contains(&id));
+            if wanted
+                && self.names[id].is_none()
+                && self
+                    .board
+                    .pads
+                    .iter()
+                    .filter(|pad| pad.net == Some(id))
+                    .count()
+                    > 1
+            {
+                self.skipped.insert(
+                    id,
+                    "The net has no name, or shares it with another".to_owned(),
+                );
+            }
+            let Some(all) = islands.get(&id).filter(|_| wanted) else {
+                continue;
+            };
+            // Copper without a pad is no reason to route.
+            let islands: Vec<&Vec<usize>> = all
+                .iter()
+                .filter(|island| island.iter().any(|&piece| self.pieces[piece].pad.is_some()))
+                .collect();
+            let loose = all.iter().flatten().any(|&piece| {
+                self.pieces[piece].unfilled && !islands.iter().any(|island| island.contains(&piece))
+            });
+            if islands.is_empty() || islands.len() == 1 && !loose {
+                continue;
+            }
+            let mut groups: Vec<Vec<Terminal>> = islands
+                .iter()
+                .map(|island| self.terminals(island, &fanouts))
+                .collect();
+            if groups.iter().any(Vec::is_empty) {
+                self.skipped
+                    .insert(id, "A pad has no copper on a layer for tracks".to_owned());
+                continue;
+            }
+            let points: Vec<Vec<Point>> = groups
+                .iter()
+                .map(|group| group.iter().map(Terminal::position).collect())
+                .collect();
+            for (index, group) in groups.iter_mut().enumerate() {
+                let others: Vec<Point> = points
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .flat_map(|(_, points)| points.iter().copied())
+                    .collect();
+                group.extend(islands::ends(
+                    &self.request,
+                    &self.pieces,
+                    islands[index],
+                    &others,
+                ));
+            }
+            if groups.len() > MAX_GROUPS || groups.iter().any(|group| group.len() > MAX_TERMINALS) {
+                self.skipped
+                    .insert(id, "The net has too many pads for one job".to_owned());
+                continue;
+            }
+            let rules = self.rules(id);
+            let class = net.class.as_deref();
+            let order = self
+                .options
+                .class_order
+                .iter()
+                .position(|name| Some(name.as_str()) == class)
+                .unwrap_or(self.options.class_order.len());
+            self.request.netclass_order.insert(net.name.clone(), order);
+            self.request.nets.push(Net {
+                name: net.name.clone(),
+                pass: self.pass(id),
+                width_nm: rules.width,
+                clearance_nm: rules.clearance,
+                via_diameter_nm: rules.via_diameter,
+                via_drill_nm: rules.via_drill,
+                groups,
+                ..Net::default()
+            });
+        }
+    }
+
+    fn terminals(
+        &self,
+        island: &[usize],
+        fanouts: &BTreeMap<usize, crate::protocol::Fanout>,
+    ) -> Vec<Terminal> {
+        let board = self.board;
+        island
+            .iter()
+            .filter_map(|&piece| self.pieces[piece].pad)
+            .filter_map(|index| {
+                let pad = &board.pads[index];
+                let layers: Vec<String> = self
+                    .layers
+                    .iter()
+                    .filter(|&&layer| pad.copper_on(layer).is_some())
+                    .map(|layer| layer.key())
+                    .collect();
+                let usable = layers
+                    .iter()
+                    .any(|layer| self.request.routing_layers.contains(layer));
+                usable.then(|| Terminal {
+                    x_nm: pad.position.x,
+                    y_nm: pad.position.y,
+                    pad_id: Some(format!("pad:{index}")),
+                    breakout_axis: packages::breakout(board, index),
+                    fanout: fanouts.get(&index).copied().filter(|_| layers.len() == 1),
+                    layers,
+                    via_only: false,
+                })
+            })
+            .collect()
+    }
+
+    fn skip(&mut self, net: NetId, reason: &str) {
+        let name = self.name(Some(net));
+        if !name.is_empty() && self.request.nets.iter().any(|other| other.name == name) {
+            self.skipped.entry(net).or_insert_with(|| reason.to_owned());
+        }
+    }
+
+    fn pairs(&mut self) {
+        let gap = match self.options.pairs {
+            Pairs::Single => return,
+            Pairs::Skip => None,
+            Pairs::Coupled { gap } => Some(gap),
+        };
+        let pairs = if self.board.diff_pairs.is_empty() {
+            infer_diff_pairs(self.board)
+        } else {
+            self.board.diff_pairs.clone()
+        };
+        let mut used = BTreeSet::new();
+        for pair in pairs {
+            let members = [pair.positive, pair.negative];
+            let nets = members.map(|member| {
+                let name = self.name(Some(member));
+                self.request
+                    .nets
+                    .iter()
+                    .position(|net| net.name == name && !name.is_empty())
+            });
+            let reason = match (gap, nets) {
+                (_, [None, None]) => continue,
+                (None, _) => "Half of a differential pair, and the options have no gap for pairs",
+                (Some(_), [Some(_), Some(_)])
+                    if members.iter().all(|&member| used.insert(member)) =>
+                {
+                    let copper = self
+                        .pieces
+                        .iter()
+                        .any(|piece| piece.pad.is_none() && members.contains(&piece.net));
+                    if !copper {
+                        self.couple(
+                            &pair,
+                            gap.unwrap_or_default(),
+                            nets.map(|net| net.expect("both are open")),
+                        );
+                        continue;
+                    }
+                    "Half of a differential pair that is partly routed"
+                }
+                _ => "Half of a differential pair whose other half is not in the job",
+            };
+            for member in members {
+                self.skip(member, reason);
+            }
+        }
+    }
+
+    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) {
+        for net in nets {
+            self.request.nets[net].pass = Pass::Fast;
+        }
+        let members = [pair.positive, pair.negative];
+        let mut request = DifferentialPair {
+            id: format!("pair:{}", self.request.differential_pairs.len()),
+            positive_net: self.request.nets[nets[0]].name.clone(),
+            negative_net: self.request.nets[nets[1]].name.clone(),
+            gap_nm: gap,
+            ..DifferentialPair::default()
+        };
+        for rule in self.board.length_rules.iter().filter(|rule| rule.enabled) {
+            let covered = members
+                .iter()
+                .filter(|member| rule.nets.contains(member))
+                .count();
+            match rule.kind {
+                LengthRuleKind::Length if covered > 0 => {
+                    request.min_length_nm = request.min_length_nm.max(rule.min);
+                    request.max_length_nm = least(request.max_length_nm, rule.max);
+                }
+                LengthRuleKind::Skew | LengthRuleKind::Matched if covered == 2 => {
+                    request.max_skew_nm = least(request.max_skew_nm, rule.max.or(rule.tolerance));
+                }
+                _ => {}
+            }
+        }
+        self.request
+            .protected_nets
+            .extend([request.positive_net.clone(), request.negative_net.clone()]);
+        self.request.differential_pairs.push(request);
+    }
+
+    fn length_rules(&mut self) {
+        if self.options.ignore_length_rules {
+            return;
+        }
+        let paired: BTreeSet<String> = self
+            .request
+            .differential_pairs
+            .iter()
+            .flat_map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
+            .collect();
+        for rule in self
+            .board
+            .length_rules
+            .iter()
+            .filter(|rule| rule.enabled && bounds_length(rule))
+        {
+            for &net in &rule.nets {
+                if !paired.contains(self.name(Some(net))) {
+                    self.skip(net, &format!("The rule {} limits its length", rule.name));
+                }
+            }
+        }
+    }
+
+    /// Lets nets join their pours with a via.
+    fn pours(&mut self) {
+        let islands = islands::islands(&self.pieces);
+        let geometry = Geometry::new(&self.request);
+        let mut additions = Vec::new();
+        for (index, net) in self.request.nets.iter().enumerate() {
+            let Some(id) = self
+                .names
+                .iter()
+                .position(|name| *name == Some(net.name.as_str()))
+            else {
+                continue;
+            };
+            let mut group = 0;
+            for island in islands.get(&id).into_iter().flatten() {
+                let has_pad = island.iter().any(|&piece| self.pieces[piece].pad.is_some());
+                let own = has_pad.then_some(group);
+                group += usize::from(has_pad);
+                let others: Vec<Vec<Point>> = net
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| Some(*other) != own)
+                    .map(|(_, group)| group.iter().map(Terminal::position).collect())
+                    .collect();
+                for &piece in island {
+                    let piece = &self.pieces[piece];
+                    let Some((layer, area)) = &piece.pour else {
+                        continue;
+                    };
+                    let forbidden = if piece.unfilled {
+                        self.other_pours(id, *layer, area)
+                    } else {
+                        Vec::new()
+                    };
+                    let taps = islands::taps(
+                        &self.request,
+                        &geometry,
+                        net,
+                        *layer,
+                        area,
+                        &forbidden,
+                        &others,
+                    );
+                    if !taps.is_empty() {
+                        additions.push((index, own, taps));
+                    }
+                }
+            }
+        }
+        drop(geometry);
+        for (net, own, taps) in additions {
+            let groups = &mut self.request.nets[net].groups;
+            match own {
+                Some(group) => {
+                    let room = MAX_TERMINALS.saturating_sub(groups[group].len());
+                    groups[group].extend(taps.into_iter().take(room));
+                }
+                None if groups.len() < MAX_GROUPS => groups.push(taps),
+                None => {}
+            }
+        }
+    }
+
+    /// Unfilled pours of other nets that lie inside an area on the same layer.
+    fn other_pours(&self, net: NetId, layer: usize, area: &Polygon) -> Vec<&Polygon> {
+        let own = shapes::double_area(area);
+        self.pieces
+            .iter()
+            .filter(|piece| piece.net != net && piece.unfilled)
+            .filter_map(|piece| piece.pour.as_ref())
+            .filter(|(other, polygon)| *other == layer && shapes::double_area(polygon) < own)
+            .map(|(_, polygon)| polygon)
+            .collect()
+    }
+
+    fn capacitors(&mut self) {
+        if !self.options.capacitors_first {
+            return;
+        }
+        let pairs = packages::capacitors(self.board, |net| self.pass(net) == Pass::Power);
+        for (pin, capacitor) in pairs {
+            let name = self.name(self.board.pads[pin].net);
+            let on_top = packages::surface_layer(self.board, pin).map(Layer::key);
+            if !on_top.is_some_and(|layer| self.request.routing_layers.contains(&layer)) {
+                continue;
+            }
+            let ids = [pin, capacitor].map(|pad| format!("pad:{pad}"));
+            let Some(net) = self.request.nets.iter_mut().find(|net| net.name == name) else {
+                continue;
+            };
+            let groups = ids.each_ref().map(|id| {
+                net.groups.iter().position(|group| {
+                    group
+                        .iter()
+                        .any(|terminal| terminal.pad_id.as_ref() == Some(id))
+                })
+            });
+            if groups[0].is_some()
+                && groups[1].is_some()
+                && groups[0] != groups[1]
+                && net.decoupling.len() < MAX_CAPACITORS
+            {
+                let [ic_pad_id, capacitor_pad_id] = ids;
+                net.decoupling.push(Decoupling {
+                    id: format!("{ic_pad_id}/{capacitor_pad_id}"),
+                    ic_pad_id,
+                    capacitor_pad_id,
+                });
+            }
+        }
+    }
+}
+
+fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    a.into_iter().chain(b).min()
+}
+
+fn bounds_length(rule: &LengthRule) -> bool {
+    match rule.kind {
+        LengthRuleKind::Length => rule.min.is_some() || rule.target.is_some() || rule.max.is_some(),
+        LengthRuleKind::Matched | LengthRuleKind::Delay => true,
+        LengthRuleKind::Skew => rule.nets.len() > 1,
+    }
+}
+
+/// Whether a zone is a pour that gives way to new tracks. A fixed area of copper is stored as a zone
+/// whose fill is its outline.
+fn is_pour(zone: &ecad_model::board::Zone) -> bool {
+    let fixed = matches!(zone.fill.as_slice(), [only] if only.outline == zone.outline);
+    zone.keepout.is_none() && zone.component.is_none() && !fixed
+}

@@ -1,0 +1,48 @@
+# Boards
+
+The module `board` (feature `board`, on by default) makes a request from a board of
+[`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust) and puts the reply back.
+
+## Board
+
+- **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out.
+  Arcs become lines that are at most 0.5 µm off, and clearances make up for it.
+- **AR-BRD-2** Pads, tracks, vias, holes, copper drawings and copper texts are obstacles with their own shape
+  on each layer. A text counts as a box. A drawing that erases copper is not used.
+- **AR-BRD-3** New tracks go on all copper layers without a plane. A plane is a layer that the board lists as
+  negative, or an inner layer with a pour of a net and no tracks. `routing_layers` replaces this choice.
+- **AR-BRD-4** A pour is no obstacle: it is filled again after routing. A zone whose one fill is its outline,
+  and a zone of a component, is a fixed area and stays in the way.
+- **AR-BRD-5** A keep-out for tracks or for vias keeps both away. Other keep-outs do not count.
+
+## Nets
+
+- **AR-BRD-6** Copper of a net is connected when it touches on a layer, or through a plated hole. A net is in
+  the job when its pads are in more than one connected part. New tracks can start at a pad, and at vias and
+  track ends on the grid.
+- **AR-BRD-7** A pour with a fill connects what the fill touches. A pour without a fill counts only on a plane,
+  where it connects the plated holes and vias inside it. Smaller pours inside it are left out.
+- **AR-BRD-8** Pads outside a pour of their net can reach it with a via. Up to 256 places for one are offered,
+  near the pads and clear of everything.
+- **AR-BRD-9** Power nets are those that `ecad-model` takes for rails. Fast nets have a clock name (`CLK`, `SCK`,
+  `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. `passes` replaces this.
+- **AR-BRD-10** With `capacitors_first`, a supply pin of a part `U…` is paired with a capacitor `C…` on the same side
+  that has its other pad on ground, at most 4 mm away. No pair is made when a second one is nearly as
+  close, or when two pins want the same one. The model has no pin types, so every pad of the part on
+  a supply net counts as a supply pin.
+- **AR-BRD-11** Differential pairs come from the board, or from the net names when it lists none. By default they
+  stay open. With a gap they are routed as pairs, and length and skew rules of the board apply to them.
+- **AR-BRD-12** A net with a length rule stays open, unless `ignore_length_rules` is set. A net without a name, or
+  with the name of another, stays open too. `Plan::skipped` has all of them, with the reason.
+
+## Packages
+
+- A footprint name with a word that ends in `bga` is a ball grid array, if its pads are on a regular grid from 0.15 to
+  2.54 mm. Words that end in `qfn` or `dfn`, and `son`, are packages without leads. Their pads leave as in
+  [AR-RT-3 and AR-RT-4](ROUTING.md#ways-out-of-a-pad).
+
+## Result
+
+- **AR-BRD-13** `Plan::apply` adds the tracks and vias, with the simpler version of a net where the clean-up found
+  one. A second plan for the same board then has only the nets that the reply calls unresolved.
+- **AR-BRD-14** New vias are covered by solder mask.
