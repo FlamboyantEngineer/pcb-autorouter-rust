@@ -24,7 +24,8 @@
 - **AR-RT-7** The search looks at a window around the two groups and widens it from 8 to 24 to 64 grid steps
   when it finds nothing.
 - **AR-RT-8** A window has at most 180,000 grid points. A connection that is too long for it, or that has
-  nothing in the last window, is planned on a coarse grid first and then refined piece by piece.
+  nothing in the last window, is planned on a coarse grid first and then refined piece by piece. One whose
+  last window was the whole board is not: there is nothing left to find.
 - **AR-RT-9** A new branch of a net can join at the pads and other terminals of the groups that are already
   connected.
 - **AR-RT-10** A power net with more than two groups joins its nearest islands first, and goes on when one of
@@ -41,21 +42,34 @@
   and laid. The nets left out are routed one by one like any other, and can take up what was laid.
 - **AR-RT-19** `Metrics::negotiation` counts nets, rounds and crossings. A single net and a job with a GPU skip all this.
 
+## A second round
+
+- **AR-RT-20** Every net that `negotiate` did not lay is tried once with little effort. Then the nets that are open get a
+  second round: coarse plans for short nets and for power nets, with a way from a pad to the coarse grid on the fine
+  one, and as many pieces as a plan has. So a hard net does not take the room of one that is easy, and a net
+  that the first round completes stays complete. What a net got in the first round is only replaced by more.
+- **AR-RT-21** A path with two holes that are too close to each other is searched again with the places around
+  one of them closed.
+
 ## Supply pins and capacitors
 
 - **AR-RT-11** A pair is joined by a track on its own layer when the two pads are at most 12 mm apart. Then
-  one via, off the pads, feeds both from the rail. A plane of the rail is tried before its other pads.
+  one via, off the pads, feeds both from the rail. A plane of the rail is tried before its other pads. When the
+  rail is too far for one short way, the second round takes the joined pads to it like any other branch.
 - **AR-RT-12** Other branches of the rail do not join that track or those pads.
 
 ## Making room
 
 - **AR-RT-13** When a net has no path, the router takes up copper that this job laid and that was in the way,
   routes the net, and lays the other again. It tries one net or branch, then two together. If one of
-  them cannot be connected again, everything goes back to what it was. `max_ripups` counts attempts.
+  them cannot be connected again, everything goes back to what it was. `max_ripups` counts attempts. A power
+  net with more than two groups does so in the second round. A net with supply pin and capacitor pairs never does.
 - **AR-RT-14** Existing copper stays, unless `movement` lists it. Then straight tracks can shift between
   their fixed ends, and a through via with its tracks. Both stay in the region and within the travel, and keep
   all their connections. The tracks that a shifted one meets keep their direction and get longer or shorter. A joint of three tracks, a joint with other copper, and a net that is being
-  routed do not move.
+  routed do not move. A shift that would turn a track around, or make a corner at a moved via sharper than 45
+  degrees and than it was, is not made. The copper of each net
+  goes back when nothing needs the room in the end.
 
 ## Clean-up
 
@@ -67,11 +81,18 @@
 
 ## Limits
 
+The seconds of a net are for both rounds together, the counts for each of its tries. A cancelled job stops before its next
+window, in the second round too.
+
 | What | Limit | When it is reached |
 | --- | --- | --- |
 | Signal net | 90 s, 512 windows, 20 million grid points | the net stays open, `search_budget` |
-| Power net | 60 s, 320 windows, 4 million grid points | the net stays open |
-| Coarse plan of a connection | 4 s | the net stays open |
+| Power net | 60 s, 320 windows, 4 million grid points; in the second round 2 windows and 20,000 points more for each group | the net stays open, `search_budget` |
+| Coarse plan of a connection | 4 s; 48 windows in the first round, 16 more than the plan has pieces in the second | the net stays open |
+| Coarse plans of a signal net in the first round | 4 | the second round goes on |
+| Coarse plans without a result in the second round | 16 for a net, 4 for one of its groups | the net stays open |
+| Searches for the pairs of a net | 8 for each pair and each way to the rail, and 96 more for all; 30,000 grid points each | the second round goes on |
 | Clean-up | `optimization_budget_ms`, 250 ms by default | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
+| Way of a differential pair to the side | 64 grid steps | the pair stays open |

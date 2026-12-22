@@ -38,6 +38,8 @@ pub struct Grid {
     via_costs: Vec<u32>,
     origin: Point,
     pitch: i64,
+    /// The length that costs a step in the ways out of the pads.
+    pub(crate) lead_pitch: i64,
     static_key: Option<StaticGridKey>,
 }
 
@@ -120,6 +122,7 @@ impl Grid {
             via_costs: Vec::new(),
             origin,
             pitch,
+            lead_pitch: pitch,
             static_key: None,
         };
         let [left, top] = [0, 1].map(|axis| ((origin[axis] - whole.origin[axis]) / pitch) as usize);
@@ -241,6 +244,7 @@ impl Grid {
             via_costs: Vec::new(),
             origin,
             pitch,
+            lead_pitch: pitch,
             static_key: None,
         })
     }
@@ -260,6 +264,7 @@ impl Grid {
             via_costs: sum(&self.via_costs, vias),
             origin: self.origin,
             pitch: self.pitch,
+            lead_pitch: self.lead_pitch,
             static_key: None,
         }
     }
@@ -377,6 +382,7 @@ impl Grid {
             via_costs: Vec::new(),
             origin,
             pitch,
+            lead_pitch: pitch,
             static_key,
         };
         let offset = previous.map_or([0, 0], |cached| {
@@ -556,6 +562,23 @@ impl Grid {
         }
         for edge in to {
             *edge &= !VIA_OUT;
+        }
+    }
+
+    pub(crate) fn pitch(&self) -> i64 {
+        self.pitch
+    }
+
+    /// Takes away the via places that `blocked` names.
+    pub(crate) fn block_vias(&mut self, blocked: impl Fn(Point) -> bool) {
+        self.static_key = None;
+        let plane = self.plane();
+        for node in 0..plane {
+            if self.has_via(node) && blocked(self.point(node)) {
+                for layer in 0..self.layers.len() {
+                    self.edges[layer * plane + node] &= !(VIA_OUT | VIA_IN);
+                }
+            }
         }
     }
 

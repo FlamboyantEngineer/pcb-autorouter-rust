@@ -1,14 +1,14 @@
 //! Nets whose length or impedance matters.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_model::board::{LengthRule, LengthRuleKind, NetId};
+use ecad_model::board::{Board, LengthRule, LengthRuleKind, NetId};
 use ecad_model::layer::Layer;
 use ecad_model::length;
 
 use super::islands::islands;
 use super::{Planner, least};
-use crate::protocol::{LengthMatch, Pass};
+use crate::protocol::{LengthMatch, Pass, Terminal};
 
 /// A track that keeps its impedance: one width on one layer beside a ground plane, without a branch.
 /// The width for a number of ohms comes from the board maker.
@@ -18,6 +18,74 @@ pub struct Impedance {
     pub layer: Layer,
     /// Its width, in nanometres.
     pub width: i64,
+}
+
+/// The longest that a request can ask for, in nanometres.
+const MAX_LENGTH: i64 = 4_000_000_000;
+
+/// The rules that count, each with the nets that it is for: of the rules of one kind only one applies to a net. That
+/// is the one with the lowest priority number, and among those without a number the last one.
+pub(super) fn applied(board: &Board) -> Vec<(&LengthRule, BTreeSet<NetId>)> {
+    let rules: Vec<&LengthRule> = board
+        .length_rules
+        .iter()
+        .filter(|rule| rule.enabled && bounds_length(rule))
+        .collect();
+    let order = |index: usize| {
+        let priority = rules[index].priority;
+        (priority.is_none(), priority, std::cmp::Reverse(index))
+    };
+    let mut best: BTreeMap<(NetId, u8), usize> = BTreeMap::new();
+    for (index, rule) in rules.iter().enumerate() {
+        for &net in &rule.nets {
+            let best = best.entry((net, rule.kind as u8)).or_insert(index);
+            if order(index) < order(*best) {
+                *best = index;
+            }
+        }
+    }
+    let nets = |index: usize, rule: &LengthRule| {
+        let own = |net: &NetId| best.get(&(*net, rule.kind as u8)) == Some(&index);
+        rule.nets.iter().copied().filter(own).collect()
+    };
+    rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| (*rule, nets(index, rule)))
+        .collect()
+}
+
+/// The numbers of a rule, inside what a request can hold.
+pub(super) struct Limits {
+    pub min: Option<i64>,
+    pub target: Option<i64>,
+    pub max: Option<i64>,
+    pub tolerance: Option<i64>,
+}
+
+impl Limits {
+    pub fn of(rule: &LengthRule) -> Result<Self, String> {
+        let positive = |length: Option<i64>| length.filter(|&length| length > 0);
+        let (min, target) = (positive(rule.min), positive(rule.target));
+        let most = [rule.max, rule.tolerance];
+        if most.into_iter().flatten().any(|limit| limit < 0) {
+            return Err("a limit of it is below 0".to_owned());
+        }
+        let least = min.max(target).unwrap_or(0);
+        if rule.max.is_some_and(|max| least > max) {
+            return Err("its limits contradict each other".to_owned());
+        }
+        if least > MAX_LENGTH {
+            return Err("no track can be that long".to_owned());
+        }
+        let [max, tolerance] = most.map(|limit| limit.map(|limit| limit.min(MAX_LENGTH)));
+        Ok(Self {
+            min,
+            target,
+            max,
+            tolerance,
+        })
+    }
 }
 
 impl Planner<'_> {
@@ -72,8 +140,7 @@ impl Planner<'_> {
         let board = self.board;
         let mut routed = None;
         let mut unjoined = None;
-        for rule in board.length_rules.iter().filter(|rule| rule.enabled) {
-            let nets: BTreeSet<NetId> = rule.nets.iter().copied().collect();
+        for (rule, nets) in applied(board) {
             let open: Vec<(NetId, usize)> = nets
                 .iter()
                 .filter_map(|&id| {
@@ -87,14 +154,14 @@ impl Planner<'_> {
                 .copied()
                 .filter(|&(id, _)| !paired.contains(self.name(Some(id))))
                 .collect();
-            if single.is_empty() || !bounds_length(rule) {
+            if single.is_empty() {
                 continue;
             }
-            let limits = match rule.kind {
+            let limits = Limits::of(rule).and_then(|limits| match rule.kind {
                 LengthRuleKind::Delay => Err("it limits the delay".to_owned()),
                 LengthRuleKind::Length => Ok(LengthMatch {
-                    min_length_nm: rule.min.or(rule.target).filter(|&least| least > 0),
-                    max_length_nm: rule.max,
+                    min_length_nm: limits.min.or(limits.target),
+                    max_length_nm: limits.max,
                     ..LengthMatch::default()
                 }),
                 LengthRuleKind::Matched | LengthRuleKind::Skew => {
@@ -105,9 +172,7 @@ impl Planner<'_> {
                     if let Some(&other) = waiting {
                         let name = &board.nets[other].name;
                         Err(format!("{name} has to be routed in the same call"))
-                    } else if single.len() < open.len() {
-                        Err("part of it is a differential pair".to_owned())
-                    } else if let Some(tolerance) = rule.tolerance.or(rule.max) {
+                    } else if let Some(tolerance) = limits.tolerance.or(limits.max) {
                         let measured = routed.get_or_insert_with(|| length::compute(board));
                         let mut limits = LengthMatch {
                             max_skew_nm: Some(tolerance),
@@ -134,7 +199,7 @@ impl Planner<'_> {
                         Err("it has no tolerance".to_owned())
                     }
                 }
-            };
+            });
             let limits = limits.and_then(|limits| {
                 for &(id, index) in &single {
                     self.one_path(index, None)
@@ -144,11 +209,14 @@ impl Planner<'_> {
             });
             match limits {
                 Ok(limits) => {
-                    let names = single
+                    // The limits of a pair are in the pair, but its halves count in a group with others.
+                    let own = rule.kind == LengthRuleKind::Length;
+                    let members = if own { &single } else { &open };
+                    let names = members
                         .iter()
                         .map(|&(_, index)| self.request.nets[index].name.clone());
                     let mut names: Vec<String> = names.collect();
-                    if rule.kind == LengthRuleKind::Length {
+                    if own {
                         for name in names {
                             self.request.length_matches.push(LengthMatch {
                                 nets: vec![name],
@@ -179,16 +247,24 @@ impl Planner<'_> {
                     .keys()
                     .any(|&id| planner.names[id] == Some(name.as_str()))
             };
-            let next = self.request.length_matches.iter().find_map(|group| {
-                let gone = group.nets.iter().find(|name| out(self, name))?;
-                let left = group.nets.iter().find(|name| !out(self, name))?;
-                Some((gone.clone(), left.clone()))
-            });
-            let Some((gone, left)) = next else { break };
-            self.skip_name(
-                &left,
-                &format!("It has to be as long as {gone}, which stays open"),
-            );
+            let split = |nets: &[&String]| {
+                let gone = nets.iter().find(|name| out(self, name))?;
+                let left = nets.iter().find(|name| !out(self, name))?;
+                Some([(*gone).clone(), (*left).clone()])
+            };
+            let mut groups = self.request.length_matches.iter();
+            let mut pairs = self.request.differential_pairs.iter();
+            let next = groups
+                .find_map(|group| split(&group.nets.iter().collect::<Vec<_>>()))
+                .map(|nets| (nets, "It has to be as long as"))
+                .or_else(|| {
+                    let nets = pairs.find_map(|p| split(&[&p.positive_net, &p.negative_net]))?;
+                    Some((nets, "It is a pair with"))
+                });
+            let Some(([gone, left], why)) = next else {
+                break;
+            };
+            self.skip_name(&left, &format!("{why} {gone}, which stays open"));
         }
     }
 
@@ -198,7 +274,7 @@ impl Planner<'_> {
             let mut pieces = island.iter();
             pieces.any(|&piece| self.pieces[piece].pad.is_some())
         };
-        islands(&self.pieces)
+        islands(&self.pieces, &self.claims)
             .into_iter()
             .filter(|(_, islands)| islands.iter().filter(has_pad).count() > 1)
             .map(|(net, _)| net)
@@ -225,7 +301,7 @@ impl Planner<'_> {
         let [from, to] = net.groups.as_slice() else {
             return Err("it does not join two pads".to_owned());
         };
-        let reaches = |group: &[crate::protocol::Terminal], layer: &String| {
+        let reaches = |group: &[Terminal], layer: &String| {
             group.iter().any(|terminal| terminal.layers.contains(layer))
         };
         let allowed = net.allowed_layers.as_ref();
@@ -239,22 +315,24 @@ impl Planner<'_> {
         .filter(|layer| reaches(from, layer) && reaches(to, layer))
         .ok_or("its pads have no layer for tracks in common")?
         .clone();
-        let die = [from, to].map(|group| {
-            let pads = group.iter().filter_map(|terminal| {
-                let index: usize = terminal
-                    .pad_id
-                    .as_ref()?
-                    .strip_prefix("pad:")?
-                    .parse()
-                    .ok()?;
-                Some(self.board.pads[index].die.as_ref()?.length)
-            });
-            pads.max().unwrap_or(0)
-        });
+        let offset = self.length_inside(&net.groups);
         let net = &mut self.request.nets[index];
         net.allowed_layers = Some(vec![common]);
-        net.length_offset_nm = die.iter().sum();
+        net.length_offset_nm = offset;
         Ok(())
+    }
+
+    /// The length inside the parts at the ends of a net.
+    pub(super) fn length_inside(&self, groups: &[Vec<Terminal>]) -> i64 {
+        let inside = |group: &Vec<Terminal>| {
+            let pads = group.iter().filter_map(|terminal| {
+                let id = terminal.pad_id.as_ref()?.strip_prefix("pad:")?;
+                let pad = self.board.pads.get(id.parse::<usize>().ok()?)?;
+                Some(pad.die.as_ref()?.length)
+            });
+            pads.max().unwrap_or(0).clamp(0, MAX_LENGTH / 4)
+        };
+        groups.iter().map(inside).sum()
     }
 }
 

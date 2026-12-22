@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 use crate::octilinear::is_segment;
 use crate::protocol::{CornerGuard, Net, Point, Polygon, Request, StraightTrack, Track, Via};
@@ -119,19 +120,13 @@ pub(crate) fn track_segment_legal(
     };
     pad_access_segment(request, contact, vertex)
         && !net.is_empty()
-        && request
-            .obstacles
-            .iter()
-            .filter(|obstacle| {
-                obstacle.net == net
-                    && obstacle.layer == layer
-                    && obstacle
-                        .contact_polygon()
-                        .is_some_and(|polygon| covers(polygon, contact))
-            })
-            .take(2)
-            .count()
-            == 1
+        && request.obstacles.iter().any(|obstacle| {
+            obstacle.net == net
+                && obstacle.layer == layer
+                && obstacle
+                    .contact_polygon()
+                    .is_some_and(|polygon| covers(polygon, contact))
+        })
 }
 
 fn point_distance_squared(point: Point, a: Point, b: Point) -> f64 {
@@ -162,6 +157,23 @@ pub(crate) fn distance_squared(a: Point, b: Point, c: Point, d: Point) -> f64 {
         .min(point_distance_squared(d, a, b))
 }
 
+/// Whether copper `limit` around a centre line is too near. Exactly the clearance is enough, but copper may not touch
+/// other copper or the board edge, also without a clearance.
+fn too_near(distance_squared: f64, limit: f64, clearance: i64) -> bool {
+    distance_squared < limit.powi(2) || (clearance == 0 && distance_squared <= limit.powi(2))
+}
+
+/// Whether a line comes nearer to the edge of a polygon than the radius of its copper and the clearance.
+fn near_boundary(a: Point, b: Point, polygon: &[Point], radius: i64, clearance: i64) -> bool {
+    let margin = radius + clearance;
+    let nearby = Bounds::between(a, b).grow(margin);
+    edges(polygon).any(|(c, d)| {
+        nearby.intersects(Bounds::between(c, d))
+            && too_near(distance_squared(a, b, c, d), margin as f64, clearance)
+    })
+}
+
+/// Whether a line touches the edge of a polygon with copper `margin` around it.
 pub(crate) fn crosses_boundary(a: Point, b: Point, polygon: &[Point], margin: i64) -> bool {
     let nearby = Bounds::between(a, b).grow(margin);
     let distance_limit = (margin as f64).powi(2);
@@ -345,11 +357,13 @@ impl<'a> Layer<'a> {
                 Shape::Polygon(polygon) => {
                     inside(a, polygon)
                         || inside(b, polygon)
-                        || crosses_boundary(a, b, polygon, margin)
+                        || near_boundary(a, b, polygon, radius, clearance)
                 }
-                Shape::Stroke(c, d, half_width) => {
-                    distance_squared(a, b, c, d) <= ((margin + half_width) as f64).powi(2)
-                }
+                Shape::Stroke(c, d, half_width) => too_near(
+                    distance_squared(a, b, c, d),
+                    (margin + half_width) as f64,
+                    clearance,
+                ),
                 Shape::NativeTrack { track, .. } => trace_clearance_violated(
                     a,
                     b,
@@ -377,9 +391,11 @@ fn trace_clearance_violated(
     combined_width: i64,
     clearance: i64,
 ) -> bool {
-    let distance = distance_squared(a, b, c, d);
-    let limit = (combined_width as f64 / 2.0 + clearance as f64).powi(2);
-    distance < limit || (clearance == 0 && distance <= limit)
+    too_near(
+        distance_squared(a, b, c, d),
+        combined_width as f64 / 2.0 + clearance as f64,
+        clearance,
+    )
 }
 
 fn nearly_parallel(a: Point, b: Point, c: Point, d: Point) -> bool {
@@ -409,47 +425,65 @@ fn track_interior(
     (start != end).then_some((start, end))
 }
 
+/// An edge that crosses more bands than this is kept once, so that long edges cannot fill the memory.
+const EDGE_BANDS: usize = 16;
+
 /// Board outline or cutout edges grouped by horizontal band. A crossing that
 /// changes a point's parity and every edge near a segment lie in the bands
-/// spanning their y extent, so both tests match a scan of every edge.
-#[derive(Clone)]
+/// spanning their y extent or are `large`, so both tests match a scan of every edge.
 struct Boundary {
     bounds: Bounds,
+    band_height: i64,
     first_band: i64,
     bands: Vec<Vec<(Point, Point)>>,
+    large: Vec<(Point, Point)>,
 }
 
 impl Boundary {
     fn new(polygon: &[Point]) -> Self {
         let mut boundary = Self {
             bounds: Bounds::between([0, 0], [0, 0]),
+            band_height: BUCKET_NM,
             first_band: 0,
             bands: Vec::new(),
+            large: Vec::new(),
         };
         if polygon.is_empty() {
             return boundary;
         }
         boundary.bounds = Bounds::polygon(polygon);
-        boundary.first_band = boundary.bounds.min[1].div_euclid(BUCKET_NM);
-        let count = boundary.bounds.max[1].div_euclid(BUCKET_NM) - boundary.first_band + 1;
+        let [low, high] = [boundary.bounds.min[1], boundary.bounds.max[1]];
+        // No more than about two bands for each edge.
+        boundary.band_height = BUCKET_NM.max((high - low) / (2 * polygon.len() as i64));
+        boundary.first_band = low.div_euclid(boundary.band_height);
+        let count = high.div_euclid(boundary.band_height) - boundary.first_band + 1;
         boundary.bands = vec![Vec::new(); count as usize];
         for (a, b) in edges(polygon) {
-            for band in boundary.band_range(a[1].min(b[1]), a[1].max(b[1])) {
-                boundary.bands[band].push((a, b));
+            let range = boundary.band_range(a[1].min(b[1]), a[1].max(b[1]));
+            if range.len() > EDGE_BANDS {
+                boundary.large.push((a, b));
+            } else {
+                for band in range {
+                    boundary.bands[band].push((a, b));
+                }
             }
         }
         boundary
     }
 
     fn band_range(&self, min_y: i64, max_y: i64) -> std::ops::Range<usize> {
-        let index =
-            |y: i64| (y.div_euclid(BUCKET_NM) - self.first_band).clamp(-1, self.bands.len() as i64);
+        let index = |y: i64| {
+            (y.div_euclid(self.band_height) - self.first_band).clamp(-1, self.bands.len() as i64)
+        };
         let (low, high) = (index(min_y).max(0), index(max_y) + 1);
         low as usize..(high.max(low) as usize).min(self.bands.len())
     }
 
     fn band_edges(&self, min_y: i64, max_y: i64) -> impl Iterator<Item = &(Point, Point)> {
-        self.bands[self.band_range(min_y, max_y)].iter().flatten()
+        self.bands[self.band_range(min_y, max_y)]
+            .iter()
+            .flatten()
+            .chain(&self.large)
     }
 
     /// Same parity rule as `inside`, restricted to edges spanning the point's band.
@@ -463,17 +497,17 @@ impl Boundary {
         contained
     }
 
-    /// Same result as `crosses_boundary` on the whole polygon.
-    fn crosses(&self, a: Point, b: Point, margin: i64) -> bool {
+    /// Same result as `near_boundary` on the whole polygon.
+    fn near(&self, a: Point, b: Point, radius: i64, clearance: i64) -> bool {
+        let margin = radius + clearance;
         let nearby = Bounds::between(a, b).grow(margin);
         if !nearby.intersects(self.bounds) {
             return false;
         }
-        let distance_limit = (margin as f64).powi(2);
         self.band_edges(nearby.min[1], nearby.max[1])
             .any(|&(c, d)| {
                 nearby.intersects(Bounds::between(c, d))
-                    && distance_squared(a, b, c, d) <= distance_limit
+                    && too_near(distance_squared(a, b, c, d), margin as f64, clearance)
             })
     }
 }
@@ -485,8 +519,8 @@ pub struct Geometry<'a> {
     drills: Cells<Vec<Hole<'a>>>,
     large_drills: Vec<Hole<'a>>,
     corner_guards: Cells<Vec<&'a CornerGuard>>,
-    outline: Boundary,
-    cutouts: Vec<Boundary>,
+    outline: Arc<Boundary>,
+    cutouts: Arc<[Boundary]>,
     legality_revision: usize,
 }
 
@@ -549,7 +583,7 @@ impl<'a> Geometry<'a> {
             drills: Cells::default(),
             large_drills: Vec::new(),
             corner_guards: Cells::default(),
-            outline: Boundary::new(&board.outline),
+            outline: Arc::new(Boundary::new(&board.outline)),
             cutouts: board
                 .cutouts
                 .iter()
@@ -769,14 +803,15 @@ impl<'a> Geometry<'a> {
         )
     }
 
-    fn on_board(&self, a: Point, b: Point, margin: i64) -> bool {
+    /// Whether copper of a net with this radius is on the board, with the distance to its edges.
+    fn on_board(&self, net: &Net, a: Point, b: Point, radius: i64) -> bool {
+        let clearance = net.clearance_nm.max(self.board.edge_clearance_nm);
         self.outline.inside(a)
             && self.outline.inside(b)
-            && !self.outline.crosses(a, b, margin)
-            && !self
-                .cutouts
-                .iter()
-                .any(|cutout| cutout.inside(a) || cutout.inside(b) || cutout.crosses(a, b, margin))
+            && !self.outline.near(a, b, radius, clearance)
+            && !self.cutouts.iter().any(|cutout| {
+                cutout.inside(a) || cutout.inside(b) || cutout.near(a, b, radius, clearance)
+            })
     }
 
     /// Prove an entire grid window is strictly within the board and away from
@@ -813,11 +848,7 @@ impl<'a> Geometry<'a> {
         b: Point,
     ) -> Vec<BlockerKey<'a>> {
         let radius = (net.width_nm + 1) / 2;
-        if !self.on_board(
-            a,
-            b,
-            radius + net.clearance_nm.max(self.board.edge_clearance_nm),
-        ) {
+        if !self.on_board(net, a, b, radius) {
             return vec![BlockerKey {
                 net: "",
                 item_id: None,
@@ -846,11 +877,7 @@ impl<'a> Geometry<'a> {
 
     pub(crate) fn via_blockers(&self, net: &Net, layer: usize, at: Point) -> Vec<BlockerKey<'a>> {
         let radius = (net.via_diameter_nm + 1) / 2;
-        if !self.on_board(
-            at,
-            at,
-            radius + net.clearance_nm.max(self.board.edge_clearance_nm),
-        ) {
+        if !self.on_board(net, at, at, radius) {
             return vec![BlockerKey {
                 net: "",
                 item_id: None,
@@ -929,12 +956,7 @@ impl<'a> Geometry<'a> {
         board_clear: bool,
     ) -> bool {
         let radius = (net.width_nm + 1) / 2;
-        (board_clear
-            || self.on_board(
-                a,
-                b,
-                radius + net.clearance_nm.max(self.board.edge_clearance_nm),
-            ))
+        (board_clear || self.on_board(net, a, b, radius))
             && !self.layers[layer].blocked(net, a, b, net.width_nm)
     }
 
@@ -959,12 +981,7 @@ impl<'a> Geometry<'a> {
             return false;
         }
         let radius = (net.via_diameter_nm + 1) / 2;
-        (board_clear
-            || self.on_board(
-                at,
-                at,
-                radius + net.clearance_nm.max(self.board.edge_clearance_nm),
-            ))
+        (board_clear || self.on_board(net, at, at, radius))
             && self.layers.iter().all(|layer| {
                 !layer.pad_blocks_via(&self.board.via_in_pad_approved, net, at, radius)
                     && !layer.blocked(net, at, at, net.via_diameter_nm)
@@ -1049,5 +1066,150 @@ impl<'a> Geometry<'a> {
                 (t >= 0.0 && (0.0..=1.0).contains(&u)).then_some(t)
             })
             .fold(0.0, f64::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Obstacle;
+
+    const NM: i64 = 100_000;
+
+    fn square(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
+        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    fn board() -> Request {
+        let size = 100 * NM;
+        let mut request = Request::new(square(0, 0, size, size), vec!["F".into(), "B".into()]);
+        request.nets = ["A", "B"]
+            .map(|name| Net {
+                name: name.into(),
+                width_nm: 2 * NM,
+                clearance_nm: 2 * NM,
+                via_diameter_nm: 6 * NM,
+                via_drill_nm: 3 * NM,
+                ..Net::default()
+            })
+            .to_vec();
+        request
+    }
+
+    #[test]
+    fn exactly_the_clearance_is_enough_beside_every_kind_of_copper_and_edge() {
+        let mut request = board();
+        request.cutouts = vec![square(20 * NM, 20 * NM, 30 * NM, 30 * NM)];
+        request.obstacles = vec![Obstacle {
+            layer: "F".into(),
+            net: "B".into(),
+            polygon: square(60 * NM, 20 * NM, 70 * NM, 30 * NM),
+            ..Obstacle::default()
+        }];
+        let geometry = Geometry::new(&request);
+        let net = &request.nets[0];
+        for (what, x, side) in [
+            ("outline", 0, 1),
+            ("cut-out", 20 * NM, -1),
+            ("cut-out", 30 * NM, 1),
+            ("polygon", 60 * NM, -1),
+            ("polygon", 70 * NM, 1),
+        ] {
+            for (nearer, clear) in [(0, true), (1, false)] {
+                let at = x + side * (3 * NM - nearer);
+                let track = geometry.track_clear(net, 0, [at, 15 * NM], [at, 35 * NM]);
+                assert_eq!(
+                    track, clear,
+                    "track beside {what} at {x}, {nearer} nm nearer"
+                );
+                let at = x + side * (5 * NM - nearer);
+                let via = geometry.via_clear(net, [at, 25 * NM]);
+                assert_eq!(via, clear, "via beside {what} at {x}, {nearer} nm nearer");
+            }
+        }
+    }
+
+    #[test]
+    fn a_via_and_a_track_keep_the_same_distance_in_both_orders() {
+        let request = board();
+        let [a, b] = [&request.nets[0], &request.nets[1]];
+        for (nearer, clear) in [(0, true), (1, false)] {
+            let ends = [[10 * NM, 50 * NM], [90 * NM, 50 * NM]];
+            // Radii of 0.3 mm and 0.1 mm and the clearance of 0.2 mm.
+            let at = [50 * NM, 56 * NM - nearer];
+            let track = Track {
+                net: b.name.clone(),
+                layer: "F".into(),
+                start: ends[0],
+                end: ends[1],
+                width_nm: b.width_nm,
+            };
+            let mut with_track = Geometry::new(&request);
+            with_track.add_track(&track, b.clearance_nm);
+            assert_eq!(with_track.via_clear(a, at), clear);
+            let via = Via {
+                net: b.name.clone(),
+                at,
+                diameter_nm: b.via_diameter_nm,
+                drill_nm: b.via_drill_nm,
+            };
+            let mut with_via = Geometry::new(&request);
+            with_via.add_via(&via, b.clearance_nm);
+            assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
+            // Two vias: 0.6 mm and the clearance between their centres.
+            let next = [at[0] + 8 * NM - nearer, at[1]];
+            assert_eq!(with_via.via_clear(a, next), clear);
+        }
+    }
+
+    #[test]
+    fn copper_without_a_clearance_does_not_touch_other_copper() {
+        let mut request = board();
+        request.nets[0].clearance_nm = 0;
+        request.obstacles = vec![Obstacle {
+            layer: "F".into(),
+            net: "B".into(),
+            polygon: square(60 * NM, 20 * NM, 70 * NM, 30 * NM),
+            ..Obstacle::default()
+        }];
+        let geometry = Geometry::new(&request);
+        for (x, clear) in [(59 * NM, false), (59 * NM - 1, true)] {
+            let track = [[x, 15 * NM], [x, 35 * NM]];
+            assert_eq!(
+                geometry.track_clear(&request.nets[0], 0, track[0], track[1]),
+                clear
+            );
+        }
+    }
+
+    #[test]
+    fn a_tall_comb_outline_stays_small_and_gives_the_same_answers() {
+        // Teeth over the whole height of a board of 4 x 4 m.
+        const HALF: i64 = 2_000_000_000;
+        let mut comb: Polygon = Vec::new();
+        for tooth in 0..500 {
+            let (x, y) = (-HALF + tooth * 200_000, HALF - 1_000_000);
+            comb.extend([[x, -HALF], [x + 50_000, -HALF]]);
+            comb.extend([[x + 100_000, y], [x + 150_000, y]]);
+        }
+        comb.extend([[HALF, HALF - 1_000_000], [HALF, HALF], [-HALF, HALF]]);
+        let sliver = vec![[0, -HALF], [1_000, HALF], [0, HALF]];
+        for polygon in [&comb, &sliver] {
+            let boundary = Boundary::new(polygon);
+            let kept: usize = boundary.bands.iter().map(Vec::len).sum();
+            assert!(kept + boundary.large.len() <= EDGE_BANDS * polygon.len());
+            assert!(boundary.bands.len() <= 2 * polygon.len() + 2);
+        }
+        let boundary = Boundary::new(&comb);
+        for step in 0..400 {
+            let at = [-HALF + step * 233_333, -HALF + step * 9_999_991];
+            let to = [at[0] + 30_000, at[1] + 30_000];
+            assert_eq!(boundary.inside(at), inside(at, &comb), "{at:?}");
+            assert_eq!(
+                boundary.near(at, to, 10_000, 5_000),
+                near_boundary(at, to, &comb, 10_000, 5_000),
+                "{at:?}"
+            );
+        }
     }
 }

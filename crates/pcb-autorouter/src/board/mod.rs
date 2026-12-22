@@ -24,23 +24,31 @@ use ecad_model::outline::board_regions;
 pub use edit::Autoroute;
 
 use crate::error::Error;
-use crate::geometry::Geometry;
+use crate::geometry::{Bounds, Geometry};
 use crate::protocol::{
     Backend, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point, Polygon,
     Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
-use islands::Piece;
+use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
 pub use select::{NetKind, NetSelect};
-use shapes::point;
+use shapes::{Region, point};
 
 const MAX_GROUPS: usize = 1024;
 const MAX_TERMINALS: usize = 4096;
 const MAX_CAPACITORS: usize = 256;
+/// What the request can hold, see `specs/REQUEST.md`.
+const MAX_COORDINATE: i64 = 2_000_000_000;
+const MAX_TRACK: i64 = 20_000_000;
+/// Where the request can hold copper. What is further away is no obstacle.
+const LIMIT: Bounds = Bounds {
+    min: [-MAX_COORDINATE; 2],
+    max: [MAX_COORDINATE; 2],
+};
 
 /// Sizes of new copper, in nanometres. The board model has none, so they come from you.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +258,16 @@ impl Plan {
         (tracks.collect(), vias.collect())
     }
 
+    /// Names of nets that are routed together or not at all: the two of each differential pair, and those of each
+    /// length group. Who takes back the new copper of one has to take back that of the others.
+    pub fn bonds(&self) -> Vec<Vec<String>> {
+        let pairs = self.request.differential_pairs.iter();
+        let pairs = pairs.map(|pair| vec![pair.positive_net.clone(), pair.negative_net.clone()]);
+        let groups = self.request.length_matches.iter();
+        let groups = groups.map(|group| group.nets.clone());
+        pairs.chain(groups).filter(|nets| nets.len() > 1).collect()
+    }
+
     /// Adds the new tracks and vias of a reply to the board, and shifts those that made room.
     pub fn apply(&self, board: &mut Board, reply: &Reply) {
         movable::apply(board, &reply.moves);
@@ -268,7 +286,10 @@ struct Planner<'a> {
     names: Vec<Option<&'a str>>,
     /// Copper with a net.
     pieces: Vec<Piece>,
+    claims: Vec<Claim>,
     skipped: BTreeMap<NetId, String>,
+    /// Nets in one piece that only need a via to their plane.
+    loose: BTreeSet<NetId>,
     kinds: Vec<NetKind>,
 }
 
@@ -288,17 +309,20 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|&index| &board.cutouts[index])
             .collect();
-        let mut request = Request::new(
-            shapes::ring(outline),
-            layers.iter().map(|layer| layer.key()).collect(),
-        );
+        let edge = shapes::ring(outline);
+        if edge.len() < 3 || !edge.iter().all(|&at| LIMIT.contains(at)) {
+            return Err(Error::Invalid(
+                "the board outline is not an area within 2 m of the origin".to_owned(),
+            ));
+        }
+        let mut request = Request::new(edge, layers.iter().map(|layer| layer.key()).collect());
         request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
         request.backend = options.backend;
         request.grid_nm = options.grid;
         request.grid_origin_nm = point(options.grid_origin);
         request.edge_clearance_nm = options.edge_clearance;
         if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
-            request.edge_clearance_nm += shapes::TOLERANCE;
+            request.edge_clearance_nm = options.edge_clearance.saturating_add(shapes::TOLERANCE);
         }
         request.min_hole_to_hole_nm = options.hole_to_hole;
         request.max_ripups = options.max_ripups;
@@ -323,7 +347,9 @@ impl<'a> Planner<'a> {
             request,
             names,
             pieces: Vec::new(),
+            claims: Vec::new(),
             skipped: BTreeMap::new(),
+            loose: BTreeSet::new(),
             kinds: NetKind::all(board),
         };
         planner.request.routing_layers = planner.routing_layers();
@@ -379,6 +405,7 @@ impl<'a> Planner<'a> {
         net: Option<NetId>,
         polygon: Polygon,
     ) -> Option<&mut Obstacle> {
+        let polygon = shapes::clip(polygon, LIMIT)?;
         if polygon.len() < 3 || shapes::double_area(&polygon) == 0 {
             return None;
         }
@@ -409,14 +436,20 @@ impl<'a> Planner<'a> {
         drill: &ecad_model::board::Drill,
         net: Option<NetId>,
         reusable: bool,
+        item_id: Option<&str>,
     ) {
         let net = self.name(net).to_owned();
+        let at = point(at);
+        if drill.diameter <= 0 || !LIMIT.contains(at) {
+            return;
+        }
+        let diameter = drill.slot_length.unwrap_or(0).max(drill.diameter);
         self.request.drills.push(Drill {
-            at: point(at),
-            diameter_nm: drill.slot_length.unwrap_or(0).max(drill.diameter),
+            at,
+            diameter_nm: diameter.min(2 * MAX_COORDINATE),
             reusable: reusable && !net.is_empty() && drill.slot_length.is_none(),
             net,
-            item_id: None,
+            item_id: item_id.map(str::to_owned),
         });
     }
 
@@ -425,11 +458,25 @@ impl<'a> Planner<'a> {
             let id = format!("pad:{index}");
             let mut copper = Vec::new();
             let mut full = true;
+            let barrel = pad.has_plated_hole();
+            let hole = (pad.drill.as_ref())
+                .filter(|drill| drill.diameter > 0)
+                .map(|drill| shapes::hole(drill, pad.position, pad.rotation));
             for layer in 0..self.layers.len() {
                 if let Some(shape) = pad.copper_on(self.layers[layer]) {
                     let (polygons, contact) = shapes::pad(pad, &shape);
                     let single = polygons.len() == 1;
                     full &= pad.drill.is_none_or(|drill| !shape.within_hole(&drill));
+                    // A hole that is not all in its land is in the way by itself. Tracks do not end there.
+                    let beside = hole
+                        .as_ref()
+                        .filter(|hole| !polygons.iter().any(|land| shapes::contains(land, hole)));
+                    if let Some(hole) = beside {
+                        self.obstacle(&id, layer, pad.net.filter(|_| barrel), hole.clone());
+                        if barrel {
+                            copper.push((layer, hole.clone()));
+                        }
+                    }
                     for polygon in polygons {
                         if let Some(obstacle) = self.obstacle(&id, layer, pad.net, polygon.clone())
                         {
@@ -441,32 +488,32 @@ impl<'a> Planner<'a> {
                     }
                 } else {
                     full = false;
-                    if let Some(drill) = &pad.drill {
-                        let polygon = shapes::hole(drill, pad.position, pad.rotation);
-                        let net = pad.net.filter(|_| pad.has_plated_hole());
-                        self.obstacle(&id, layer, net, polygon.clone());
-                        if pad.has_plated_hole() {
-                            copper.push((layer, polygon));
+                    if let Some(hole) = &hole {
+                        self.obstacle(&id, layer, pad.net.filter(|_| barrel), hole.clone());
+                        if barrel {
+                            copper.push((layer, hole.clone()));
                         }
                     }
                 }
             }
-            let barrel = pad.has_plated_hole();
-            if let Some(drill) = &pad.drill {
-                let center = drill.center(pad.position, pad.rotation);
+            let center = pad
+                .drill
+                .map(|drill| drill.center(pad.position, pad.rotation));
+            if let Some((drill, center)) = pad.drill.as_ref().zip(center) {
                 self.drill(
                     center,
                     drill,
                     pad.net,
                     full && barrel && center == pad.position,
+                    None,
                 );
             }
             self.piece(
                 pad.net,
                 Piece {
-                    copper,
+                    copper: regions(copper),
                     pad: Some(index),
-                    barrel,
+                    barrel: center.filter(|_| barrel).map(point),
                     ..Piece::default()
                 },
             );
@@ -482,7 +529,11 @@ impl<'a> Planner<'a> {
             let (line, polygons) = shapes::track(track);
             for layer in self.indices(track.layer) {
                 let straight = match (&track.shape, line.as_slice()) {
-                    (Shape::Line { .. }, &[start, end]) if start != end && track.width > 0 => {
+                    (Shape::Line { .. }, &[start, end])
+                        if start != end
+                            && (1..=MAX_TRACK).contains(&track.width)
+                            && [start, end].iter().all(|&at| LIMIT.contains(at)) =>
+                    {
                         Some(StraightTrack {
                             start,
                             end,
@@ -500,10 +551,7 @@ impl<'a> Planner<'a> {
                 self.piece(
                     track.net,
                     Piece {
-                        copper: polygons
-                            .iter()
-                            .map(|polygon| (layer, polygon.clone()))
-                            .collect(),
+                        copper: regions(polygons.iter().map(|polygon| (layer, polygon))),
                         ends: ends.map(|&at| (at, vec![layer])).collect(),
                         ..Piece::default()
                     },
@@ -515,7 +563,7 @@ impl<'a> Planner<'a> {
                 let last = line.len() - 1;
                 for (at, next) in [(line[0], line[1]), (line[last], line[last - 1])] {
                     let direction = [next[0] - at[0], next[1] - at[1]];
-                    if direction != [0, 0] {
+                    if direction != [0, 0] && LIMIT.contains(at) && LIMIT.contains(next) {
                         self.request.corner_guards.push(CornerGuard {
                             net: name.to_owned(),
                             layer: self.request.layers[layer].clone(),
@@ -539,7 +587,10 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let land = via.land_on(self.layers[layer]);
-                let diameter = land.unwrap_or(via.drill);
+                let diameter = land.unwrap_or(0).max(via.drill);
+                if diameter <= 0 {
+                    continue;
+                }
                 let polygon = shapes::capsule(at, at, diameter as f64 / 2.0);
                 self.obstacle(&id, layer, via.net, polygon.clone());
                 copper.push((layer, polygon));
@@ -551,19 +602,17 @@ impl<'a> Planner<'a> {
                 plated: true,
                 ..Default::default()
             };
-            self.drill(via.position, &drill, via.net, through);
-            let hole = self.request.drills.last_mut().expect("just added");
-            hole.item_id = Some(id);
+            self.drill(via.position, &drill, via.net, through, Some(&id));
             self.piece(
                 via.net,
                 Piece {
-                    copper,
+                    copper: regions(copper),
                     ends: if lands.is_empty() {
                         Vec::new()
                     } else {
                         vec![(at, lands)]
                     },
-                    barrel: true,
+                    barrel: Some(at),
                     ..Piece::default()
                 },
             );
@@ -586,6 +635,16 @@ impl<'a> Planner<'a> {
                 }
                 let pour = is_pour(zone);
                 let unfilled = zone.fill.is_empty();
+                if pour && let Some(region) = Region::polygon(&drawn()) {
+                    let size = shapes::double_area(&shapes::ring(&zone.outline));
+                    self.claims.push(Claim {
+                        zone: index,
+                        net: zone.net,
+                        layer,
+                        region,
+                        rank: (zone.priority, std::cmp::Reverse(size)),
+                    });
+                }
                 if unfilled
                     && self
                         .request
@@ -600,18 +659,17 @@ impl<'a> Planner<'a> {
                     zone.fill.clone()
                 };
                 for area in areas {
-                    let polygon = shapes::slit(&area);
-                    if polygon.len() < 3 {
+                    let Some(region) = Region::polygon(&area) else {
                         continue;
-                    }
+                    };
                     if !pour {
-                        self.obstacle(&id, layer, zone.net, polygon.clone());
+                        self.obstacle(&id, layer, zone.net, shapes::slit(&area));
                     }
                     self.piece(
                         zone.net,
                         Piece {
-                            copper: vec![(layer, polygon.clone())],
-                            pour: pour.then_some((layer, polygon)),
+                            copper: vec![(layer, region)],
+                            pour: pour.then_some(index),
                             unfilled,
                             ..Piece::default()
                         },
@@ -642,10 +700,7 @@ impl<'a> Planner<'a> {
                 self.piece(
                     net,
                     Piece {
-                        copper: polygons
-                            .iter()
-                            .map(|polygon| (layer, polygon.clone()))
-                            .collect(),
+                        copper: regions(polygons.iter().map(|polygon| (layer, polygon))),
                         ..Piece::default()
                     },
                 );
@@ -666,6 +721,9 @@ impl<'a> Planner<'a> {
             }
         }
         for (index, hole) in self.board.holes.iter().enumerate() {
+            if hole.drill.diameter <= 0 {
+                continue;
+            }
             let polygon = shapes::hole(&hole.drill, hole.position, 0.0);
             for layer in 0..self.layers.len() {
                 if hole
@@ -680,6 +738,7 @@ impl<'a> Planner<'a> {
                 &hole.drill,
                 None,
                 false,
+                None,
             );
         }
     }
@@ -688,11 +747,11 @@ impl<'a> Planner<'a> {
         if let Some(&pass) = self.options.passes.get(&net) {
             return pass;
         }
-        match self.kinds[net] {
-            NetKind::Ground | NetKind::Supply => Pass::Power,
-            NetKind::Fast => Pass::Fast,
-            NetKind::Pair if select::is_fast(self.board, net) => Pass::Fast,
-            NetKind::Pair | NetKind::Signal => Pass::Other,
+        match self.kinds.get(net) {
+            Some(NetKind::Ground | NetKind::Supply) => Pass::Power,
+            Some(NetKind::Fast) => Pass::Fast,
+            Some(NetKind::Pair) if select::is_fast(self.board, net) => Pass::Fast,
+            Some(NetKind::Pair | NetKind::Signal) | None => Pass::Other,
         }
     }
 
@@ -715,7 +774,7 @@ impl<'a> Planner<'a> {
                 .filter(|zone| zone.layer == layer && is_pour(zone))
                 .map(|zone| zone.net);
             let first = nets.next().flatten();
-            first.is_some_and(|net| self.kinds[net] == NetKind::Ground)
+            first.is_some_and(|net| self.kinds.get(net) == Some(&NetKind::Ground))
                 && nets.all(|net| net == first)
         };
         let routing = |layer: usize| {
@@ -735,8 +794,11 @@ impl<'a> Planner<'a> {
             .collect()
     }
 
+    /// The sizes of a net. One that the board does not have gets those of the board.
     fn rules(&self, net: NetId) -> Rules {
-        let net = &self.board.nets[net];
+        let Some(net) = self.board.nets.get(net) else {
+            return self.options.rules;
+        };
         let class = net.class.as_ref();
         *self
             .options
@@ -752,12 +814,21 @@ impl<'a> Planner<'a> {
                 "the board has no layer for tracks".to_owned(),
             ));
         }
+        // Before anything is measured with these numbers.
+        crate::validate::validate(&self.request).map_err(Error::Invalid)?;
         self.pads();
+        let pads: BTreeSet<&str> = self
+            .request
+            .obstacles
+            .iter()
+            .filter_map(|obstacle| obstacle.pad_id.as_deref())
+            .collect();
         let approved = self
             .options
             .vias_in_pads
             .iter()
-            .map(|pad| format!("pad:{pad}"));
+            .map(|pad| format!("pad:{pad}"))
+            .filter(|id| pads.contains(id.as_str()));
         self.request.via_in_pad_approved = approved.collect();
         self.tracks();
         self.vias();
@@ -798,7 +869,22 @@ impl<'a> Planner<'a> {
     /// The open nets, each with its islands.
     fn nets(&mut self) -> Result<(), Error> {
         let fanouts = packages::fanouts(self.board);
-        let islands = islands::islands(&self.pieces);
+        let islands = islands::islands(&self.pieces, &self.claims);
+        // Pads that should have copper, but whose shape is nothing or far away.
+        let known: BTreeSet<usize> = self.pieces.iter().filter_map(|piece| piece.pad).collect();
+        let mut shapeless: BTreeSet<NetId> = BTreeSet::new();
+        for (index, pad) in self.board.pads.iter().enumerate() {
+            let copper = self
+                .layers
+                .iter()
+                .any(|&layer| pad.copper_on(layer).is_some());
+            let meant = match self.options.connection {
+                Some(pads) => pads.contains(&index),
+                None => copper,
+            };
+            let there = known.contains(&index) && LIMIT.contains(point(pad.position));
+            shapeless.extend(pad.net.filter(|_| meant && !there));
+        }
         let chosen: BTreeSet<NetId> = match self.options.connection {
             Some(pads) => self.connected_net(pads)?.into_iter().collect(),
             None => self.options.nets.nets(self.board).into_iter().collect(),
@@ -825,19 +911,22 @@ impl<'a> Planner<'a> {
                     "The net has no name, or shares it with another".to_owned(),
                 );
             }
+            if wanted && self.names[id].is_some() && shapeless.contains(&id) {
+                let reason = "A pad has no copper on the board".to_owned();
+                self.skipped.insert(id, reason);
+                continue;
+            }
             let Some(all) = islands.get(&id).filter(|_| wanted) else {
                 continue;
             };
             // Copper without a pad is no reason to route.
             let islands: Vec<&Vec<usize>> =
                 all.iter().filter(|island| self.wants(island)).collect();
-            let loose = self.options.connection.is_none()
-                && all.iter().flatten().any(|&piece| {
-                    self.pieces[piece].unfilled
-                        && !islands.iter().any(|island| island.contains(&piece))
-                });
-            if islands.is_empty() || islands.len() == 1 && !loose {
+            if islands.is_empty() || islands.len() == 1 && !self.is_loose(all, islands[0]) {
                 continue;
+            }
+            if islands.len() == 1 {
+                self.loose.insert(id);
             }
             let mut groups: Vec<Vec<Terminal>> = islands
                 .iter()
@@ -910,6 +999,28 @@ impl<'a> Planner<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Whether a net has a plane that its only island with pads does not reach.
+    fn is_loose(&self, all: &[Vec<usize>], island: &[usize]) -> bool {
+        let planes = |pieces: &[usize]| -> BTreeSet<usize> {
+            let planes = pieces
+                .iter()
+                .map(|&piece| &self.pieces[piece])
+                .filter(|piece| {
+                    piece.copper.iter().all(|(layer, _)| {
+                        let layer = &self.request.layers[*layer];
+                        !self.request.routing_layers.contains(layer)
+                    })
+                });
+            planes.filter_map(|piece| piece.pour).collect()
+        };
+        let reached = planes(island);
+        self.options.connection.is_none()
+            && all
+                .iter()
+                .flat_map(|pieces| planes(pieces))
+                .any(|zone| !reached.contains(&zone))
     }
 
     /// The net that two pads share.
@@ -999,22 +1110,24 @@ impl<'a> Planner<'a> {
             let reason = match (gap, nets) {
                 (_, [None, None]) => continue,
                 (None, _) => "Half of a differential pair, and the options have no gap for pairs",
-                (Some(_), [Some(_), Some(_)])
+                (Some(gap), [Some(positive), Some(negative)])
                     if members.iter().all(|&member| used.insert(member)) =>
                 {
                     let copper = self
                         .pieces
                         .iter()
                         .any(|piece| piece.pad.is_none() && members.contains(&piece.net));
-                    if !copper {
-                        self.couple(
-                            &pair,
-                            gap.unwrap_or_default(),
-                            nets.map(|net| net.expect("both are open")),
-                        );
+                    if copper {
+                        "Half of a differential pair that is partly routed"
+                    } else {
+                        let result = self.couple(&pair, gap, [positive, negative]);
+                        if let Err(reason) = result {
+                            for member in members {
+                                self.skip(member, &reason);
+                            }
+                        }
                         continue;
                     }
-                    "Half of a differential pair that is partly routed"
                 }
                 _ => "Half of a differential pair whose other half is not in the job",
             };
@@ -1024,10 +1137,8 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) {
-        for net in nets {
-            self.request.nets[net].pass = Pass::Fast;
-        }
+    /// Makes a pair of two nets, or says why the rules of the board do not allow it.
+    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) -> Result<(), String> {
         let members = [pair.positive, pair.negative];
         let mut request = DifferentialPair {
             id: format!("pair:{}", self.request.differential_pairs.len()),
@@ -1036,31 +1147,51 @@ impl<'a> Planner<'a> {
             gap_nm: gap,
             ..DifferentialPair::default()
         };
-        for rule in self.board.length_rules.iter().filter(|rule| rule.enabled) {
+        let applied = lengths::applied(self.board);
+        for (rule, governed) in &applied {
             let covered = members
                 .iter()
-                .filter(|member| rule.nets.contains(member))
+                .filter(|member| governed.contains(member))
                 .count();
-            match rule.kind {
-                LengthRuleKind::Length if covered > 0 => {
-                    request.min_length_nm = request.min_length_nm.max(rule.min);
-                    request.max_length_nm = least(request.max_length_nm, rule.max);
-                }
-                LengthRuleKind::Skew | LengthRuleKind::Matched if covered == 2 => {
-                    request.max_skew_nm = least(request.max_skew_nm, rule.max.or(rule.tolerance));
-                }
-                _ => {}
+            let is_length = rule.kind == LengthRuleKind::Length;
+            if covered == 0 || !is_length && covered < 2 {
+                continue;
             }
+            let limits = lengths::Limits::of(rule)
+                .map_err(|reason| format!("The rule {} is not met: {reason}", rule.name))?;
+            match rule.kind {
+                LengthRuleKind::Length => {
+                    request.min_length_nm = request.min_length_nm.max(limits.min);
+                    request.max_length_nm = least(request.max_length_nm, limits.max);
+                }
+                LengthRuleKind::Skew | LengthRuleKind::Matched => {
+                    request.max_skew_nm =
+                        least(request.max_skew_nm, limits.max.or(limits.tolerance));
+                }
+                LengthRuleKind::Delay => {}
+            }
+        }
+        if let (Some(min), Some(max)) = (request.min_length_nm, request.max_length_nm)
+            && min > max
+        {
+            return Err("The length rules of its two nets contradict each other".to_owned());
+        }
+        for net in nets {
+            let offset = self.length_inside(&self.request.nets[net].groups);
+            let net = &mut self.request.nets[net];
+            net.pass = Pass::Fast;
+            net.length_offset_nm = offset;
         }
         self.request
             .protected_nets
             .extend([request.positive_net.clone(), request.negative_net.clone()]);
         self.request.differential_pairs.push(request);
+        Ok(())
     }
 
     /// Lets nets join their pours with a via.
     fn pours(&mut self) {
-        let islands = islands::islands(&self.pieces);
+        let islands = islands::islands(&self.pieces, &self.claims);
         let geometry = Geometry::new(&self.request);
         let mut additions = Vec::new();
         for (index, net) in self.request.nets.iter().enumerate() {
@@ -1071,6 +1202,12 @@ impl<'a> Planner<'a> {
             else {
                 continue;
             };
+            let mut search = islands::Taps::new(&self.request, &geometry, net);
+            let points: Vec<Vec<Point>> = net
+                .groups
+                .iter()
+                .map(|group| group.iter().map(Terminal::position).collect())
+                .collect();
             let mut group = 0;
             for island in islands.get(&id).into_iter().flatten() {
                 let has_pad = self.wants(island);
@@ -1079,31 +1216,24 @@ impl<'a> Planner<'a> {
                 }
                 let own = has_pad.then_some(group);
                 group += usize::from(has_pad);
-                let others: Vec<Vec<Point>> = net
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| Some(*other) != own)
-                    .map(|(_, group)| group.iter().map(Terminal::position).collect())
-                    .collect();
                 for &piece in island {
                     let piece = &self.pieces[piece];
-                    let Some((layer, area)) = &piece.pour else {
+                    let (Some(zone), Some((layer, area))) = (piece.pour, piece.copper.first())
+                    else {
                         continue;
                     };
                     let forbidden = if piece.unfilled {
-                        self.other_pours(id, *layer, area)
+                        stronger(&self.claims, zone, *layer)
                     } else {
                         Vec::new()
                     };
-                    let taps = islands::taps(
-                        &self.request,
-                        &geometry,
-                        net,
+                    let others = points.iter().enumerate();
+                    let others = others.filter(|(other, _)| Some(*other) != own);
+                    let taps = search.find(
                         *layer,
                         area,
                         &forbidden,
-                        &others,
+                        others.map(|(_, points)| points.as_slice()),
                     );
                     if !taps.is_empty() {
                         additions.push((index, own, taps));
@@ -1123,18 +1253,13 @@ impl<'a> Planner<'a> {
                 None => {}
             }
         }
-    }
-
-    /// Unfilled pours of other nets that lie inside an area on the same layer.
-    fn other_pours(&self, net: NetId, layer: usize, area: &Polygon) -> Vec<&Polygon> {
-        let own = shapes::double_area(area);
-        self.pieces
-            .iter()
-            .filter(|piece| piece.net != net && piece.unfilled)
-            .filter_map(|piece| piece.pour.as_ref())
-            .filter(|(other, polygon)| *other == layer && shapes::double_area(polygon) < own)
-            .map(|(_, polygon)| polygon)
-            .collect()
+        for net in std::mem::take(&mut self.loose) {
+            let name = self.name(Some(net));
+            let mut nets = self.request.nets.iter();
+            if nets.any(|other| other.name == name && other.groups.len() == 1) {
+                self.skip(net, "There is no place for a via to its plane");
+            }
+        }
     }
 
     fn capacitors(&mut self) {
@@ -1154,7 +1279,11 @@ impl<'a> Planner<'a> {
             let found: Vec<_> = found.into_iter().filter(free).collect();
             pairs.extend(found);
         }
+        let mut seen = BTreeSet::new();
         for (pin, capacitor) in pairs {
+            if !seen.insert((pin, capacitor)) {
+                continue;
+            }
             let name = self.name(self.board.pads[pin].net);
             let on_top = packages::surface_layer(self.board, pin).map(Layer::key);
             if !on_top.is_some_and(|layer| self.request.routing_layers.contains(&layer)) {
@@ -1187,13 +1316,26 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// The shapes that have points.
+fn regions<P: AsRef<[Point]>>(
+    copper: impl IntoIterator<Item = (usize, P)>,
+) -> Vec<(usize, Region)> {
+    copper
+        .into_iter()
+        .filter_map(|(layer, ring)| Some((layer, Region::ring(ring.as_ref())?)))
+        .collect()
+}
+
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.into_iter().chain(b).min()
 }
 
 /// Whether a zone is a pour that gives way to new tracks. A fixed area of copper is stored as a zone
-/// whose fill is its outline.
+/// whose fill is its outline, with the same holes.
 fn is_pour(zone: &ecad_model::board::Zone) -> bool {
-    let fixed = matches!(zone.fill.as_slice(), [only] if only.outline == zone.outline);
+    let fixed = matches!(
+        zone.fill.as_slice(),
+        [only] if only.outline == zone.outline && only.holes == zone.holes
+    );
     zone.keepout.is_none() && zone.component.is_none() && !fixed
 }

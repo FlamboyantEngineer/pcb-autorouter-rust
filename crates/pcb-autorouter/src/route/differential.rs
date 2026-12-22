@@ -1,15 +1,121 @@
-use crate::geometry::distance_squared;
+use crate::geometry::{covers, distance_squared, track_segment_legal};
 use crate::protocol::{DifferentialPair, DifferentialPairResult};
 
+use super::length::clear_of_own_copper;
 use super::{
-    Copper, Net, Point, Request, Terminal, Track, accepted_geometry, copper_clear, routing_layers,
+    Copper, Geometry, HashSet, Net, Point, Request, Terminal, Track, accepted_geometry,
+    copper_clear, routing_layers,
 };
+
+/// How far the common part looks for room to the side, in steps. The first one counts steps of the track grid, the others
+/// those of the search grid, and each is only tried when the one before found nothing.
+const REACH: [i64; 3] = [8, 24, 64];
+
+/// Where a track leaves a pad: a point of the track grid, before it perhaps a short way from a contact that is off
+/// the grid, and the rest of the way inside the pad to the terminal.
+#[derive(Clone, Copy, PartialEq)]
+struct Launch {
+    contact: Option<Point>,
+    vertex: Point,
+    length: f64,
+}
+
+/// For each net, for its start and its end, the place on the grid line before and after the terminal.
+type Places = [[[Option<Launch>; 2]; 2]; 2];
+
+/// Places to leave a pad for a track along `axis`, one for each grid line beside the terminal. `forward` is 1 at the
+/// start of the pair and -1 at its end. A terminal on the grid is the only place itself. A segment at 45 degrees begins
+/// `wait` further on.
+fn launches(
+    request: &Request,
+    net: &Net,
+    terminal: &Terminal,
+    layer: &str,
+    axis: usize,
+    forward: i64,
+    wait: i64,
+) -> [Option<Launch>; 2] {
+    let at = terminal.position();
+    if request.on_grid(at) {
+        let here = Launch {
+            contact: None,
+            vertex: at,
+            length: 0.0,
+        };
+        return [Some(here); 2];
+    }
+    let across = 1 - axis;
+    let pitch = request.track_pitch();
+    let ceil =
+        |value: i64, axis: usize| snap_ceil(value, request.grid_origin_nm[axis], pitch[axis]);
+    let floor = |value: i64, axis: usize| ceil(value + 1, axis) - pitch[axis];
+    let place = |along: i64, line: i64| {
+        let mut point = at;
+        point[axis] = along;
+        point[across] = line;
+        point
+    };
+    let distance = |to: Point| ((to[0] - at[0]) as f64).hypot((to[1] - at[1]) as f64);
+    let contact_area = |point: Point| {
+        request
+            .obstacles
+            .iter()
+            .filter(|item| {
+                item.net == net.name && item.layer == layer && item.pad_id == terminal.pad_id
+            })
+            .filter_map(crate::protocol::Obstacle::contact_polygon)
+            .any(|polygon| covers(polygon, point))
+    };
+    [floor(at[across], across), ceil(at[across], across)].map(|line| {
+        let (low, high) = (floor(at[axis], axis), ceil(at[axis], axis));
+        let inside = [low, high]
+            .into_iter()
+            .map(|along| place(along, line))
+            .filter(|&point| contact_area(point))
+            .min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        if let Some(vertex) = inside {
+            return Some(Launch {
+                contact: None,
+                vertex,
+                length: distance(vertex),
+            });
+        }
+        // No grid point on the pad: one short segment, straight or at 45 degrees, to the next one.
+        let aside = (line - at[across]).abs();
+        let wait = if aside == 0 { 0 } else { wait };
+        let near = at[axis] + forward * (aside + wait);
+        let mut stops = [floor(near, axis), ceil(near, axis)];
+        if forward < 0 {
+            stops.reverse(); // Of two as near, the one behind.
+        }
+        stops
+            .into_iter()
+            .filter_map(|along| {
+                let vertex = place(along, line);
+                let contact = if aside == 0 {
+                    at
+                } else {
+                    place(along - forward * aside, at[across])
+                };
+                ((vertex[axis] - contact[axis]) * forward > 0
+                    && contact_area(contact)
+                    && track_segment_legal(request, &net.name, layer, contact, vertex))
+                .then(|| Launch {
+                    contact: Some(contact),
+                    vertex,
+                    length: distance(contact) + measured_length(&[contact, vertex]),
+                })
+            })
+            .min_by(|a, b| a.length.total_cmp(&b.length))
+    })
+}
 
 #[derive(Clone, Copy)]
 struct Corridor {
     axis: usize,
-    start: i64,
-    end: i64,
+    /// Where each track gets to its level and leaves it.
+    starts: [i64; 2],
+    ends: [i64; 2],
     level: [i64; 2],
 }
 
@@ -20,6 +126,18 @@ impl Corridor {
         } else {
             [across, along]
         }
+    }
+
+    /// Away from the other track, along, and back.
+    fn bump(self, member: usize, height: i64, start: i64, end: i64) -> [Point; 4] {
+        let level = self.level[member];
+        let top = level + (level - self.level[1 - member]).signum() * height;
+        [
+            self.point(start, level),
+            self.point(start + height, top),
+            self.point(end - height, top),
+            self.point(end, level),
+        ]
     }
 
     fn path(
@@ -35,21 +153,15 @@ impl Corridor {
         let level = self.level[member];
         let mut vertices = vec![
             a,
-            self.point(self.start - (a[across] - level).abs(), a[across]),
-            self.point(self.start, level),
+            self.point(self.starts[member] - (a[across] - level).abs(), a[across]),
+            self.point(self.starts[member], level),
         ];
         if height != 0 {
-            let top = level + (level - self.level[1 - member]).signum() * height;
-            vertices.extend([
-                self.point(tuning_start, level),
-                self.point(tuning_start + height, top),
-                self.point(tuning_end - height, top),
-                self.point(tuning_end, level),
-            ]);
+            vertices.extend(self.bump(member, height, tuning_start, tuning_end));
         }
         vertices.extend([
-            self.point(self.end, level),
-            self.point(self.end + (b[across] - level).abs(), b[across]),
+            self.point(self.ends[member], level),
+            self.point(self.ends[member] + (b[across] - level).abs(), b[across]),
             b,
         ]);
         vertices.dedup();
@@ -92,8 +204,17 @@ fn tracks(request: &Request, vertices: &[Point], net: &Net, layer: &str) -> Copp
     }
 }
 
-fn valid_path(points: &[Point], width: i64, clearance: i64) -> bool {
-    let directions: Vec<_> = points
+/// The whole way between two pads.
+fn with_contacts(points: &[Point], [from, to]: [Launch; 2]) -> Vec<Point> {
+    let mut path: Vec<Point> = from.contact.into_iter().collect();
+    path.extend(points);
+    path.extend(to.contact);
+    path
+}
+
+/// `launches` are not part of `points`. `apart` is the least distance of segments that do not meet.
+fn valid_path(points: &[Point], launches: [Launch; 2], apart: Option<i64>) -> bool {
+    let directions: Vec<_> = with_contacts(points, launches)
         .windows(2)
         .map(|edge| {
             [
@@ -105,12 +226,14 @@ fn valid_path(points: &[Point], width: i64, clearance: i64) -> bool {
     directions.windows(2).all(|directions| {
         let [[x, y], [u, v]] = [directions[0], directions[1]];
         x * u + y * v > 0
-    }) && points.windows(2).enumerate().all(|(index, a)| {
-        points.windows(2).skip(index + 2).all(|b| {
-            // The segments on either side of a corner intentionally share the
-            // same trace. Reject non-adjacent crossings and skinny excursions.
-            let limit = (width + clearance) as f64;
-            distance_squared(a[0], a[1], b[0], b[1]) + 0.5 >= limit * limit
+    }) && apart.is_none_or(|apart| {
+        points.windows(2).enumerate().all(|(index, a)| {
+            points.windows(2).skip(index + 2).all(|b| {
+                // The segments on either side of a corner intentionally share the
+                // same trace. Reject non-adjacent crossings and skinny excursions.
+                let limit = apart as f64;
+                distance_squared(a[0], a[1], b[0], b[1]) + 0.5 >= limit * limit
+            })
         })
     })
 }
@@ -140,6 +263,33 @@ fn snap_ceil(value: i64, origin: i64, pitch: i64) -> i64 {
     if off == 0 { value } else { value + pitch - off }
 }
 
+/// Where both nets are past all four pads with the clearance, at the start and at the end.
+fn past_pads(
+    request: &Request,
+    nets: [&Net; 2],
+    pads: [[&Terminal; 2]; 2],
+    layer: &str,
+    axis: usize,
+    clearance: i64,
+) -> Option<[i64; 2]> {
+    let space = clearance + (nets[0].width_nm.max(nets[1].width_nm) + 1) / 2;
+    let extent = |end: usize| {
+        let copper = request.obstacles.iter().filter(move |item| {
+            let own = |member: usize| {
+                item.net == nets[member].name && item.pad_id == pads[member][end].pad_id
+            };
+            item.pad_id.is_some() && item.layer == layer && (own(0) || own(1))
+        });
+        copper.flat_map(|item| item.polygon.iter().map(|point| point[axis]))
+    };
+    Some([extent(0).max()? + space, extent(1).min()? - space])
+}
+
+/// How much later one of two tracks has to turn, so that they keep `spacing` where both go at 45 degrees.
+fn stagger(spacing: i64) -> i64 {
+    ((std::f64::consts::SQRT_2 - 1.0) * spacing as f64).ceil() as i64
+}
+
 fn tuning_heights(length: f64, objective: f64, step: i64, limit: i64) -> impl Iterator<Item = i64> {
     let scaled = ((objective - length) / (2.0 * (std::f64::consts::SQRT_2 - 1.0) * step as f64))
         .round() as i64;
@@ -152,6 +302,207 @@ fn tuning_heights(length: f64, objective: f64, step: i64, limit: i64) -> impl It
             (height >= 0 && height <= limit / step && (index == 0 || height != values[index - 1]))
                 .then_some(height * step)
         })
+}
+
+struct Best {
+    score: f64,
+    lengths: [f64; 2],
+    copper: [Copper; 2],
+}
+
+/// What was found at one place of the common part, whatever the lengths.
+enum Fit {
+    None,
+    Some,
+    /// Both tracks are straight from end to end, so no other layer is better.
+    Straight,
+}
+
+/// One pair on one layer, between fixed places at its pads.
+struct Route<'a> {
+    request: &'a Request,
+    geometry: &'a Geometry<'a>,
+    nets: [&'a Net; 2],
+    layer: &'a str,
+    center_spacing: i64,
+    along_grid: i64,
+    /// When both tracks go aside to the same side, the one behind waits until the slanted parts are far enough apart.
+    staggered: bool,
+    /// The tracks go straight until here, and again from there: past the pads of both nets.
+    turns: Option<[i64; 2]>,
+    /// For each net, the start and the end.
+    ends: [[Launch; 2]; 2],
+    /// The least and the greatest length and the greatest difference.
+    limits: [f64; 3],
+}
+
+impl Route<'_> {
+    fn copper(&self, paths: &[Vec<Point>; 2]) -> [Copper; 2] {
+        [0, 1].map(|i| {
+            tracks(
+                self.request,
+                &with_contacts(&paths[i], self.ends[i]),
+                self.nets[i],
+                self.layer,
+            )
+        })
+    }
+
+    /// `bumps`: a bump has to keep off the rest of its track. Without one, a track only goes forward.
+    fn valid(&self, paths: &[Vec<Point>; 2], bumps: bool) -> bool {
+        (0..2).all(|i| {
+            let net = self.nets[i];
+            let apart = bumps.then_some(net.width_nm + net.clearance_nm);
+            valid_path(&paths[i], self.ends[i], apart)
+        })
+    }
+
+    fn clear(&self, copper: &[Copper; 2]) -> bool {
+        separated(&copper[0], &copper[1], self.center_spacing)
+            && (0..2).all(|i| copper_clear(self.request, self.nets[i], self.geometry, &copper[i]))
+    }
+
+    /// The tracks, and the ways inside the pads and the parts.
+    fn lengths(&self, paths: &[Vec<Point>; 2]) -> [f64; 2] {
+        [0, 1].map(|i| {
+            let launches: f64 = self.ends[i].iter().map(|launch| launch.length).sum();
+            measured_length(&paths[i]) + launches + self.nets[i].length_offset_nm as f64
+        })
+    }
+
+    fn matching(&self, lengths: [f64; 2]) -> bool {
+        let [min_length, max_length, max_skew] = self.limits;
+        lengths
+            .into_iter()
+            .all(|length| length + 0.001 >= min_length && length <= max_length + 0.001)
+            && (lengths[0] - lengths[1]).abs() <= max_skew + 0.001
+    }
+
+    /// Tries the common part at `level`, along `axis`, and keeps the result when it is better than the best one.
+    fn at(&self, level: [i64; 2], axis: usize, best: &mut Option<Best>) -> Fit {
+        let (request, along_grid) = (self.request, self.along_grid);
+        let origin = request.grid_origin_nm[axis];
+        let ends = self.ends.map(|ends| ends.map(|launch| launch.vertex));
+        let bound = |member: usize, end: usize| {
+            let from = ends[member][end];
+            let launch = (from[1 - axis] - level[member]).abs();
+            if end == 0 {
+                self.turns
+                    .map_or(from[axis], |turns| from[axis].max(turns[0]))
+                    + launch
+            } else {
+                self.turns
+                    .map_or(from[axis], |turns| from[axis].min(turns[1]))
+                    - launch
+            }
+        };
+        let mut start = snap_ceil(bound(0, 0).max(bound(1, 0)), origin, along_grid);
+        let mut end = snap_ceil(bound(0, 1).min(bound(1, 1)) + 1, origin, along_grid) - along_grid;
+        let (mut starts, mut stops) = ([start; 2], [end; 2]);
+        if self.staggered {
+            let wait = snap_ceil(stagger(self.center_spacing), 0, along_grid);
+            let behind = |end: usize| {
+                let side = |member: usize| (level[member] - ends[member][end][1 - axis]).signum();
+                let lower = usize::from(level[1] < level[0]);
+                (side(0) == side(1) && side(0) != 0).then_some(if side(0) > 0 {
+                    lower
+                } else {
+                    1 - lower
+                })
+            };
+            if let Some(member) = behind(0) {
+                start += wait;
+                starts[member] = start;
+            }
+            if let Some(member) = behind(1) {
+                end -= wait;
+                stops[member] = end;
+            }
+        }
+        if end - start < along_grid * 2 {
+            return Fit::None;
+        }
+        let corridor = Corridor {
+            axis,
+            starts,
+            ends: stops,
+            level,
+        };
+        let baseline = [0, 1].map(|i| corridor.path(ends[i], i, 0, 0, 0));
+        let baseline_lengths = self.lengths(&baseline);
+        let score = |lengths: [f64; 2], uncoupled: i64| {
+            lengths.iter().sum::<f64>() - 2.0 * (end - start - uncoupled) as f64
+        };
+        let better = |best: &Option<Best>, score: f64| {
+            best.as_ref().is_none_or(|previous| score < previous.score)
+        };
+        // A bump only makes it worse.
+        if !better(best, score(baseline_lengths, 0)) || !self.valid(&baseline, !self.staggered) {
+            return Fit::None;
+        }
+        let base = self.copper(&baseline);
+        if !self.clear(&base) {
+            return Fit::None;
+        }
+        let [min_length, max_length, _] = self.limits;
+        if min_length > max_length {
+            return Fit::Some;
+        }
+        if self.matching(baseline_lengths) {
+            *best = Some(Best {
+                score: score(baseline_lengths, 0),
+                lengths: baseline_lengths,
+                copper: base,
+            });
+            let straight = baseline
+                .iter()
+                .all(|path| (measured_length(path) - (end - start) as f64).abs() < 0.001);
+            return if straight { Fit::Straight } else { Fit::Some };
+        }
+        let span = ((end - start) / (along_grid * 2)) * along_grid;
+        let step = request.grid_nm;
+        let limit = (span - along_grid) / 2;
+        let desired = baseline_lengths.iter().copied().fold(min_length, f64::max);
+        for h0 in tuning_heights(baseline_lengths[0], desired, step, limit) {
+            for h1 in tuning_heights(baseline_lengths[1], desired, step, limit) {
+                if h0 == 0 && h1 == 0 {
+                    continue;
+                }
+                for from in [
+                    start,
+                    start + (((end - start - span) / along_grid) / 2) * along_grid,
+                    end - span,
+                ] {
+                    let heights = [h0, h1];
+                    let paths =
+                        [0, 1].map(|i| corridor.path(ends[i], i, heights[i], from, from + span));
+                    let lengths = self.lengths(&paths);
+                    if !self.matching(lengths)
+                        || !better(best, score(lengths, span))
+                        || !self.valid(&paths, true)
+                    {
+                        continue;
+                    }
+                    let off_pads = (0..2).filter(|&i| heights[i] != 0).all(|i| {
+                        let bump = corridor.bump(i, heights[i], from, from + span);
+                        bump.windows(2).all(|edge| {
+                            let edge = [edge[0], edge[1]];
+                            clear_of_own_copper(request, self.nets[i], self.layer, edge)
+                        })
+                    });
+                    let copper = self.copper(&paths);
+                    if off_pads && self.clear(&copper) {
+                        *best = Some(Best {
+                            score: score(lengths, span),
+                            lengths,
+                            copper,
+                        });
+                    }
+                }
+            }
+        }
+        Fit::Some
+    }
 }
 
 pub(super) fn route(
@@ -176,6 +527,15 @@ pub(super) fn route(
         return (result, None);
     };
     let is_member = |name: &str| nets.iter().any(|net| net.name == name);
+    // The plated hole of a pad belongs to the pad.
+    let in_pad = |net: &str, at: Point| {
+        a.into_iter().chain(b).any(|pad| {
+            pad.pad_id.is_some()
+                && request.obstacles.iter().any(|item| {
+                    item.net == net && item.pad_id == pad.pad_id && covers(&item.polygon, at)
+                })
+        })
+    };
     if request
         .obstacles
         .iter()
@@ -183,7 +543,7 @@ pub(super) fn route(
         || request
             .drills
             .iter()
-            .any(|drill| drill.reusable && is_member(&drill.net))
+            .any(|drill| drill.reusable && is_member(&drill.net) && !in_pad(&drill.net, drill.at))
     {
         result.reason = Some("existing_pair_copper");
         return (result, None);
@@ -226,149 +586,123 @@ pub(super) fn route(
     ) as f64;
     let max_skew = pair.max_skew_nm.unwrap_or(i64::MAX) as f64;
     result.reason = Some("no_clear_coupled_corridor");
-    let mut best = None::<(f64, [f64; 2], [Copper; 2])>;
+    let mut best = None::<Best>;
     let mut untuned_fit = false;
     let geometry = accepted_geometry(request, routes);
-    let compatible_tuning = min_length <= max_length;
-    for axis in 0..2 {
-        let across = 1 - axis;
-        let along_grid = pitch[axis];
-        let across_grid = pitch[across];
-        if center_spacing % across_grid != 0 {
-            continue;
+    let origin = request.grid_origin_nm;
+    let mut can_leave = false;
+    for (round, reach) in REACH.into_iter().enumerate() {
+        if untuned_fit || round > 0 && !can_leave {
+            break;
         }
-        let ends = [a, b].map(|terminals| {
-            let mut endpoints = terminals.map(Terminal::position);
-            endpoints.sort_by_key(|point| point[axis]);
-            endpoints
-        });
-        let origin = request.grid_origin_nm;
-        for sign in [-1, 1] {
-            let delta = sign * center_spacing;
-            let positions = [
-                (ends[0][0][across] + ends[0][1][across] + ends[1][0][across] + ends[1][1][across]
-                    - 2 * delta)
-                    / 4,
-                ends[0][0][across],
-                ends[0][1][across],
-                ends[1][0][across] - delta,
-                ends[1][1][across] - delta,
-            ];
-            let mut tested = std::collections::HashSet::new();
-            for level in positions
-                .into_iter()
-                .flat_map(|position| {
-                    let snapped = snap_ceil(position, origin[across], across_grid);
-                    (-8..=8).map(move |offset| snapped + offset * across_grid)
+        for axis in 0..2 {
+            let across = 1 - axis;
+            let along_grid = pitch[axis];
+            let across_grid = pitch[across];
+            if center_spacing % across_grid != 0 {
+                continue;
+            }
+            let pads = [a, b].map(|terminals| {
+                let mut pads = terminals;
+                pads.sort_by_key(|pad: &&Terminal| pad.position()[axis]);
+                pads
+            });
+            // Side by side, two slanted segments are nearer to each other than the pads. One of them begins later.
+            // Each contact can be up to half a step beside its best place.
+            let later = snap_ceil(stagger(center_spacing), 0, along_grid) + along_grid;
+            let waits = [0, later];
+            let places: Vec<[Places; 2]> = layers
+                .iter()
+                .map(|&layer| {
+                    let name = &request.layers[layer];
+                    waits.map(|wait| {
+                        [0, 1].map(|member| {
+                            [(0, 1), (1, -1)].map(|(end, forward)| {
+                                let (net, pad) = (nets[member], pads[member][end]);
+                                let [low, high] =
+                                    launches(request, net, pad, name, axis, forward, wait);
+                                [low.or(high), high.or(low)]
+                            })
+                        })
+                    })
                 })
-                .filter(|level| tested.insert(*level))
-            {
-                let levels = [level, level + delta];
-                let bound = |member: usize, end: usize| {
-                    let pad = ends[member][end];
-                    let launch = (pad[across] - levels[member]).abs();
-                    pad[axis] + if end == 0 { launch } else { -launch }
+                .collect();
+            // Both tracks leave a pad on the same side of its middle.
+            let mut seen = Vec::new();
+            for sides in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+                let ends: Vec<Option<[[Launch; 2]; 2]>> = places
+                    .iter()
+                    .map(|[now, later]| {
+                        let end = |member: usize, end: usize| {
+                            let [here, other] =
+                                [member, 1 - member].map(|i| pads[i][end].position()[across]);
+                            // Down from the upper pad, or up from the lower one.
+                            let behind = if sides[end] == 0 {
+                                here > other
+                            } else {
+                                here < other
+                            };
+                            let later = later[member][end][sides[end]].filter(|_| behind);
+                            later.or(now[member][end][sides[end]])
+                        };
+                        Some([[end(0, 0)?, end(0, 1)?], [end(1, 0)?, end(1, 1)?]])
+                    })
+                    .collect();
+                let Some(any) = ends.iter().flatten().next() else {
+                    continue;
                 };
-                let start = snap_ceil(bound(0, 0).max(bound(1, 0)), origin[axis], along_grid);
-                let end = snap_ceil(bound(0, 1).min(bound(1, 1)) + 1, origin[axis], along_grid)
-                    - along_grid;
-                if end - start < along_grid * 2 {
+                if seen.contains(&ends) {
                     continue;
                 }
-                let corridor = Corridor {
-                    axis,
-                    start,
-                    end,
-                    level: levels,
-                };
-                let baseline = [0, 1].map(|i| corridor.path(ends[i], i, 0, 0, 0));
-                let baseline_lengths = baseline.each_ref().map(|points| measured_length(points));
-                for &layer in &layers {
-                    let name = &request.layers[layer];
-                    let base = [0, 1].map(|i| tracks(request, &baseline[i], nets[i], name));
-                    let clear = |copper: &[Copper; 2]| {
-                        separated(&copper[0], &copper[1], center_spacing)
-                            && (0..2).all(|i| copper_clear(request, nets[i], &geometry, &copper[i]))
+                can_leave = true;
+                let lines = any.map(|member| member.map(|launch| launch.vertex[across]));
+                seen.push(ends.clone());
+                for sign in [-1, 1] {
+                    let delta = sign * center_spacing;
+                    let positions = [
+                        (lines[0][0] + lines[0][1] + lines[1][0] + lines[1][1] - 2 * delta) / 4,
+                        lines[0][0],
+                        lines[0][1],
+                        lines[1][0] - delta,
+                        lines[1][1] - delta,
+                    ];
+                    let step = if round == 0 {
+                        across_grid
+                    } else {
+                        request.grid_nm
                     };
-                    if !(0..2)
-                        .all(|i| valid_path(&baseline[i], nets[i].width_nm, nets[i].clearance_nm))
-                        || !clear(&base)
+                    let mut tested = HashSet::new();
+                    for level in positions
+                        .into_iter()
+                        .flat_map(|position| {
+                            let snapped = snap_ceil(position, origin[across], across_grid);
+                            (-reach..=reach).map(move |offset| snapped + offset * step)
+                        })
+                        .filter(|level| tested.insert(*level))
                     {
-                        continue;
-                    }
-                    untuned_fit = true;
-                    if !compatible_tuning {
-                        continue;
-                    }
-                    let matching = |lengths: [f64; 2]| {
-                        lengths.into_iter().all(|length| {
-                            length + 0.001 >= min_length && length <= max_length + 0.001
-                        }) && (lengths[0] - lengths[1]).abs() <= max_skew + 0.001
-                    };
-                    let mut consider = |lengths: [f64; 2], copper: [Copper; 2], uncoupled: i64| {
-                        let score =
-                            lengths.iter().sum::<f64>() - 2.0 * (end - start - uncoupled) as f64;
-                        if best
-                            .as_ref()
-                            .is_none_or(|(previous, _, _)| score < *previous)
-                        {
-                            best = Some((score, lengths, copper));
-                        }
-                    };
-                    if matching(baseline_lengths) {
-                        consider(baseline_lengths, base, 0);
-                        if (0..2)
-                            .all(|i| (baseline_lengths[i] - (end - start) as f64).abs() < 0.001)
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    let span = ((end - start) / (along_grid * 2)) * along_grid;
-                    let height_step = request.grid_nm;
-                    let height_limit = (span - along_grid) / 2;
-                    let desired = baseline_lengths.iter().copied().fold(min_length, f64::max);
-                    for h0 in
-                        tuning_heights(baseline_lengths[0], desired, height_step, height_limit)
-                    {
-                        for h1 in
-                            tuning_heights(baseline_lengths[1], desired, height_step, height_limit)
-                        {
-                            if h0 == 0 && h1 == 0 {
-                                continue;
+                        for (&layer, ends) in layers.iter().zip(&ends) {
+                            let Some(ends) = *ends else { continue };
+                            let mut route = Route {
+                                request,
+                                geometry: &geometry,
+                                nets,
+                                layer: &request.layers[layer],
+                                center_spacing,
+                                along_grid,
+                                staggered: round > 0,
+                                turns: None,
+                                ends,
+                                limits: [min_length, max_length, max_skew],
+                            };
+                            let mut fit = route.at([level, level + delta], axis, &mut best);
+                            if round > 0 && matches!(fit, Fit::None) {
+                                route.turns =
+                                    past_pads(request, nets, pads, route.layer, axis, clearance);
+                                fit = route.at([level, level + delta], axis, &mut best);
                             }
-                            for tuning_start in [
-                                start,
-                                start + (((end - start - span) / along_grid) / 2) * along_grid,
-                                end - span,
-                            ] {
-                                let heights = [h0, h1];
-                                let paths = [0, 1].map(|i| {
-                                    corridor.path(
-                                        ends[i],
-                                        i,
-                                        heights[i],
-                                        tuning_start,
-                                        tuning_start + span,
-                                    )
-                                });
-                                let lengths = [0, 1].map(|i| measured_length(&paths[i]));
-                                if !matching(lengths)
-                                    || !(0..2).all(|i| {
-                                        valid_path(
-                                            &paths[i],
-                                            nets[i].width_nm,
-                                            nets[i].clearance_nm,
-                                        )
-                                    })
-                                {
-                                    continue;
-                                }
-                                let copper =
-                                    [0, 1].map(|i| tracks(request, &paths[i], nets[i], name));
-                                if clear(&copper) {
-                                    consider(lengths, copper, span);
-                                }
+                            untuned_fit |= !matches!(fit, Fit::None);
+                            if matches!(fit, Fit::Straight) {
+                                break;
                             }
                         }
                     }
@@ -376,7 +710,13 @@ pub(super) fn route(
             }
         }
     }
-    if let Some((_, lengths, copper)) = best {
+    if !can_leave {
+        result.reason = Some("pair_pad_off_grid");
+    }
+    if let Some(Best {
+        lengths, copper, ..
+    }) = best
+    {
         result.status = "routed";
         result.reason = None;
         result.layer = Some(copper[0].tracks[0].layer.clone());

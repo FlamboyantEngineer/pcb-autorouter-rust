@@ -1,16 +1,28 @@
 use std::collections::HashMap;
 
-use crate::octilinear::NO_HEADING;
+use crate::octilinear::{HEADINGS, INF, NO_HEADING, VIA_COST};
 use crate::search::heading;
 
 use super::{
-    Anchor, Bounds, Copper, Duration, Error, Geometry, Grid, HashSet, Instant, Job, Net, Path,
-    Point, Request, Search, Terminal, Track, accept_path, anchors, cross, distance, routing_layers,
+    Anchor, Bounds, Connection, Copper, Duration, Error, Geometry, Grid, HashSet, Instant, Job,
+    Limits, Path, Point, Request, Search, Terminal, Track, anchors, cross, distance,
+    routing_layers,
 };
 
 const COARSE_NODES: usize = 12_000;
+/// The same in the second round: a finer grid has more lines between close pads and the copper that is
+/// there by then. A search in it takes some tens of milliseconds.
+const SECOND_COARSE_NODES: usize = 48_000;
 const MAX_COARSE_PITCH_MULTIPLE: i64 = 128;
-const MAX_REFINEMENT_WINDOWS: usize = 48;
+/// Fine windows of all plans of a connection in the first round.
+const FIRST_REFINEMENT_WINDOWS: usize = 48;
+/// Windows a plan of the second round may use beyond one for each of its pieces: second tries with more room.
+const SPARE_REFINEMENT_WINDOWS: usize = 16;
+/// Terminals of one side that look for a way to the coarse grid, the nearest first. Each costs one
+/// or two fine windows and a search in them.
+const ESCAPE_TERMINALS: usize = 4;
+/// Coarse steps around a pad where its way to the coarse grid is looked for.
+const ESCAPE_REACH: [i64; 2] = [2, 1];
 const CORRIDOR_ALTERNATIVES: usize = 3;
 const CORRIDOR_TIME_LIMIT: Duration = Duration::from_secs(4);
 const DEMAND_TILE_NM: i64 = 2_000_000;
@@ -75,36 +87,33 @@ pub(super) fn batch_demand(request: &Request) -> Demand {
     demand
 }
 
-struct Corridor<'a, 'b> {
-    request: &'a Request,
-    net: &'a Net,
-    bounds: Bounds,
-    layers: &'b [usize],
-    start: &'b [&'b Terminal],
-    end: &'b [&'b Terminal],
+/// A way over the coarse grid.
+struct Plan {
+    path: Path,
+    joins: Vec<(Point, usize)>,
+    pitch: i64,
+    /// Whether the first and the last piece leave their pad by a way of the fine grid.
+    escapes: [bool; 2],
 }
 
 impl Job {
-    #[allow(clippy::too_many_arguments)] // the job, the connection and the copper it grows
     pub(super) fn route_corridor<'a>(
         &mut self,
-        request: &'a Request,
-        net: &'a Net,
-        bounds: Bounds,
-        layers: &[usize],
-        start: &[&Terminal],
-        end: &[&Terminal],
+        corridor: &Connection<'a, '_>,
+        limits: Limits,
         copper: &mut Copper,
         geometry: &mut Geometry<'a>,
     ) -> Result<bool, Error> {
-        let corridor = Corridor {
+        let Connection {
             request,
             net,
+            index,
             bounds,
             layers,
             start,
             end,
-        };
+            ..
+        } = *corridor;
         let started = Instant::now();
         let Some((first, last)) = start
             .iter()
@@ -116,16 +125,25 @@ impl Job {
         let direct = Bounds::between(first.position(), last.position());
         let local = direct.grow((request.grid_nm * 64).max(distance(first, last) / 6));
         let mut avoid = Vec::new();
-        let mut budget = MAX_REFINEMENT_WINDOWS;
         let mut attempted = HashSet::new();
         let mut previous_coarse = None;
+        let mut first_budget = FIRST_REFINEMENT_WINDOWS;
         for alternative in 0..CORRIDOR_ALTERNATIVES {
-            if started.elapsed() >= CORRIDOR_TIME_LIMIT {
+            if self.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if started.elapsed() >= CORRIDOR_TIME_LIMIT || self.spent(limits) {
                 break;
             }
             let planning = Instant::now();
             let range = if alternative == 0 { local } else { bounds };
-            let Some(preference_pitch) = coarse_pitch(bounds, range, request, layers.len()) else {
+            let nodes = if self.second_round {
+                SECOND_COARSE_NODES
+            } else {
+                COARSE_NODES
+            };
+            let Some(preference_pitch) = coarse_pitch(bounds, range, request, layers.len(), nodes)
+            else {
                 continue;
             };
             let Some(mut grid) = self.prepare_serial_grid(
@@ -139,6 +157,8 @@ impl Job {
             ) else {
                 continue;
             };
+            // The second round has more windows and ways out of a pad.
+            self.postpone(corridor.index);
             let spacing = (net.width_nm + net.clearance_nm).max(1);
             grid.price_entries(|grid, node| {
                 let point = grid.point(node);
@@ -159,24 +179,68 @@ impl Job {
             if grid.price_refill_risks(request, net) {
                 self.metrics.refill_risk_coarse_windows += 1;
             }
-            let search = Search::new(
-                &grid,
-                anchors(request, geometry, net, &grid, corridor.start),
-                anchors(request, geometry, net, &grid, corridor.end),
-            );
+            if !self.second_round {
+                grid.lead_pitch = request.grid_nm;
+            }
+            // Between close pads a straight lead gets to no coarse node, or only to one without a
+            // way on. The second round looks for the way out on the fine grid.
+            let mut sides = [start, end].map(|terminals| {
+                let anchors = anchors(request, geometry, net, &grid, terminals);
+                (terminals, anchors, false)
+            });
+            for (terminals, anchors, escape) in &mut sides {
+                if self.second_round {
+                    let reached = self.escape(corridor, geometry, &grid, terminals)?;
+                    if !reached.is_empty() {
+                        *anchors = reached;
+                        *escape = true;
+                    }
+                }
+            }
+            let [(_, sources, first), (_, targets, second)] = sides;
+            let search = Search::new(&grid, sources, targets);
             let preparation = planning.elapsed().as_micros();
             self.metrics.grid_prepare_us += preparation;
             let search_started = Instant::now();
             // Weighted coarse guidance is CPU-only. Actual fine windows use
             // the selected backend and its existing hardware bounds.
-            let (path, expanded) = search.cpu();
+            let (mut path, mut expanded, frontier) = search.cpu_search(self.second_round, u64::MAX);
+            if self.second_round && path.is_none() {
+                for (anchors, terminals) in [(&search.sources, start), (&search.targets, end)] {
+                    if anchors.is_empty() {
+                        self.evidence[index].inspect_pad(request, geometry, net, layers, terminals);
+                    }
+                }
+                self.evidence[index].inspect_frontier(&grid, geometry, net, frontier);
+            }
+            let searched = !search.is_empty();
+            if !self.second_round
+                && let Some(found) = &mut path
+                && let vias = layer_changes(&grid, found)
+                && vias > 0
+            {
+                // The first plan takes the ways out of the pads for much longer than they are, which
+                // can turn the net away from its target. Then it needs vias to come back.
+                grid.lead_pitch = grid.pitch();
+                let [sources, targets] =
+                    [start, end].map(|ends| anchors(request, geometry, net, &grid, ends));
+                let (direct, more) = Search::new(&grid, sources, targets).cpu();
+                expanded += more;
+                if let Some(direct) = direct.filter(|path| layer_changes(&grid, path) < vias) {
+                    *found = direct;
+                }
+            }
             let duration = search_started.elapsed().as_micros();
             self.metrics.search_us += duration;
             self.metrics.corridor_planning_us += preparation + duration;
             self.metrics.cpu_expanded += expanded;
             self.metrics.corridor_attempts += 1;
-            self.record_serial_window(&grid, preparation, (!search.is_empty()).then_some(duration));
+            self.record_serial_window(&grid, preparation, searched.then_some(duration));
             let Some(path) = path else {
+                if alternative > 0 {
+                    // The next plan sees the same grid of the whole board with other prices.
+                    break;
+                }
                 if self.metrics.gpu_grid_reuse {
                     previous_coarse = Some(grid);
                 }
@@ -193,20 +257,29 @@ impl Job {
             if !attempted.insert(joins.clone()) {
                 continue;
             }
+            let plan = Plan {
+                path,
+                joins,
+                pitch: preference_pitch,
+                escapes: [first, second],
+            };
             let failed = self.refine_corridor(
-                &corridor,
-                &path,
-                &joins,
-                preference_pitch,
-                &mut budget,
+                corridor,
+                &plan,
+                &mut first_budget,
+                limits,
                 started,
                 copper,
                 geometry,
             )?;
             if let Some(failed) = failed {
                 avoid.push(failed);
+                if first_budget == 0 {
+                    break;
+                }
             } else {
-                let tiles: HashSet<_> = joins
+                let tiles: HashSet<_> = plan
+                    .joins
                     .into_iter()
                     .map(|(point, layer)| tile(layer, point))
                     .collect();
@@ -218,34 +291,118 @@ impl Job {
                 self.metrics.corridor_elapsed_us += started.elapsed().as_micros();
                 return Ok(true);
             }
-            if budget == 0 {
-                break;
-            }
         }
         self.metrics.corridor_elapsed_us += started.elapsed().as_micros();
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)] // the plan, its budget and the copper it grows
-    fn refine_corridor<'a>(
+    /// The coarse nodes that a pad reaches on the fine grid, with what the way there costs.
+    fn escape(
         &mut self,
-        corridor: &Corridor<'a, '_>,
-        coarse: &Path,
-        joins: &[(Point, usize)],
-        pitch: i64,
-        budget: &mut usize,
-        started: Instant,
-        copper: &mut Copper,
-        geometry: &mut Geometry<'a>,
-    ) -> Result<Option<Point>, Error> {
-        let Corridor {
+        corridor: &Connection<'_, '_>,
+        geometry: &Geometry<'_>,
+        coarse: &Grid,
+        terminals: &[&Terminal],
+    ) -> Result<Vec<Anchor>, Error> {
+        let Connection {
             request,
             net,
             bounds,
             layers,
+            ..
+        } = *corridor;
+        let pitch = coarse.pitch();
+        let mut reached = Vec::new();
+        for (terminal_index, terminal) in terminals.iter().enumerate().take(ESCAPE_TERMINALS) {
+            if self.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let at = terminal.position();
+            let prepare = Instant::now();
+            let Some((reach, mut grid)) = ESCAPE_REACH.into_iter().find_map(|reach| {
+                let range = Bounds::between(at, at).grow(pitch * reach);
+                Grid::build(bounds, range, request.grid_nm, layers, geometry, net)
+                    .map(|grid| (reach, grid))
+            }) else {
+                self.skip_window(prepare.elapsed().as_micros());
+                continue;
+            };
+            self.price_fine_grid(request, net, &mut grid);
+            let sources = anchors(request, geometry, net, &grid, &[*terminal]);
+            let elapsed = prepare.elapsed().as_micros();
+            if sources.is_empty() {
+                self.record_serial_window(&grid, elapsed, None);
+                continue;
+            }
+            let searching = Instant::now();
+            let costs = Search::new(&grid, sources, Vec::new()).costs();
+            self.record_serial_window(&grid, elapsed, Some(searching.elapsed().as_micros()));
+            let (x, y) = coarse.nearest_xy(at);
+            for (local, &layer) in layers.iter().enumerate() {
+                // A via costs the same number of steps on both grids, so what the scale below takes off comes back.
+                let via = if terminal.layers.contains(&request.layers[layer]) {
+                    0
+                } else {
+                    i64::from(VIA_COST) * (pitch - request.grid_nm)
+                };
+                for dy in -reach..=reach {
+                    for dx in -reach..=reach {
+                        let Some(node) = coarse.node_if_in_grid(x + dx, y + dy, local) else {
+                            continue;
+                        };
+                        let point = coarse.point(node);
+                        let (fine_x, fine_y) = grid.nearest_xy(point);
+                        let Some(fine) = grid
+                            .node_if_in_grid(fine_x, fine_y, local)
+                            .filter(|&fine| grid.point(fine) == point)
+                        else {
+                            continue;
+                        };
+                        for heading in 0..HEADINGS {
+                            let cost = costs[fine * HEADINGS + heading];
+                            if cost < INF {
+                                reached.push(Anchor {
+                                    terminal_index,
+                                    node,
+                                    heading,
+                                    points: vec![at],
+                                    cost: ((i64::from(cost) * request.grid_nm + via) / pitch)
+                                        as u32,
+                                    via_at: None,
+                                    breakout: None,
+                                    lead_layer: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(reached)
+    }
+
+    #[allow(clippy::too_many_arguments)] // the plan, its budget and the copper it grows
+    fn refine_corridor<'a>(
+        &mut self,
+        corridor: &Connection<'a, '_>,
+        plan: &Plan,
+        first_budget: &mut usize,
+        limits: Limits,
+        started: Instant,
+        copper: &mut Copper,
+        geometry: &mut Geometry<'a>,
+    ) -> Result<Option<Point>, Error> {
+        let Connection {
+            request,
+            net,
+            index,
+            bounds,
+            layers,
             start,
             end,
+            ..
         } = *corridor;
+        let coarse = &plan.path;
         let start_point = coarse.source.points[0];
         let end_point = coarse.target.points[0];
         // A coarse search may land anywhere inside the pad. Refine from its
@@ -261,12 +418,20 @@ impl Job {
         let mut seam = None;
         // Each consecutive window overlaps its neighbor at a fixed grid
         // position and layer. Limit the distance between seams at fine pitch.
-        let stride = (64 * request.grid_nm / pitch).clamp(1, 8) as usize;
-        let mut seams: Vec<_> = joins.iter().step_by(stride).copied().collect();
-        seams.extend(joins.last().copied());
+        let stride = (64 * request.grid_nm / plan.pitch).clamp(1, 8) as usize;
+        let mut seams: Vec<_> = plan.joins.iter().step_by(stride).copied().collect();
+        seams.extend(plan.joins.last().copied());
         seams.dedup();
         let mut refinements: Vec<_> = seams.into_iter().map(Some).collect();
         refinements.push(None);
+        let mut plan_budget = refinements.len() + SPARE_REFINEMENT_WINDOWS;
+        let budget = if self.second_round {
+            &mut plan_budget
+        } else {
+            first_budget
+        };
+        // The way that an escape found can use all of the window it was found in.
+        let escape = ESCAPE_REACH[0] * plan.pitch / request.grid_nm;
         for next in refinements {
             let a = seam.map_or(start_point, |join: Join| join.position);
             let b = next.map_or(end_point, |join| join.0);
@@ -274,8 +439,10 @@ impl Job {
             // Each successful refinement adds staged copper. Only alternate
             // windows for the same unmodified segment may share a mask.
             let mut previous_grid = None;
-            for margin in [8, 20] {
-                if *budget == 0 || started.elapsed() >= CORRIDOR_TIME_LIMIT {
+            let widest = (seam.is_none() && plan.escapes[0] || next.is_none() && plan.escapes[1])
+                .then_some(escape);
+            for margin in [8, 20].into_iter().chain(widest) {
+                if *budget == 0 || started.elapsed() >= CORRIDOR_TIME_LIMIT || self.spent(limits) {
                     return Ok(Some(b));
                 }
                 *budget -= 1;
@@ -316,8 +483,20 @@ impl Job {
                 self.metrics.grid_prepare_us += elapsed;
                 self.metrics.connection_attempts += 1;
                 self.metrics.corridor_refinement_windows += 1;
-                if let Some(path) = self.find(&search, elapsed)? {
-                    let next_seam = next.map(|(position, layer)| {
+                let (path, frontier) = self.find_window(&search, elapsed, self.second_round)?;
+                self.evidence[index].inspect_frontier(&grid, &trial_geometry, net, frontier);
+                let Search {
+                    sources, targets, ..
+                } = search;
+                if let Some(path) = self.settle(
+                    corridor,
+                    &mut grid,
+                    [sources, targets],
+                    path,
+                    &mut trial,
+                    &mut trial_geometry,
+                )? {
+                    seam = next.map(|(position, layer)| {
                         let last_heading = path.nodes.last_chunk::<2>().map_or(
                             path.source.heading,
                             |[from, to]| {
@@ -334,11 +513,8 @@ impl Job {
                             heading: last_heading,
                         }
                     });
-                    if accept_path(request, net, &grid, path, &mut trial, &mut trial_geometry) {
-                        accepted = true;
-                        seam = next_seam;
-                        break;
-                    }
+                    accepted = true;
+                    break;
                 }
                 if self.metrics.gpu_grid_reuse {
                     previous_grid = Some(grid);
@@ -357,7 +533,20 @@ impl Job {
     }
 }
 
-fn coarse_pitch(bounds: Bounds, window: Bounds, request: &Request, layers: usize) -> Option<i64> {
+fn layer_changes(grid: &Grid, path: &Path) -> usize {
+    path.nodes
+        .windows(2)
+        .filter(|pair| grid.xyz(pair[0]).2 != grid.xyz(pair[1]).2)
+        .count()
+}
+
+fn coarse_pitch(
+    bounds: Bounds,
+    window: Bounds,
+    request: &Request,
+    layers: usize,
+    limit: usize,
+) -> Option<i64> {
     let pitch = request.grid_nm;
     let mut multiple = 4;
     while multiple <= MAX_COARSE_PITCH_MULTIPLE {
@@ -368,7 +557,7 @@ fn coarse_pitch(bounds: Bounds, window: Bounds, request: &Request, layers: usize
             layers,
             request.grid_origin_nm,
         )
-        .is_some_and(|nodes| nodes <= COARSE_NODES)
+        .is_some_and(|nodes| nodes <= limit)
         {
             return Some(pitch * multiple);
         }

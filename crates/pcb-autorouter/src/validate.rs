@@ -5,6 +5,17 @@ use crate::shove;
 
 const MAX_COORD: i64 = 2_000_000_000;
 
+/// The start of a name, in quotes, so that a message stays short.
+fn shown(name: &str) -> String {
+    format!("{:?}", name.chars().take(128).collect::<String>())
+}
+
+/// An id and a net for a message.
+fn named(id: Option<&String>, net: &str) -> String {
+    let id = id.map_or_else(|| "without an id".to_owned(), |id| shown(id));
+    format!("{id} of net {}", shown(net))
+}
+
 /// Checks every limit the router relies on, so that a search cannot overflow or run away.
 pub(crate) fn validate(request: &Request) -> Result<(), String> {
     let layer_set: HashSet<_> = request.layers.iter().collect();
@@ -74,7 +85,7 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
     {
         return Err("invalid refill risk layer, box, or penalty".to_owned());
     }
-    if request.obstacles.iter().any(|obstacle| {
+    let bad = request.obstacles.iter().position(|obstacle| {
         !layer_set.contains(&obstacle.layer)
             || obstacle.item_id.as_deref().is_some_and(|item| !id(item))
             || !(0..=20_000_000).contains(&obstacle.clearance_nm)
@@ -94,27 +105,38 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
                     || track.start == track.end
                     || !(1..=20_000_000).contains(&track.width_nm)
             })
-    }) {
-        return Err("invalid obstacle geometry, layer or clearance".to_owned());
+    });
+    if let Some(index) = bad {
+        let item = &request.obstacles[index];
+        let kind = item.pad_id.as_ref().map_or("item", |_| "pad");
+        let name = named(item.pad_id.as_ref().or(item.item_id.as_ref()), &item.net);
+        return Err(format!(
+            "invalid obstacle geometry, layer or clearance: obstacle {index}, {kind} {name}"
+        ));
     }
     let pads: HashSet<_> = request
         .obstacles
         .iter()
         .filter_map(|obstacle| obstacle.pad_id.as_deref())
         .collect();
-    if request
-        .via_in_pad_approved
-        .iter()
-        .any(|pad| !pads.contains(pad.as_str()))
-    {
-        return Err("via-in-pad approval refers to an uncaptured pad".to_owned());
+    let mut approved = request.via_in_pad_approved.iter();
+    if let Some(pad) = approved.find(|pad| !pads.contains(pad.as_str())) {
+        return Err(format!(
+            "via-in-pad approval refers to an uncaptured pad: {}",
+            shown(pad)
+        ));
     }
-    if request.drills.iter().any(|drill| {
+    let bad = request.drills.iter().position(|drill| {
         !point(&drill.at)
             || !(1..=2 * MAX_COORD).contains(&drill.diameter_nm)
             || (drill.reusable && drill.net.is_empty())
-    }) {
-        return Err("invalid existing drill geometry".to_owned());
+    });
+    if let Some(index) = bad {
+        let drill = &request.drills[index];
+        let name = named(drill.item_id.as_ref(), &drill.net);
+        return Err(format!(
+            "invalid existing drill geometry: drill {index}, item {name}"
+        ));
     }
     if request.corner_guards.iter().any(|guard| {
         !layer_set.contains(&guard.layer)
@@ -231,8 +253,17 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
                 .zip(group.max_length_nm)
                 .is_some_and(|(min, max)| min > max)
     };
-    if request.length_matches.len() > 4096 || request.length_matches.iter().any(invalid_match) {
-        return Err("invalid length limits or their nets".to_owned());
+    if request.length_matches.len() > 4096 {
+        return Err("too many groups with length limits".to_owned());
+    }
+    let mut groups = request.length_matches.iter();
+    if let Some(group) = groups.find(|group| invalid_match(group)) {
+        let names: Vec<_> = group.nets.iter().take(4).map(|net| shown(net)).collect();
+        return Err(format!(
+            "invalid length limits or their nets: {} nets, {}",
+            group.nets.len(),
+            names.join(", ")
+        ));
     }
     shove::validate(request, point, id)
 }

@@ -337,6 +337,7 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
         let zone = &mut board.zones[index];
         if let [only] = fill.as_mut_slice()
             && only.outline == zone.outline
+            && only.holes == zone.holes
         {
             // A fill that is the outline means a fixed area. The same ring from another corner does not.
             let mut points = only.outline.flatten(1.0);

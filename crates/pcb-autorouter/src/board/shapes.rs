@@ -1,11 +1,13 @@
 //! Shapes of the board model as the polygons that the router measures.
 
+use std::cmp::Ordering;
+
 use ecad_model::board::{Drill, Graphic, Pad, PadCopper, PadShape, Track};
 use ecad_model::geometry::{self as model, Contour, PathSegment, Shape};
 use ecad_model::layer::Layer;
 use ecad_model::outline::{arc_points, flatten_bezier};
 
-use crate::geometry::{Bounds, covers, cross, distance_squared, edges};
+use crate::geometry::{Bounds, cross, distance_squared, edges, inside};
 use crate::protocol::{Point, Polygon};
 
 /// Greatest distance between an arc and the lines that stand for it.
@@ -13,9 +15,40 @@ pub(super) const TOLERANCE: i64 = 500;
 /// How far the part of a pad where tracks may end stays inside its copper.
 const CONTACT_INSET: i64 = 2;
 const CIRCLE_STEPS: usize = 32;
+/// Coordinates and sizes beyond this are cut to it, so that nothing overflows. A request holds far less.
+const FAR: i64 = 1_000_000_000_000;
 
 pub(super) fn point(at: model::Point) -> Point {
-    [at.x, at.y]
+    [at.x, at.y].map(|n| n.clamp(-FAR, FAR))
+}
+
+/// The part of a polygon inside a box, when some of it is outside.
+pub(super) fn clip(polygon: Polygon, bounds: Bounds) -> Option<Polygon> {
+    if polygon.iter().all(|&at| bounds.contains(at)) {
+        return Some(polygon);
+    }
+    let mut polygon = polygon;
+    for axis in 0..2 {
+        for (sign, limit) in [(1, bounds.max[axis]), (-1, -bounds.min[axis])] {
+            let over = |at: Point| i128::from(sign * at[axis] - limit);
+            let mut kept = Vec::with_capacity(polygon.len() + 2);
+            for (a, b) in edges(&polygon) {
+                let (from, to) = (over(a), over(b));
+                if from <= 0 {
+                    kept.push(a);
+                }
+                if from.signum() * to.signum() < 0 {
+                    let mut at = b;
+                    at[axis] = sign * limit;
+                    let across = i128::from(b[1 - axis] - a[1 - axis]) * from / (from - to);
+                    at[1 - axis] = a[1 - axis] + across as i64;
+                    kept.push(at);
+                }
+            }
+            polygon = kept;
+        }
+    }
+    Some(polygon).filter(|polygon| !polygon.is_empty())
 }
 
 pub(super) fn model_point(at: Point) -> model::Point {
@@ -43,26 +76,300 @@ pub(super) fn ring(contour: &Contour) -> Polygon {
     ring
 }
 
-/// A polygon with holes as one ring. A slit of no width leads to each hole.
+/// A polygon with holes as one ring. A slit of no width leads to each hole. The holes run the other way round than
+/// the outline, so that they are holes by the winding number too.
 pub(super) fn slit(polygon: &model::Polygon) -> Polygon {
-    let mut outer = ring(&polygon.outline);
+    let outer = ring(&polygon.outline);
+    if outer.is_empty() || polygon.holes.is_empty() {
+        return outer;
+    }
+    let side = signed_area(&outer).signum();
+    let mut rings = vec![outer];
     for hole in &polygon.holes {
-        let hole = ring(hole);
-        if hole.len() < 3 || outer.is_empty() {
+        let mut hole = ring(hole);
+        if hole.len() < 3 {
             continue;
         }
-        let start = hole[0];
-        let nearest = (0..outer.len())
-            .min_by_key(|&index| squared(outer[index], start))
-            .unwrap_or(0);
-        let mut joined = Vec::with_capacity(outer.len() + hole.len() + 2);
-        joined.extend(&outer[..=nearest]);
-        joined.extend(&hole);
-        joined.push(start);
-        joined.extend(&outer[nearest..]);
-        outer = joined;
+        if signed_area(&hole).signum() == side {
+            hole[1..].reverse();
+        }
+        rings.push(hole);
     }
-    outer
+    join(&rings)
+}
+
+/// One ring of all rings. Each is joined to the nearest corner of those before it.
+fn join(rings: &[Polygon]) -> Polygon {
+    let mut corners = Corners::new(rings);
+    // For each corner, the rings that begin there.
+    let mut joined: Vec<Vec<Vec<usize>>> = rings
+        .iter()
+        .map(|ring| vec![Vec::new(); ring.len()])
+        .collect();
+    corners.add(0);
+    for (index, ring) in rings.iter().enumerate().skip(1) {
+        if let Some((other, corner)) = corners.nearest(ring[0]) {
+            joined[other][corner].push(index);
+        }
+        corners.add(index);
+    }
+    let mut result = Vec::with_capacity(rings.iter().map(|ring| ring.len() + 2).sum());
+    // The ring, its next corner, and how many of the rings that begin there are done.
+    let mut path = vec![(0, 0, 0)];
+    while let Some((ring, corner, done)) = path.last_mut() {
+        let Some(&at) = rings[*ring].get(*corner) else {
+            // Back to where the ring began. The outline is closed as it is.
+            if *ring > 0 {
+                result.push(rings[*ring][0]);
+            }
+            path.pop();
+            continue;
+        };
+        result.push(at);
+        let here = &joined[*ring][*corner];
+        // The last one comes first, as if they had been put in one after the other.
+        if let Some(&next) = here.len().checked_sub(*done + 1).and_then(|n| here.get(n)) {
+            *done += 1;
+            path.push((next, 0, 0));
+        } else {
+            (*corner, *done) = (*corner + 1, 0);
+        }
+    }
+    result
+}
+
+/// The corners of rings, to find the one that is nearest to a point among the rings that count so far.
+struct Corners {
+    /// Position, ring and corner. The middle one of each part divides it in two, by x and y in turn.
+    tree: Vec<(Point, usize, usize)>,
+    /// How many corners of each part count, by the index of its middle one.
+    counts: Vec<usize>,
+    /// The middle one is one of them.
+    counted: Vec<bool>,
+    /// Where the corners of each ring are in the tree.
+    places: Vec<Vec<usize>>,
+}
+
+impl Corners {
+    fn new(rings: &[Polygon]) -> Self {
+        let mut tree: Vec<(Point, usize, usize)> = rings
+            .iter()
+            .enumerate()
+            .flat_map(|(ring, points)| {
+                points
+                    .iter()
+                    .enumerate()
+                    .map(move |(corner, &at)| (at, ring, corner))
+            })
+            .collect();
+        let mut parts = vec![(0, tree.len(), 0)];
+        while let Some((from, to, axis)) = parts.pop() {
+            if to - from > 1 {
+                let middle = usize::midpoint(from, to);
+                tree[from..to].select_nth_unstable_by_key(middle - from, |&(at, ring, corner)| {
+                    (at[axis], at[1 - axis], ring, corner)
+                });
+                parts.extend([(from, middle, 1 - axis), (middle + 1, to, 1 - axis)]);
+            }
+        }
+        let mut places: Vec<Vec<usize>> = vec![Vec::new(); rings.len()];
+        for (place, &(_, ring, _)) in tree.iter().enumerate() {
+            places[ring].push(place);
+        }
+        Self {
+            counts: vec![0; tree.len()],
+            counted: vec![false; tree.len()],
+            places,
+            tree,
+        }
+    }
+
+    fn add(&mut self, ring: usize) {
+        for place in std::mem::take(&mut self.places[ring]) {
+            self.counted[place] = true;
+            let (mut from, mut to) = (0, self.tree.len());
+            loop {
+                let middle = usize::midpoint(from, to);
+                self.counts[middle] += 1;
+                match place.cmp(&middle) {
+                    Ordering::Less => to = middle,
+                    Ordering::Greater => from = middle + 1,
+                    Ordering::Equal => break,
+                }
+            }
+        }
+    }
+
+    /// Ring and corner. Of those that are equally near, the first.
+    fn nearest(&self, at: Point) -> Option<(usize, usize)> {
+        let mut best: Option<(i128, usize, usize)> = None;
+        let mut parts = vec![(0, self.tree.len(), 0, 0)];
+        while let Some((from, to, axis, away)) = parts.pop() {
+            let middle = usize::midpoint(from, to);
+            if from == to
+                || self.counts[middle] == 0
+                || best.is_some_and(|(nearest, ..)| away > nearest)
+            {
+                continue;
+            }
+            let (corner, ring, index) = self.tree[middle];
+            if self.counted[middle] {
+                let found = (squared(corner, at), ring, index);
+                best = Some(best.map_or(found, |best| best.min(found)));
+            }
+            let side = i128::from(at[axis]) - i128::from(corner[axis]);
+            let (low, high) = ((from, middle), (middle + 1, to));
+            let (near, far) = if side < 0 { (low, high) } else { (high, low) };
+            parts.push((far.0, far.1, 1 - axis, away.max(side * side)));
+            parts.push((near.0, near.1, 1 - axis, away));
+        }
+        best.map(|(_, ring, corner)| (ring, corner))
+    }
+}
+
+/// Copper with its holes, for many questions about it. Its edges are in horizontal bands.
+#[derive(Clone)]
+pub(super) struct Region {
+    pub bounds: Bounds,
+    edges: Vec<(Point, Point)>,
+    height: i64,
+    bands: Vec<Vec<usize>>,
+}
+
+/// No more bands than this, and no more entries in them than this many for each edge.
+const MAX_BANDS: usize = 4_096;
+const ENTRIES: usize = 4;
+
+impl Region {
+    /// A ring without holes. `None` when it has no points.
+    pub fn ring(ring: &[Point]) -> Option<Self> {
+        Self::new(std::iter::once(ring))
+    }
+
+    /// A polygon with its holes.
+    pub fn polygon(polygon: &model::Polygon) -> Option<Self> {
+        let outline = ring(&polygon.outline);
+        let holes: Vec<Polygon> = polygon.holes.iter().map(ring).collect();
+        if outline.len() < 3 {
+            return None;
+        }
+        let holes = holes.iter().filter(|hole| hole.len() > 2);
+        Self::new(std::iter::once(&outline).chain(holes).map(Vec::as_slice))
+    }
+
+    fn new<'a>(rings: impl Iterator<Item = &'a [Point]>) -> Option<Self> {
+        let edges: Vec<(Point, Point)> = rings.flat_map(edges).collect();
+        let first = edges.first()?.0;
+        let bounds = edges
+            .iter()
+            .fold(Bounds::between(first, first), |sum, edge| {
+                let own = Bounds::between(edge.0, edge.1);
+                Bounds {
+                    min: [0, 1].map(|axis| sum.min[axis].min(own.min[axis])),
+                    max: [0, 1].map(|axis| sum.max[axis].max(own.max[axis])),
+                }
+            });
+        let mut region = Self {
+            bounds,
+            edges,
+            height: 1,
+            bands: Vec::new(),
+        };
+        let mut count = region.edges.len().div_ceil(8).min(MAX_BANDS);
+        loop {
+            region.height = (bounds.max[1] - bounds.min[1]) / count as i64 + 1;
+            let entries: usize = region
+                .edges
+                .iter()
+                .map(|(a, b)| region.rows(a[1].min(b[1]), a[1].max(b[1])).len())
+                .sum();
+            if count <= 1 || entries <= ENTRIES * region.edges.len() {
+                break;
+            }
+            count /= 2;
+        }
+        region.bands = vec![Vec::new(); count];
+        for (index, (a, b)) in region.edges.iter().enumerate() {
+            for band in region.rows(a[1].min(b[1]), a[1].max(b[1])) {
+                region.bands[band].push(index);
+            }
+        }
+        Some(region)
+    }
+
+    /// The bands from one height to another.
+    fn rows(&self, low: i64, high: i64) -> std::ops::Range<usize> {
+        let (min, max) = (self.bounds.min[1], self.bounds.max[1]);
+        if high < min || low > max {
+            return 0..0;
+        }
+        let band = |y: i64| ((y.clamp(min, max) - min) / self.height) as usize;
+        band(low)..band(high) + 1
+    }
+
+    /// The edges whose box meets another one. Some come twice.
+    fn near(&self, bounds: Bounds) -> impl Iterator<Item = (Point, Point)> + '_ {
+        self.bands[self.rows(bounds.min[1], bounds.max[1])]
+            .iter()
+            .flatten()
+            .map(|&index| self.edges[index])
+            .filter(move |&(a, b)| bounds.intersects(Bounds::between(a, b)))
+    }
+
+    /// Whether a point is in it or on its edge.
+    pub fn covers(&self, at: Point) -> bool {
+        if !self.bounds.contains(at) {
+            return false;
+        }
+        let mut contained = false;
+        for &index in self.bands[self.rows(at[1], at[1])].iter().flatten() {
+            let (a, b) = self.edges[index];
+            let side = cross(a, b, at);
+            if side == 0 && Bounds::between(a, b).contains(at) {
+                return true;
+            }
+            if (a[1] > at[1]) != (b[1] > at[1]) && (side > 0) == (b[1] > a[1]) {
+                contained = !contained;
+            }
+        }
+        contained
+    }
+
+    /// Whether they share a point.
+    pub fn touches(&self, other: &Self) -> bool {
+        let (few, many) = if self.edges.len() < other.edges.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        few.bounds.intersects(many.bounds)
+            && (many.covers(few.edges[0].0)
+                || few.covers(many.edges[0].0)
+                || few.near(many.bounds).any(|(a, b)| {
+                    many.near(Bounds::between(a, b))
+                        .any(|(c, d)| lines_meet(a, b, c, d))
+                }))
+    }
+
+    /// Whether a disc lies inside it.
+    pub fn has_disc(&self, at: Point, radius: i64) -> bool {
+        let limit = (radius as f64).powi(2);
+        self.covers(at)
+            && self
+                .near(Bounds::between(at, at).grow(radius))
+                .all(|(a, b)| distance_squared(at, at, a, b) >= limit)
+    }
+
+    /// Whether a line comes as near as this to it.
+    pub fn is_near(&self, line: [Point; 2], reach: f64) -> bool {
+        let limit = reach.powi(2);
+        let around = Bounds::between(line[0], line[1]).grow(reach.ceil() as i64);
+        self.bounds.intersects(around)
+            && (self.covers(line[0])
+                || self
+                    .near(around)
+                    .any(|(a, b)| distance_squared(line[0], line[1], a, b) <= limit))
+    }
 }
 
 pub(super) fn squared(a: Point, b: Point) -> i128 {
@@ -161,7 +468,8 @@ pub(super) fn track(track: &Track) -> (Vec<Point>, Vec<Polygon>) {
         Shape::Line { .. } => 0,
         _ => TOLERANCE,
     };
-    let copper = stroke(&line, track.width / 2 + track.width % 2 + slack);
+    let width = track.width.clamp(-FAR, FAR);
+    let copper = stroke(&line, width / 2 + width % 2 + slack);
     (line, copper)
 }
 
@@ -182,7 +490,7 @@ pub(super) fn graphic(graphic: &Graphic) -> Vec<Polygon> {
         None
     };
     if graphic.stroke.width > 0 || inside.is_none() {
-        let radius = graphic.stroke.width.max(0) / 2 + TOLERANCE;
+        let radius = graphic.stroke.width.clamp(0, FAR) / 2 + TOLERANCE;
         copper.extend(stroke(&path(&graphic.shape), radius));
     }
     copper.extend(inside.map(|area| slit(&area)));
@@ -192,8 +500,10 @@ pub(super) fn graphic(graphic: &Graphic) -> Vec<Polygon> {
 pub(super) fn hole(drill: &Drill, position: model::Point, rotation: f64) -> Polygon {
     let mut around = *drill;
     // The corners of the ring are on the arc, so the sides are a little inside.
-    around.diameter += 2 * TOLERANCE;
-    around.slot_length = drill.slot_length.map(|length| length + 2 * TOLERANCE);
+    around.diameter = drill.diameter.min(FAR) + 2 * TOLERANCE;
+    around.slot_length = drill
+        .slot_length
+        .map(|length| length.min(FAR) + 2 * TOLERANCE);
     ring(&around.contour(position, rotation))
 }
 
@@ -213,6 +523,15 @@ pub(super) fn pad(pad: &Pad, copper: &PadCopper) -> (Vec<Polygon>, Option<Polygo
     (polygons, contact)
 }
 
+/// Whether a polygon lies inside another one without touching its edge.
+pub(super) fn contains(outer: &[Point], inner: &[Point]) -> bool {
+    let bounds = Bounds::polygon(inner);
+    inside(inner[0], outer)
+        && !edges(outer)
+            .filter(|&(c, d)| bounds.intersects(Bounds::between(c, d)))
+            .any(|(c, d)| edges(inner).any(|(a, b)| lines_meet(a, b, c, d)))
+}
+
 /// The long axis of a rectangular pad, 1000 long.
 pub(super) fn long_axis(pad: &Pad, layer: Layer) -> Option<Point> {
     let copper = pad.copper_on(layer)?;
@@ -221,7 +540,8 @@ pub(super) fn long_axis(pad: &Pad, layer: Layer) -> Option<Point> {
         return None;
     }
     let turn = if height > width { 90.0 } else { 0.0 };
-    Some(direction(pad.rotation + turn))
+    let rotation = Some(pad.rotation).filter(|angle| angle.is_finite());
+    Some(direction(rotation.unwrap_or(0.0) + turn))
 }
 
 /// A vector of length 1000 at an angle in degrees.
@@ -230,40 +550,98 @@ pub(super) fn direction(degrees: f64) -> Point {
     [(cos * 1000.0).round() as i64, (sin * 1000.0).round() as i64]
 }
 
-/// Whether two polygons share a point.
-pub(super) fn touch(a: &[Point], b: &[Point]) -> bool {
-    let (few, many) = if a.len() < b.len() { (a, b) } else { (b, a) };
-    let box_of_few = Bounds::polygon(few);
-    if !box_of_few.intersects(Bounds::polygon(many)) {
-        return false;
-    }
-    covers(many, few[0])
-        || covers(few, many[0])
-        || edges(many)
-            .filter(|&(c, d)| box_of_few.intersects(Bounds::between(c, d)))
-            .any(|(c, d)| edges(few).any(|(a, b)| lines_meet(a, b, c, d)))
-}
-
 pub(super) fn lines_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
     Bounds::between(a, b).intersects(Bounds::between(c, d))
         && cross(a, b, c).signum() * cross(a, b, d).signum() <= 0
         && cross(c, d, a).signum() * cross(c, d, b).signum() <= 0
 }
 
-/// Whether a disc lies inside a polygon.
-pub(super) fn disc_inside(at: Point, radius: i64, polygon: &[Point]) -> bool {
-    let near = Bounds::between(at, at).grow(radius);
-    let limit = (radius as f64).powi(2);
-    edges(polygon)
-        .filter(|&(a, b)| near.intersects(Bounds::between(a, b)))
-        .all(|(a, b)| distance_squared(at, at, a, b) >= limit)
-        && covers(polygon, at)
-}
-
 /// Twice the area.
 pub(super) fn double_area(polygon: &[Point]) -> u128 {
+    signed_area(polygon).unsigned_abs()
+}
+
+/// Twice the area, above 0 when the corners run counter-clockwise.
+pub(super) fn signed_area(polygon: &[Point]) -> i128 {
     edges(polygon)
         .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
-        .sum::<i128>()
-        .unsigned_abs()
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(at: Point, size: i64, turned: bool) -> Contour {
+        let [x, y] = at;
+        let mut points = [[x, y], [x + size, y], [x + size, y + size], [x, y + size]];
+        if turned {
+            points.reverse();
+        }
+        Contour::from_points(&points.map(model_point))
+    }
+
+    /// AR-BRD-7, AR-PR-6
+    #[test]
+    fn a_ring_with_slits_and_a_region_have_the_same_inside() {
+        let holes = (0..120_i64).map(|index| {
+            let at = [40 + index % 12 * 80 + index / 12 % 3, 30 + index / 12 * 90];
+            square(at, 20 + index % 7 * 5, index % 2 == 0)
+        });
+        let polygon = model::Polygon {
+            outline: square([0, 0], 1_000, false),
+            holes: holes.collect(),
+        };
+        let (whole, region) = (slit(&polygon), Region::polygon(&polygon).unwrap());
+        assert_eq!(whole.len(), 4 + 120 * 6);
+        let rings: Vec<Polygon> = std::iter::once(&polygon.outline)
+            .chain(&polygon.holes)
+            .map(ring)
+            .collect();
+        let holes: i128 = rings[1..].iter().map(|hole| signed_area(hole).abs()).sum();
+        assert_eq!(signed_area(&whole), 2_000_000 - holes);
+        for x in -3..=103 {
+            for y in -3..=103 {
+                let at = [x * 10 + 1, y * 10 + 3];
+                let parity = rings.iter().filter(|ring| inside(at, ring)).count() % 2 == 1;
+                let on = |ring: &Polygon| {
+                    edges(ring)
+                        .any(|(a, b)| Bounds::between(a, b).contains(at) && cross(a, b, at) == 0)
+                };
+                let edge = rings.iter().any(on);
+                // On a slit it is in the copper, and on an edge of the ring.
+                assert!(on(&whole) || inside(at, &whole) == parity, "{at:?}");
+                assert_eq!(region.covers(at), parity || edge, "{at:?}");
+                let nearest = rings
+                    .iter()
+                    .flat_map(|ring| edges(ring))
+                    .map(|(a, b)| distance_squared(at, at, a, b))
+                    .fold(f64::INFINITY, f64::min);
+                let clear = nearest >= 100.0;
+                assert_eq!(region.has_disc(at, 10), (parity || edge) && clear, "{at:?}");
+                let near = parity || nearest <= 144.0;
+                assert_eq!(region.is_near([at, at], 12.0), near, "{at:?}");
+                let small = Region::ring(&[at, [at[0] + 1, at[1]], [at[0], at[1] + 1]]).unwrap();
+                assert!(region.touches(&small) || !parity, "{at:?}");
+                assert!(
+                    !region.touches(&small) || parity || nearest <= 2.0,
+                    "{at:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn far_corners_are_cut_off() {
+        let bounds = Bounds {
+            min: [-100, -100],
+            max: [100, 100],
+        };
+        let near = vec![[0, 0], [100, 0], [0, 100]];
+        assert_eq!(clip(near.clone(), bounds), Some(near));
+        assert_eq!(clip(vec![[200, 0], [300, 0], [200, 100]], bounds), None);
+        let far = vec![[0, -10], [FAR, -10], [FAR, 10], [0, 10]];
+        let cut = clip(far, bounds).unwrap();
+        assert_eq!(cut, [[0, -10], [100, -10], [100, 10], [0, 10]]);
+    }
 }

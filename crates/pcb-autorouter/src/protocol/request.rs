@@ -307,7 +307,7 @@ pub struct CornerGuard {
     pub direction: Point,
 }
 
-/// A hole in the board.
+/// A hole in the board. It keeps only new holes away: tracks need an [`Obstacle`] to go around it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Drill {
     /// Centre.
@@ -397,7 +397,8 @@ pub struct Net {
     /// Supply pins to connect to their capacitor first.
     #[serde(default)]
     pub decoupling: Vec<Decoupling>,
-    /// Length inside the parts at both ends, which counts for [`Request::length_matches`].
+    /// Length inside the parts at both ends, which counts for [`Request::length_matches`] and
+    /// [`Request::differential_pairs`].
     #[serde(default)]
     pub length_offset_nm: i64,
 }
