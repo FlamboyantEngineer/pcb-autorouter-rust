@@ -87,6 +87,9 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
 - **AR-BRD-14** New vias are covered by solder mask.
+- **AR-BRD-25** Pads and nets in the options are indices of one board. `BoardOptions::for_changed_board` finds them again on
+  a later state of it: nets by name, pads by part, number and net, and by their place when several fit. What is
+  gone is left out. A `connection` whose pad is gone is an error.
 - **AR-BRD-30** `Plan::bonds` names the nets that are routed together
   or not at all, and `Plan::shifted` the copper that made room.
 
