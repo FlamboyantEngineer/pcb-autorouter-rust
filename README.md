@@ -65,6 +65,7 @@ Rust 1.95 or newer.
 | Feature | Default | Adds |
 | --- | --- | --- |
 | `board` | yes | Jobs from boards of `ecad-model`, and pours, with `i_overlay`. Without it, `serde` is the only dependency |
+| `edit` | no | `board::Autoroute`: routes for a board that may change in the design tool meanwhile, with `ecad-edit` |
 | `gpu` | no | GPU search, with `wgpu` |
 
 ## Use

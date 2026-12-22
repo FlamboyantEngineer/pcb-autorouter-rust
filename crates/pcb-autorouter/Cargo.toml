@@ -14,10 +14,13 @@ categories = ["algorithms", "wasm"]
 default = ["board"]
 # Jobs from boards of `ecad-model`, and the result back. Pours.
 board = ["dep:ecad-model", "dep:i_overlay"]
+# Routes as changes that `ecad-edit` puts on a board that changed meanwhile.
+edit = ["board", "dep:ecad-edit"]
 # Search on a GPU with wgpu.
 gpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu"]
 
 [dependencies]
+ecad-edit = { workspace = true, optional = true }
 ecad-model = { workspace = true, optional = true }
 i_overlay = { version = "9.3.0", default-features = false, optional = true }
 bytemuck = { version = "1", optional = true }

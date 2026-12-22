@@ -2,6 +2,8 @@
 
 mod areas;
 mod checked;
+#[cfg(feature = "edit")]
+mod edit;
 mod islands;
 mod lengths;
 mod packages;
@@ -16,6 +18,9 @@ use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::length::infer_diff_pairs;
 use ecad_model::outline::board_regions;
+
+#[cfg(feature = "edit")]
+pub use edit::Autoroute;
 
 use crate::error::Error;
 use crate::geometry::Geometry;
