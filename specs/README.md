@@ -7,6 +7,7 @@ its requirement and its tests in the same pull request.
 | --- | --- | --- | --- |
 | [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs`, `tests/pours.rs` |
 | [POURS.md](POURS.md) | Ground planes and pours: making and filling them | `board/pours.rs` | `tests/pours.rs` |
+| [CHECKED.md](CHECKED.md) | Routing that keeps the pours whole | `board/checked.rs` | `tests/checked.rs` |
 | [REQUEST.md](REQUEST.md) | What a job holds, and its limits | `protocol/`, `validate.rs` | `tests.rs` |
 | [GEOMETRY.md](GEOMETRY.md) | Clearances, angles and grids that every track and via keeps | `geometry.rs`, `grid.rs` | `tests.rs` |
 | [ROUTING.md](ROUTING.md) | Order of nets, ways out of pads, search, making room, clean-up | `route/`, `search.rs`, `shove.rs`, `quality.rs` | `tests.rs`, `quality.rs`, `shove.rs` |
