@@ -371,6 +371,7 @@ fn shift(
     let mut planned = current.to_vec();
     let max_distance = i128::from(scope.max_displacement_nm).pow(2);
     let mut moved = 0;
+    let at_via = matches!(scope.items[seed].geometry, MovementGeometry::Via { .. });
     let budget_point = |before, after| length_squared(difference(before, after)) <= max_distance;
     for (index, item) in scope.items.iter().enumerate() {
         if item.net != scope.items[seed].net {
@@ -385,14 +386,22 @@ fn shift(
                         point
                     }
                 };
+                let line = difference(end, start);
                 let start = move_endpoint(start);
                 let end = move_endpoint(end);
-                if (MovementPosition::Track { start, end }) != current[index]
-                    && !track_segment_legal(request, &item.net, layer, start, end)
-                {
-                    return None;
+                let after = MovementPosition::Track { start, end };
+                if after != current[index] {
+                    let to = difference(end, start);
+                    // A track keeps the direction of those that it meets. A chamfer that is shorter than the shift would
+                    // turn around. At a via they may turn, and the corners are checked below.
+                    let turned = cross(line, to) != 0 || dot(line, to) <= 0;
+                    if turned && !at_via
+                        || !track_segment_legal(request, &item.net, layer, start, end)
+                    {
+                        return None;
+                    }
                 }
-                MovementPosition::Track { start, end }
+                after
             }
             (MovementGeometry::Via { .. }, MovementPosition::Via { at }) if index == seed => {
                 let at = translate(at, delta);
@@ -420,7 +429,69 @@ fn shift(
         }
         planned[index] = after;
     }
-    (moved != 0).then_some(planned)
+    (moved != 0 && (!at_via || corners_kept(request, scope, current, &planned))).then_some(planned)
+}
+
+/// Whether no corner of a changed track is sharper than before and than 45 degrees.
+fn corners_kept(
+    request: &Request,
+    scope: &MovementScope,
+    current: &[MovementPosition],
+    planned: &[MovementPosition],
+) -> bool {
+    let places: HashMap<_, _> = scope
+        .items
+        .iter()
+        .zip(current.iter().zip(planned))
+        .map(|(item, positions)| (item.id.as_str(), positions))
+        .collect();
+    let line = |[a, b]: [Point; 2], from: Point| {
+        let far = if a == from { b } else { a };
+        [far[0] - from[0], far[1] - from[1]]
+    };
+    // The cosine of the turn from one track into the other, 1 for straight on.
+    let turn = |a: Point, b: Point| {
+        -(dot(a, b) as f64)
+            / ((length_squared(a) as f64).sqrt() * (length_squared(b) as f64).sqrt())
+    };
+    scope.items.iter().enumerate().all(|(index, item)| {
+        let MovementGeometry::Track { layer, .. } = &item.geometry else {
+            return true;
+        };
+        if current[index] == planned[index] {
+            return true;
+        }
+        let (before, after) = (current[index].points(), planned[index].points());
+        let peers = request.obstacles.iter().filter(|obstacle| {
+            obstacle.net == item.net
+                && obstacle.layer == *layer
+                && obstacle.item_id.as_ref() != Some(&item.id)
+        });
+        peers
+            .filter_map(|obstacle| {
+                let track = obstacle.straight_track.as_ref()?;
+                let moved = obstacle.item_id.as_deref().and_then(|id| places.get(id));
+                Some(
+                    moved.map_or([[track.start, track.end]; 2], |(before, after)| {
+                        [before.points(), after.points()]
+                    }),
+                )
+            })
+            .all(|[peer_before, peer_after]| {
+                (0..2).all(|end| {
+                    let Some(peer_end) = (0..2).find(|&other| peer_before[other] == before[end])
+                    else {
+                        return true;
+                    };
+                    let was = turn(line(before, before[end]), line(peer_before, before[end]));
+                    let now = turn(
+                        line(after, after[end]),
+                        line(peer_after, peer_after[peer_end]),
+                    );
+                    now + 1e-9 >= was.min(std::f64::consts::FRAC_1_SQRT_2)
+                })
+            })
+    })
 }
 
 fn overlay(
@@ -788,7 +859,49 @@ fn total_length(positions: &[MovementPosition]) -> f64 {
         .sum()
 }
 
+/// Less movement than now: first all copper back where it was, then that of one net, then steps on the way back.
 pub fn cleanup_candidates<'a>(
+    base: &'a Request,
+    current_moves: &'a [MovementEdit],
+) -> impl Iterator<Item = Candidate> + 'a {
+    put_back(base, current_moves).chain(steps_back(base, current_moves))
+}
+
+/// The net that made room necessary can be gone, because of its length for example.
+fn put_back<'a>(
+    base: &'a Request,
+    current_moves: &'a [MovementEdit],
+) -> impl Iterator<Item = Candidate> + 'a {
+    base.movement.iter().flat_map(move |scope| {
+        let current = current_positions(scope, current_moves);
+        let nets: BTreeSet<_> = scope
+            .items
+            .iter()
+            .zip(&current)
+            .filter(|(item, position)| item.position() != **position)
+            .map(|(item, _)| item.net.as_str())
+            .collect();
+        let single = nets.iter().copied().map(Some).filter(|_| nets.len() > 1);
+        let choices: Vec<Option<&str>> = std::iter::once(None).chain(single).collect();
+        choices.into_iter().filter_map(move |net| {
+            let planned: Vec<_> = scope
+                .items
+                .iter()
+                .zip(&current)
+                .map(|(item, &position)| {
+                    if net.is_none_or(|net| net == item.net) {
+                        item.position()
+                    } else {
+                        position
+                    }
+                })
+                .collect();
+            overlay(base, scope, &planned, current_moves, "cleanup")
+        })
+    })
+}
+
+fn steps_back<'a>(
     base: &'a Request,
     current_moves: &'a [MovementEdit],
 ) -> impl Iterator<Item = Candidate> + 'a {
@@ -999,6 +1112,44 @@ mod tests {
         let allowed = plan(&request, scope, &current, 2, [100_000, 0]).unwrap();
         assert!(overlay(&request, scope, &allowed, &[], "shove").is_none());
         assert_eq!(request.drills[0].at, [2_000_000, 2_000_000]);
+    }
+
+    #[test]
+    fn a_via_does_not_turn_the_track_that_it_takes_along() {
+        let at = [2_000_000, 2_200_000];
+        let bend = [1_800_000, 2_000_000];
+        let (lead, lead_copper) = track("lead", "F.Cu", [1_000_000, 2_000_000], bend);
+        let (front, front_copper) = track("front", "F.Cu", bend, at);
+        let (back, back_copper) = track("back", "B.Cu", [1_000_000, 1_200_000], at);
+        let mut request = via();
+        let mut value = serde_json::to_value(&request).unwrap();
+        value["movement"]["items"][0] = lead;
+        value["movement"]["items"][1] = front;
+        value["movement"]["items"][2]["at"] = json!(at);
+        value["movement"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(back);
+        value["movement"]["max_displacement_nm"] = json!(1_000_000);
+        let land = |layer: &str| {
+            json!({"item_id": "via", "net": "collateral", "layer": layer,
+                "polygon": box_around(at, at, 110_000)})
+        };
+        value["obstacles"] = json!([
+            lead_copper,
+            front_copper,
+            back_copper,
+            land("F.Cu"),
+            land("B.Cu")
+        ]);
+        value["drills"][0]["at"] = json!(at);
+        request = serde_json::from_value(value).unwrap();
+        crate::validate::validate(&request).unwrap();
+        let scope = request.movement.as_ref().unwrap();
+        let current = current_positions(scope, &[]);
+        // Past the bend, the short track points backwards.
+        assert!(plan(&request, scope, &current, 2, [-300_000, -300_000]).is_none());
+        assert!(plan(&request, scope, &current, 2, [-100_000, -100_000]).is_some());
     }
 
     #[test]

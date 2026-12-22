@@ -55,7 +55,8 @@
 - **AR-RT-14** Existing copper stays, unless `movement` lists it. Then straight tracks can shift between
   their fixed ends, and a through via with its tracks. Both stay in the region and within the travel, and keep
   all their connections. The tracks that a shifted one meets keep their direction and get longer or shorter. A joint of three tracks, a joint with other copper, and a net that is being
-  routed do not move.
+  routed do not move. A shift that would turn a track around, or make a corner at a moved via sharper than 45
+  degrees and than it was, is not made. Copper goes back when the net that needed the room has no tracks in the end.
 
 ## Clean-up
 
@@ -75,3 +76,4 @@
 | Clean-up | `optimization_budget_ms`, 250 ms by default | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
+| Way of a differential pair to the side | 64 grid steps | the pair stays open |

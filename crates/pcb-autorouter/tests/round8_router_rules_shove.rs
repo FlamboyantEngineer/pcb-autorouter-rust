@@ -1,0 +1,167 @@
+//! Existing copper that makes room.
+
+use pcb_autorouter::{
+    Backend, LengthMatch, MovementGeometry, MovementItem, MovementPosition, MovementScope, Net,
+    Obstacle, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
+};
+
+const MM: i64 = 1_000_000;
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+
+fn wall(polygon: Polygon) -> Obstacle {
+    Obstacle {
+        layer: "F".into(),
+        net: "GND".into(),
+        polygon,
+        ..Obstacle::default()
+    }
+}
+
+/// Four existing tracks: straight, a short one up at 45 degrees, straight, and up again.
+fn existing(chamfer: i64) -> Vec<[Point; 2]> {
+    let y = 5 * MM + chamfer;
+    let corners = [
+        [MM, 5 * MM],
+        [4 * MM, 5 * MM],
+        [4 * MM + chamfer, y],
+        [14 * MM, y],
+        [16 * MM, y + 2 * MM],
+    ];
+    corners.windows(2).map(|ends| [ends[0], ends[1]]).collect()
+}
+
+/// A net above the long existing track, under a wall that leaves `need` too little room.
+fn board(chamfer: i64, need: i64, travel: i64) -> Request {
+    let mut request = Request::new(rect(0, 0, 20 * MM, 10 * MM), vec!["F".into()]);
+    request.backend = Backend::Cpu;
+    let width_nm = 100_000;
+    let mut items = Vec::new();
+    for (index, [start, end]) in existing(chamfer).into_iter().enumerate() {
+        let id = format!("track{index}");
+        request.obstacles.push(Obstacle {
+            item_id: Some(id.clone()),
+            net: "OLD".into(),
+            clearance_nm: 100_000,
+            straight_track: Some(StraightTrack {
+                start,
+                end,
+                width_nm,
+            }),
+            ..wall(rect(
+                start[0] - 50_000,
+                start[1] - 50_000,
+                end[0] + 50_000,
+                end[1] + 50_000,
+            ))
+        });
+        items.push(MovementItem {
+            fingerprint: id.clone(),
+            id,
+            net: "OLD".into(),
+            geometry: MovementGeometry::Track {
+                layer: "F".into(),
+                start,
+                end,
+                width_nm,
+            },
+        });
+    }
+    request.movement = Some(MovementScope {
+        version: 1,
+        region: [0, 0, 20 * MM, 10 * MM],
+        max_displacement_nm: travel,
+        items,
+    });
+    let y = 5 * MM + chamfer;
+    let low = y + 499_000 - need;
+    request.obstacles.extend([
+        wall(rect(6 * MM, low, 12 * MM, 10 * MM)),
+        wall(rect(-MM, 0, 700_000, 10 * MM)),
+        wall(rect(16_300_000, 0, 21 * MM, 10 * MM)),
+    ]);
+    let end = |x| {
+        vec![Terminal {
+            x_nm: x,
+            y_nm: y + 900_000,
+            layers: vec!["F".into()],
+            ..Terminal::default()
+        }]
+    };
+    request.nets.push(Net {
+        name: "NEW".into(),
+        width_nm,
+        clearance_nm: 100_000,
+        via_diameter_nm: 600_000,
+        via_drill_nm: 300_000,
+        groups: vec![end(5 * MM), end(13 * MM)],
+        ..Net::default()
+    });
+    request
+}
+
+fn after(reply: &Reply, chamfer: i64) -> Vec<[Point; 2]> {
+    let mut tracks = existing(chamfer);
+    for edit in &reply.moves {
+        let index: usize = edit.id.trim_start_matches("track").parse().unwrap();
+        let MovementPosition::Track { start, end } = edit.after else {
+            panic!("{edit:?}")
+        };
+        tracks[index] = [start, end];
+    }
+    tracks
+}
+
+fn directions(tracks: &[[Point; 2]]) -> Vec<Point> {
+    tracks
+        .iter()
+        .map(|[a, b]| [(b[0] - a[0]).signum(), (b[1] - a[1]).signum()])
+        .collect()
+}
+
+#[test]
+fn shifted_copper_keeps_its_directions_and_joints() {
+    let mut shifted = 0;
+    for chamfer in [200_000, 300_000, 500_000, MM] {
+        for need in [100_000, 200_000, 400_000, 600_000, 800_000] {
+            for travel in [500_000, 1_500_000] {
+                let reply = route(&board(chamfer, need, travel)).unwrap();
+                let tracks = after(&reply, chamfer);
+                let case = format!("chamfer {chamfer}, need {need}, travel {travel}: {tracks:?}");
+                assert_eq!(
+                    directions(&tracks),
+                    directions(&existing(chamfer)),
+                    "{case}"
+                );
+                assert!(
+                    tracks.windows(2).all(|pair| pair[0][1] == pair[1][0]),
+                    "{case}"
+                );
+                if !reply.moves.is_empty() {
+                    assert_eq!(reply.unresolved, [], "{case}");
+                    shifted += 1;
+                }
+            }
+        }
+    }
+    assert!(shifted > 10, "{shifted}");
+}
+
+#[test]
+fn copper_goes_back_when_the_net_that_needed_room_is_taken_out() {
+    let mut request = board(MM, 400_000, 1_500_000);
+    let reply = route(&request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_ne!(reply.moves, []);
+    request.length_matches = vec![LengthMatch {
+        nets: vec!["NEW".into()],
+        max_length_nm: Some(MM),
+        ..LengthMatch::default()
+    }];
+    let reply = route(&request).unwrap();
+    assert_eq!(reply.unresolved[0].failure, "length_match");
+    assert_eq!(reply.tracks, []);
+    assert_eq!(reply.moves, []);
+}
