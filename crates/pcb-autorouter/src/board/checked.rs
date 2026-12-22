@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ecad_model::board::{Board, NetId, Track, Via};
 
 use super::islands::islands;
+use super::movable;
 use super::shapes;
 use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
 use crate::error::Error;
@@ -26,7 +27,8 @@ const SLACK: f64 = 50_000.0;
 /// What [`route_board`] did.
 #[derive(Clone, Debug)]
 pub struct Routed {
-    /// The reply of the first job. Later jobs replaced part of its copper: what counts is on the board.
+    /// The reply of the first job. Later jobs replaced part of its copper: what counts is on the board. Its
+    /// `moves` are the tracks and vias that were shifted.
     pub reply: Reply,
     /// The new tracks are those of the board from this index on.
     pub first_track: usize,
@@ -78,6 +80,7 @@ pub fn route_board_with(
 ) -> Result<Routed, Error> {
     let mut base = board.clone();
     fill(&mut base)?;
+    let start = base.clone();
     let mut work = Work {
         before: Joined::new(&base, options)?,
         base,
@@ -89,7 +92,7 @@ pub fn route_board_with(
         bonds: Vec::new(),
         reasons: BTreeMap::new(),
     };
-    let (mut copper, reply) = work.route(&Copper::new(), options.nets.clone(), &[])?;
+    let (mut copper, reply) = work.route(&Copper::new(), options.nets.clone(), Job::First, &[])?;
     let mut state = work.check(copper.clone())?;
 
     let mut detours = BTreeSet::new();
@@ -122,6 +125,7 @@ pub fn route_board_with(
         let (found, _) = work.route(
             &copper,
             NetSelect::Nets(nets.iter().copied().collect()),
+            Job::Detour,
             &risks,
         )?;
         copper.extend(found);
@@ -135,7 +139,7 @@ pub fn route_board_with(
     let mut mended = BTreeSet::new();
     if state.cost.0 > 0 {
         let nets = NetSelect::Nets(state.lost.iter().copied().collect());
-        let (found, _) = work.route(&state.copper, nets, &[])?;
+        let (found, _) = work.route(&state.copper, nets, Job::Mend, &[])?;
         let mut copper = state.copper.clone();
         for (net, (tracks, vias)) in found.clone() {
             let own = copper.entry(net).or_default();
@@ -156,9 +160,20 @@ pub fn route_board_with(
         let reason = "Its tracks would cut a pour that connects other pads".to_owned();
         work.reasons.insert(*net, reason);
     }
-    let open = options
-        .nets
-        .nets(&state.board)
+    if state.cost.0 > 0 {
+        // Nothing new is left, so it is the shifted copper that did it.
+        work.base = start;
+        state = work.check(Copper::new())?;
+    }
+    let chosen = match options.connection {
+        Some(pads) => {
+            let [from, to] = pads.map(|pad| state.after.islands[state.after.pads[&pad]]);
+            let net = state.board.pads[pads[0]].net;
+            net.filter(|_| from != to).into_iter().collect()
+        }
+        None => options.nets.nets(&state.board),
+    };
+    let open = chosen
         .into_iter()
         .filter(|net| state.after.parts.get(net).is_some_and(|parts| *parts > 1))
         .map(|net| Skipped {
@@ -181,6 +196,13 @@ pub fn route_board_with(
     };
     *board = state.board;
     Ok(routed)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Job {
+    First,
+    Detour,
+    Mend,
 }
 
 /// New tracks and vias by net.
@@ -276,11 +298,15 @@ impl Work<'_> {
         &mut self,
         copper: &Copper,
         nets: NetSelect,
+        job: Job,
         risks: &[RefillRisk],
     ) -> Result<(Copper, Reply), Error> {
         let board = self.board(copper)?;
         let options = BoardOptions {
             nets,
+            // Mending concerns other nets, and only the first job shifts copper.
+            connection: self.options.connection.filter(|_| job != Job::Mend),
+            movable: (self.options.movable.clone()).filter(|_| job == Job::First),
             ..self.options.clone()
         };
         let mut plan = Plan::new(&board, &options)?;
@@ -306,6 +332,7 @@ impl Work<'_> {
                 self.reasons.insert(net, open.reason.clone());
             }
         }
+        movable::apply(&mut self.base, &reply.moves);
         let mut found = Copper::new();
         let (tracks, vias) = plan.copper(&board, &reply);
         for track in tracks {

@@ -13,6 +13,7 @@
 - **AR-CHK-5** Then blamed nets are taken out, the one with the most blame first, until nothing is lost. Those that prove
   harmless come back. `Routed::withheld` has the rest. After 32 fills everything that is still in doubt stays out.
 - **AR-CHK-6** Nets of a pair or a length group are routed again and taken out together.
+- **AR-CHK-10** Only the first job shifts copper that may move. When that alone parts a pour, the board stays as it was.
 - **AR-CHK-7** `Routed::open` has every chosen net that still has open connections, with the reason.
 - **AR-CHK-8** `route_board_with` takes the function that fills the pours. A design tool can fill them itself that way.
 - **AR-CHK-9** After an error the board is as it was.

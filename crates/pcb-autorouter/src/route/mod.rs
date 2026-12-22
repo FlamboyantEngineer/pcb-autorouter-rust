@@ -772,7 +772,7 @@ impl Job {
             .filter_map(|blocker| blocker.item_id)
             .collect();
         let net = &request.nets[index];
-        for candidate in crate::shove::candidates(request, net, moves, &items).take(8) {
+        for candidate in crate::shove::candidates(request, net, moves, &items).take(12) {
             if self.metrics.movement_attempts >= MOVEMENT_JOB_LIMIT {
                 break;
             }

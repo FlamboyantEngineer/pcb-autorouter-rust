@@ -52,6 +52,15 @@ The module `board` (feature `board`, on by default) makes a request from a board
   the board has such a plane. A ground plane is a plane layer where all pours have the same ground net. With several,
   the one counts beside which the most islands of the net can be reached.
 
+- **AR-BRD-19** With `connection`, a call routes between two pads of one net and leaves the rest of the net as it is. `nets`
+  does not count then. Pads that are connected already give an empty job.
+- **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#no-room), in a
+  region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
+  the pads to connect are taken.
+- **AR-BRD-21** `capacitors` names pairs of a supply pin and a capacitor. They come before those of AR-BRD-10. A pair whose pads
+  are not both open on one net is ignored.
+- **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
+
 ## Packages
 
 - A footprint name with a word that ends in `bga` is a ball grid array, if its pads are on a regular grid from 0.15 to
@@ -60,7 +69,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Result
 
-- **AR-BRD-13** `Plan::apply` adds the tracks and vias, with the simpler version of a net where the clean-up found
+- **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
 - **AR-BRD-14** New vias are covered by solder mask.
 
