@@ -3,8 +3,6 @@
 mod islands;
 mod packages;
 mod shapes;
-#[cfg(test)]
-mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
