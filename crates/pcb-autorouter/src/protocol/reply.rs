@@ -169,7 +169,7 @@ pub struct DecouplingResult {
     pub layer: Option<String>,
     /// The tracks between the two pads.
     pub direct_tracks: Vec<Track>,
-    /// The via that feeds them.
+    /// The vias on the way that feeds them. Usually one; several or none when the rail was too far for one short way.
     pub rail_vias: Vec<Via>,
     /// Why it failed.
     pub reason: Option<&'static str>,
@@ -201,14 +201,15 @@ pub struct DifferentialPairResult {
     /// `routed` or `unresolved`.
     pub status: &'static str,
     /// Why it failed: `unsupported_pair_topology`, `existing_pair_copper`, `no_common_pair_layer`,
-    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `no_clear_coupled_corridor` or
+    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor` or
     /// `pair_length_or_skew_unmet`.
     pub reason: Option<&'static str>,
     /// Layer of both nets.
     pub layer: Option<String>,
-    /// Length of the positive net.
+    /// Length of the positive net, with the rest of the way inside its pads and its
+    /// [`length_offset_nm`](super::Net::length_offset_nm).
     pub positive_length_nm: Option<f64>,
-    /// Length of the negative net.
+    /// Length of the negative net, measured in the same way.
     pub negative_length_nm: Option<f64>,
     /// Difference between the two.
     pub skew_nm: Option<f64>,

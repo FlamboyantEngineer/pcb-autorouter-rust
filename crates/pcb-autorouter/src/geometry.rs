@@ -120,19 +120,13 @@ pub(crate) fn track_segment_legal(
     };
     pad_access_segment(request, contact, vertex)
         && !net.is_empty()
-        && request
-            .obstacles
-            .iter()
-            .filter(|obstacle| {
-                obstacle.net == net
-                    && obstacle.layer == layer
-                    && obstacle
-                        .contact_polygon()
-                        .is_some_and(|polygon| covers(polygon, contact))
-            })
-            .take(2)
-            .count()
-            == 1
+        && request.obstacles.iter().any(|obstacle| {
+            obstacle.net == net
+                && obstacle.layer == layer
+                && obstacle
+                    .contact_polygon()
+                    .is_some_and(|polygon| covers(polygon, contact))
+        })
 }
 
 fn point_distance_squared(point: Point, a: Point, b: Point) -> f64 {

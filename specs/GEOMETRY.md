@@ -25,8 +25,8 @@
 
 - **AR-GEO-9** Corners and joints are on the track grid, via centres on the via grid. A via in a track is on
   both.
-- **AR-GEO-10** Only the end in a pad may be off the grid. It lies in the `pad_contact` of one pad of the
-  net, and one straight segment joins it to a point of the track grid no further than the diagonal of a
+- **AR-GEO-10** Only the end in a pad may be off the grid. It lies in the `pad_contact` of a pad of the
+  net, or of several that lie on each other, and one straight segment joins it to a point of the track grid no further than the diagonal of a
   grid cell.
 - **AR-GEO-11** The search runs on the square grid of `grid_nm`. With a finer `track_grid_nm`, the way out of
   a pad can use the points between.
