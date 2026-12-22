@@ -399,16 +399,17 @@ fn gpu_window_budget_does_not_discard_settled_or_later_routes() {
     );
     let gpu = run(input.clone());
     assert_eq!(gpu.backend, "gpu");
-    assert_eq!(gpu.metrics.routed_nets, 2);
     assert_eq!(gpu.metrics.gpu_batch_accepted, 2);
     assert!(gpu.metrics.gpu_limited_windows > 0);
-    assert_eq!(gpu.unresolved.len(), 1);
-    assert_eq!(gpu.unresolved[0].net, "02-long");
-    assert!(gpu.unresolved[0].reason.contains("GPU window budget"));
+    // The long net is too much for a window on the GPU. The second round lays it piece by piece.
+    assert_eq!(gpu.unresolved, []);
+    assert_eq!(gpu.metrics.routed_nets, 3);
+    assert_eq!(gpu.metrics.corridor_completed, 1);
     assert_eq!(
         gpu.tracks
             .iter()
             .map(|track| track.net.as_str())
+            .filter(|&net| net != "02-long")
             .collect::<Vec<_>>(),
         ["01-short", "03-short"]
     );
