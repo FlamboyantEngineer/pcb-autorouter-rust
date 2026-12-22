@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::SQRT_2;
 
 use super::{Copper, Geometry, Net, Point, Request, Track, add_accepted};
-use crate::geometry::{covers, distance_squared};
+use crate::geometry::{covers, distance_squared, edges};
 use crate::protocol::{LengthMatchResult, LengthTuning, Terminal};
 
 /// Tracks of a net where a bump is tried, the longest first.
@@ -13,6 +13,8 @@ const MAX_TRACKS: usize = 32;
 const MAX_BUMPS: usize = 32;
 /// Places along a track.
 const PLACES: i64 = 8;
+/// Times that one group is looked at. A group comes back when another one made a net of it longer.
+const MAX_ROUNDS: usize = 16;
 const TOLERANCE_NM: f64 = 1e-3;
 
 /// Makes the nets of each group as long as they have to be. The nets of a group that cannot meet its
@@ -31,58 +33,96 @@ pub(super) fn match_lengths(
             group.nets.iter().filter_map(index).collect()
         })
         .collect();
-    let mut tuned = Vec::new();
     let measure = |routes: &[Option<Copper>], unresolved: &[Option<String>], net: usize| {
         let copper = routes[net].as_ref().filter(|_| unresolved[net].is_none())?;
         let net = &request.nets[net];
         Some(path_length(request, net, copper)? + net.length_offset_nm as f64)
     };
-    for (rule, members) in request.length_matches.iter().zip(&groups) {
-        if members
-            .iter()
-            .any(|net| pairs.iter().flatten().any(|other| other == net))
-        {
-            continue; // A bump on one half would part the pair.
+    let mut groups_of: Vec<Vec<usize>> = vec![Vec::new(); request.nets.len()];
+    let mut limit = vec![f64::INFINITY; request.nets.len()];
+    for (index, (rule, members)) in request.length_matches.iter().zip(&groups).enumerate() {
+        for &net in members {
+            groups_of[net].push(index);
+            limit[net] = limit[net].min(rule.max_length_nm.map_or(f64::INFINITY, |n| n as f64));
         }
-        let lengths: Option<Vec<f64>> = members
-            .iter()
-            .map(|&net| measure(routes, unresolved, net))
-            .collect();
-        let Some(lengths) = lengths else { continue };
-        let longest = lengths.iter().copied().fold(0.0, f64::max);
-        let upper = rule.max_length_nm.map_or(f64::INFINITY, |n| n as f64);
-        let least = rule.min_length_nm.map_or(0.0, |n| n as f64);
-        let lower = least.max(rule.max_skew_nm.map_or(0.0, |skew| longest - skew as f64));
-        let mut order: Vec<usize> = (0..members.len()).filter(|&i| lengths[i] < lower).collect();
-        order.sort_by(|&a, &b| lengths[a].total_cmp(&lengths[b]));
-        let before: Vec<Option<Copper>> = members.iter().map(|&net| routes[net].clone()).collect();
-        let mut changes = Vec::new();
-        for index in order {
-            let Some(tracks) = lengthen(request, routes, members[index], [lower, upper]) else {
-                break;
-            };
-            changes.push(index);
-            routes[members[index]]
-                .as_mut()
-                .expect("a measured route")
-                .set_tracks(tracks);
+    }
+    // The nets with bumps in the order of the first one, with the copper that they had. Bumps are always put into that,
+    // so that it does not matter which group comes first.
+    let mut changed: Vec<(usize, Copper, f64)> = Vec::new();
+    let mut waiting = vec![true; groups.len()];
+    for _ in 0..MAX_ROUNDS {
+        if !waiting.contains(&true) {
+            break;
         }
-        let after: Vec<f64> = members
-            .iter()
-            .map(|&net| measure(routes, unresolved, net).unwrap_or_default())
-            .collect();
-        if failure(rule, &after).is_none() {
-            tuned.extend(changes.into_iter().map(|index| LengthTuning {
-                net: request.nets[members[index]].name.clone(),
-                before_nm: lengths[index],
-                after_nm: after[index],
-            }));
-        } else {
-            for (&net, copper) in members.iter().zip(before) {
-                routes[net] = copper;
+        for (index, (rule, members)) in request.length_matches.iter().zip(&groups).enumerate() {
+            if !std::mem::take(&mut waiting[index]) {
+                continue;
+            }
+            let lengths: Option<Vec<f64>> = members
+                .iter()
+                .map(|&net| measure(routes, unresolved, net))
+                .collect();
+            let Some(mut lengths) = lengths else { continue };
+            let longest = lengths.iter().copied().fold(0.0, f64::max);
+            let least = rule.min_length_nm.map_or(0.0, |n| n as f64);
+            let skew = rule.max_skew_nm.map_or(f64::INFINITY, |n| n as f64);
+            let lower = least.max(longest - skew);
+            let mut order: Vec<usize> =
+                (0..members.len()).filter(|&i| lengths[i] < lower).collect();
+            // A bump on one half would part a pair.
+            let paired = |&i: &usize| pairs.iter().flatten().any(|&half| half == members[i]);
+            if order.iter().any(paired) {
+                continue;
+            }
+            order.sort_by(|&a, &b| lengths[a].total_cmp(&lengths[b]));
+            let before: Vec<Option<Copper>> =
+                members.iter().map(|&net| routes[net].clone()).collect();
+            let known = changed.len();
+            let mut longer = Vec::new();
+            for member in order {
+                let net = members[member];
+                // The others are at least this long in the end, and this one may be longer by the allowed difference.
+                let others = (0..members.len())
+                    .filter(|&other| other != member)
+                    .map(|other| lengths[other].max(lower))
+                    .fold(f64::INFINITY, f64::min);
+                let limits = [lower, limit[net].min(others + skew)];
+                let first = changed.iter().find(|(other, ..)| *other == net);
+                let first = first.map(|(_, copper, _)| copper).or(routes[net].as_ref());
+                let first = first.expect("a measured route").clone();
+                let Some(tracks) = lengthen(request, routes, net, &first, limits) else {
+                    break;
+                };
+                if changed.iter().all(|(other, ..)| *other != net) {
+                    changed.push((net, first, lengths[member]));
+                }
+                longer.push(net);
+                routes[net]
+                    .as_mut()
+                    .expect("a measured route")
+                    .set_tracks(tracks);
+                lengths[member] = measure(routes, unresolved, net).unwrap_or_default();
+            }
+            if failure(rule, &lengths).is_none() {
+                for group in longer.into_iter().flat_map(|net| &groups_of[net]) {
+                    waiting[*group] |= *group != index;
+                }
+            } else {
+                changed.truncate(known);
+                for (&net, copper) in members.iter().zip(before) {
+                    routes[net] = copper;
+                }
             }
         }
     }
+    let mut tuned: Vec<LengthTuning> = changed
+        .into_iter()
+        .map(|(net, _, before_nm)| LengthTuning {
+            net: request.nets[net].name.clone(),
+            before_nm,
+            after_nm: measure(routes, unresolved, net).unwrap_or_default(),
+        })
+        .collect();
 
     let mut results: Vec<LengthMatchResult> = Vec::new();
     for (rule, members) in request.length_matches.iter().zip(&groups) {
@@ -249,12 +289,11 @@ fn lengthen(
     request: &Request,
     routes: &[Option<Copper>],
     index: usize,
+    copper: &Copper,
     limits: [f64; 2],
 ) -> Option<Vec<Track>> {
     let net = &request.nets[index];
-    let mut tracks = routes[index].as_ref()?.tracks.clone();
-    let fixed = path_length(request, net, routes[index].as_ref()?)?
-        - tracks.iter().map(length).sum::<f64>()
+    let fixed = path_length(request, net, copper)? - copper.tracks.iter().map(length).sum::<f64>()
         + net.length_offset_nm as f64;
     let [lower, upper] = limits.map(|limit| limit - fixed);
     let mut geometry = Geometry::new(request);
@@ -263,23 +302,21 @@ fn lengthen(
         .enumerate()
         .filter(|(other, _)| *other != index);
     add_accepted(request, &mut geometry, others);
-    for _ in 0..MAX_BUMPS {
-        let now: f64 = tracks.iter().map(length).sum();
-        if now + TOLERANCE_NM >= lower {
-            return Some(tracks);
+    // Steps on a diagonal track are finer. They come first when the other order goes past the limit.
+    [false, true].into_iter().find_map(|diagonal_first| {
+        let mut tracks = copper.tracks.clone();
+        for _ in 0..=MAX_BUMPS {
+            let now: f64 = tracks.iter().map(length).sum();
+            if now + TOLERANCE_NM >= lower {
+                return Some(tracks);
+            }
+            let room = [lower - now, upper - now];
+            if !bump(request, &geometry, net, &mut tracks, room, diagonal_first) {
+                return None;
+            }
         }
-        if !bump(
-            request,
-            &geometry,
-            net,
-            &mut tracks,
-            lower - now,
-            upper - now,
-        ) {
-            return None;
-        }
-    }
-    None
+        None
+    })
 }
 
 /// Adds the one bump that brings the most of the missing length, and not more than there is room for.
@@ -288,13 +325,17 @@ fn bump(
     geometry: &Geometry<'_>,
     net: &Net,
     tracks: &mut Vec<Track>,
-    missing: f64,
-    headroom: f64,
+    [missing, headroom]: [f64; 2],
+    diagonal_first: bool,
 ) -> bool {
     let [x, y] = request.track_pitch();
     let step = lcm(x, y);
     let mut order: Vec<usize> = (0..tracks.len()).collect();
     order.sort_by(|&a, &b| length(&tracks[b]).total_cmp(&length(&tracks[a])));
+    if diagonal_first {
+        let straight = |track: &Track| (0..2).any(|axis| track.start[axis] == track.end[axis]);
+        order.sort_by_key(|&index| straight(&tracks[index]));
+    }
     order.truncate(MAX_TRACKS);
     // What one step of height adds, on a straight and on a diagonal track.
     let gains = [2.0 * (SQRT_2 - 1.0), 2.0 - SQRT_2].map(|gain| gain * step as f64);
@@ -387,6 +428,7 @@ fn bumped(
             let path = [out, high, down, back];
             let clear = path.windows(2).all(|ends| {
                 geometry.track_clear(net, layer, ends[0], ends[1])
+                    && clear_of_own_copper(request, net, &track.layer, [ends[0], ends[1]])
                     && tracks.iter().enumerate().all(|(other, track)| {
                         other == index
                             || distance_squared(ends[0], ends[1], track.start, track.end)
@@ -399,6 +441,42 @@ fn bumped(
         }
     }
     None
+}
+
+/// Whether a part of a bump keeps the clearance to the pads and the other existing copper of its own net. On a pad it
+/// adds no length, and beside one it makes a branch.
+pub(super) fn clear_of_own_copper(
+    request: &Request,
+    net: &Net,
+    layer: &str,
+    [a, b]: [Point; 2],
+) -> bool {
+    let space = net.width_nm as f64 / 2.0 + net.clearance_nm as f64;
+    let copper = request
+        .obstacles
+        .iter()
+        .filter(|item| item.net == net.name && item.layer == layer && !item.zone);
+    let clear = |distance_squared: f64, radius: f64| distance_squared >= (space + radius).powi(2);
+    copper.into_iter().all(|item| match &item.straight_track {
+        Some(track) => clear(
+            distance_squared(a, b, track.start, track.end),
+            track.width_nm as f64 / 2.0,
+        ),
+        None => {
+            !covers(&item.polygon, a)
+                && !covers(&item.polygon, b)
+                && edges(&item.polygon).all(|(c, d)| clear(distance_squared(a, b, c, d), 0.0))
+        }
+    }) && request
+        .drills
+        .iter()
+        .filter(|drill| drill.reusable && drill.net == net.name)
+        .all(|drill| {
+            clear(
+                distance_squared(a, b, drill.at, drill.at),
+                drill.diameter_nm as f64 / 2.0,
+            )
+        })
 }
 
 fn lcm(a: i64, b: i64) -> i64 {
