@@ -1,6 +1,5 @@
 //! Plans for odd and large boards (`specs/BOARD.md`).
 #![cfg(feature = "board")]
-#![allow(clippy::wildcard_imports)]
 
 use std::time::{Duration, Instant};
 

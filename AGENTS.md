@@ -16,6 +16,8 @@
 
 - The library knows no design tool. Reading and writing a tool's files or its live board belongs in the
   repository of that tool.
+- Follow the [code quality rules](https://github.com/FlamboyantEngineer/pcb-viewer-rust/blob/dev/docs/code-quality.md): finished work, comments that give reasons, no hidden
+  failures, no copied blocks. Run `python3 scripts/check-slop.py` before every commit; CI runs it too.
 - A change of behaviour updates its requirement in [specs/](specs/README.md) in the same pull request.
 - The same request must give the same reply. Do not iterate over a hash map where the order can reach the
   result.

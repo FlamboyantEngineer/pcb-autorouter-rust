@@ -421,6 +421,7 @@ impl Gpu {
         let slice = buffer.slice(..);
         let (send, recv) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
+            // The receiver is gone when the wait timed out.
             let _ = send.send(result);
         });
         let started = Instant::now();

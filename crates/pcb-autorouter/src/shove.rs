@@ -941,7 +941,10 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    #[allow(clippy::needless_pass_by_value)] // JSON values go into the request
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "JSON values go into the request"
+    )]
     fn scope(items: Vec<Value>, obstacles: Vec<Value>, drills: Vec<Value>) -> Request {
         let request = serde_json::from_value(json!({
             "version": 1,

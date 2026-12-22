@@ -616,7 +616,10 @@ impl Access {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // the board, the pad and where it stands
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the board, the pad and where it stands"
+)]
 fn package_sites(
     request: &Request,
     geometry: &Geometry<'_>,

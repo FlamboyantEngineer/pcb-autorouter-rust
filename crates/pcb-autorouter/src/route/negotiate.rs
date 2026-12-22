@@ -552,7 +552,10 @@ fn search_apart(
 
 /// What it costs to enter each node and whether it is taken, and the same for placing a via there: for the copper of the other nets and what was
 /// learnt in earlier rounds.
-#[allow(clippy::too_many_arguments)] // the net, its window and what is laid
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the net, its window and what is laid"
+)]
 fn prices(
     field: &Field<'_>,
     task: &Task<'_>,
