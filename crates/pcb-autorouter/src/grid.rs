@@ -76,8 +76,246 @@ impl Grid {
         geometry: &Geometry<'_>,
         net: &Net,
     ) -> Option<Self> {
-        Self::prepare::<false>(board, window, pitch, layers, geometry, net, None)
+        Self::prepare::<false>(board, window, pitch, layers, geometry, net, None, MAX_NODES)
             .map(|(grid, _)| grid)
+    }
+
+    /// [`build`](Self::build) with another limit for the number of nodes.
+    pub(crate) fn build_large(
+        board: Bounds,
+        window: Bounds,
+        pitch: i64,
+        layers: &[usize],
+        geometry: &Geometry<'_>,
+        net: &Net,
+        limit: usize,
+    ) -> Option<Self> {
+        Self::prepare::<false>(board, window, pitch, layers, geometry, net, None, limit)
+            .map(|(grid, _)| grid)
+    }
+
+    /// A part of `whole`, a grid of the board for a net that owns no copper. Only what touches `own` is checked
+    /// again: the places with copper of this net, with the distance that other nets keep from it.
+    pub(crate) fn cut(
+        whole: &Self,
+        window: Bounds,
+        layers: &[usize],
+        geometry: &Geometry<'_>,
+        net: &Net,
+        own: &[Bounds],
+        limit: usize,
+    ) -> Option<Self> {
+        let pitch = whole.pitch;
+        let (origin, width, height) = grid_extent(whole.extent(), window, pitch, whole.origin)?;
+        let cells = width.checked_mul(height)?.checked_mul(layers.len())?;
+        if cells > limit {
+            return None;
+        }
+        let mut grid = Self {
+            width,
+            height,
+            layers: layers.to_vec(),
+            edges: Vec::with_capacity(cells),
+            entry_costs: Vec::new(),
+            via_costs: Vec::new(),
+            origin,
+            pitch,
+            static_key: None,
+        };
+        let [left, top] = [0, 1].map(|axis| ((origin[axis] - whole.origin[axis]) / pitch) as usize);
+        // Steps out of the window.
+        let toward = |wanted: fn((i32, i32)) -> bool| {
+            let bits = DIRECTIONS.iter().enumerate();
+            bits.filter(|(_, step)| wanted(**step))
+                .fold(0_u32, |mask, (bit, _)| mask | 1 << bit)
+        };
+        let (west, east) = (toward(|(x, _)| x < 0), toward(|(x, _)| x > 0));
+        let (north, south) = (toward(|(_, y)| y < 0), toward(|(_, y)| y > 0));
+        let vias = if layers.len() > 1 {
+            u32::MAX
+        } else {
+            !(VIA_OUT | VIA_IN)
+        };
+        for layer in layers {
+            let source = whole.layers.iter().position(|own| own == layer)?;
+            for y in 0..height {
+                let from = whole.node(left, top + y, source);
+                let row = grid.edges.len();
+                grid.edges
+                    .extend_from_slice(&whole.edges[from..from + width]);
+                let mut out = !vias;
+                if y == 0 {
+                    out |= north;
+                }
+                if y + 1 == height {
+                    out |= south;
+                }
+                if out != 0 {
+                    grid.edges[row..].iter_mut().for_each(|edge| *edge &= !out);
+                }
+                grid.edges[row] &= !west;
+                grid.edges[row + width - 1] &= !east;
+            }
+        }
+        let extent = grid.extent();
+        let board_clear = geometry.board_window_clear(net, extent, layers.len() > 1);
+        let mut seen = vec![false; grid.plane()];
+        for place in own.iter().filter(|place| place.intersects(extent)) {
+            let place = place.grow(pitch);
+            let steps = |axis: usize, count: usize| {
+                let step = |at: i64| (at - origin[axis]).div_euclid(pitch);
+                let last = step(place.max[axis]).min(count as i64 - 1);
+                step(place.min[axis]).max(0)..=last
+            };
+            for y in steps(1, height) {
+                for x in steps(0, width) {
+                    let (x, y) = (x as usize, y as usize);
+                    if !std::mem::replace(&mut seen[y * width + x], true) {
+                        grid.check(x, y, geometry, net, board_clear);
+                    }
+                }
+            }
+        }
+        Some(grid)
+    }
+
+    /// Finds out again where one can go from a node, and by a via.
+    fn check(&mut self, x: usize, y: usize, geometry: &Geometry<'_>, net: &Net, board_clear: bool) {
+        let at = self.point_xy(x, y);
+        let can_via = self.layers.len() > 1
+            && geometry.routing_via_at(net, at)
+            && geometry.grid_via_clear(net, at, board_clear);
+        for local in 0..self.layers.len() {
+            let from = self.node(x, y, local);
+            self.edges[from] &= !(VIA_OUT | VIA_IN);
+            if can_via {
+                self.edges[from] |= VIA_OUT | VIA_IN;
+            }
+            for (direction, &(dx, dy)) in DIRECTIONS[..4].iter().enumerate() {
+                let (next_x, next_y) = (x as i64 + i64::from(dx), y as i64 + i64::from(dy));
+                let Some(to) = self.node_if_in_grid(next_x, next_y, local) else {
+                    continue;
+                };
+                let next = self.point_xy(next_x as usize, next_y as usize);
+                let bits = [(from, direction), (to, (direction + 4) % 8)];
+                let clear =
+                    geometry.grid_track_clear(net, self.layers[local], at, next, board_clear);
+                for (node, bit) in bits {
+                    self.edges[node] &= !(1 << bit);
+                    self.edges[node] |= u32::from(clear) << bit;
+                }
+            }
+        }
+    }
+
+    /// Adds the rows of a grid that begins `first` rows below this one.
+    pub(crate) fn add_rows(&mut self, rows: &Self, first: usize) {
+        for layer in 0..self.layers.len() {
+            let from = rows.node(0, 0, layer);
+            let to = self.node(0, first, layer);
+            for (own, more) in self.edges[to..to + rows.plane()]
+                .iter_mut()
+                .zip(&rows.edges[from..from + rows.plane()])
+            {
+                *own |= more;
+            }
+        }
+    }
+
+    /// A grid of this size without any way through.
+    pub(crate) fn closed(
+        board: Bounds,
+        pitch: i64,
+        layers: &[usize],
+        grid_origin: Point,
+        limit: usize,
+    ) -> Option<Self> {
+        let (origin, width, height) = grid_extent(board, board, pitch, grid_origin)?;
+        let cells = width.checked_mul(height)?.checked_mul(layers.len())?;
+        (cells <= limit).then(|| Self {
+            width,
+            height,
+            layers: layers.to_vec(),
+            edges: vec![0; cells],
+            entry_costs: Vec::new(),
+            via_costs: Vec::new(),
+            origin,
+            pitch,
+            static_key: None,
+        })
+    }
+
+    /// The same grid with more to pay on entering a node and on placing a via.
+    pub(crate) fn priced(&self, entry: &[u32], vias: &[u32]) -> Self {
+        let sum = |own: &[u32], more: &[u32]| {
+            let own = own.iter().copied().chain(std::iter::repeat(0));
+            more.iter().zip(own).map(|(more, own)| more + own).collect()
+        };
+        Self {
+            width: self.width,
+            height: self.height,
+            layers: self.layers.clone(),
+            edges: self.edges.clone(),
+            entry_costs: sum(&self.entry_costs, entry),
+            via_costs: sum(&self.via_costs, vias),
+            origin: self.origin,
+            pitch: self.pitch,
+            static_key: None,
+        }
+    }
+
+    pub(crate) fn extent(&self) -> Bounds {
+        Bounds::between(self.origin, self.point_xy(self.width - 1, self.height - 1))
+    }
+
+    /// Calls `visit` for the nodes of a plane that are nearer than `reach` to a line.
+    pub(crate) fn visit_near(&self, a: Point, b: Point, reach: i64, mut visit: impl FnMut(usize)) {
+        let (low, high) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+        let clamp = |value: i64, count: usize| value.clamp(0, count as i64);
+        let first = clamp(
+            (low[1] - reach - self.origin[1]).div_euclid(self.pitch),
+            self.height,
+        );
+        let last = clamp(
+            (high[1] + reach - self.origin[1]).div_euclid(self.pitch) + 1,
+            self.height,
+        );
+        let squared = (reach as f64).powi(2);
+        let [dx, dy] = [(high[0] - low[0]) as f64, (high[1] - low[1]) as f64];
+        for y in first..last {
+            let at = self.origin[1] + y * self.pitch;
+            // The part of the line that is near enough to this row.
+            let (from, to) = if dy == 0.0 {
+                (low[0], high[0])
+            } else {
+                let x = |y: i64| {
+                    let part = ((y - low[1]) as f64 / dy).clamp(0.0, 1.0);
+                    low[0] + (dx * part).round() as i64
+                };
+                (x(at - reach), x(at + reach))
+            };
+            let start = clamp(
+                (from.min(to) - reach - self.origin[0]).div_euclid(self.pitch),
+                self.width,
+            );
+            let end = clamp(
+                (from.max(to) + reach - self.origin[0]).div_euclid(self.pitch) + 1,
+                self.width,
+            );
+            for x in start..end {
+                let [px, py] = self.point_xy(x as usize, y as usize);
+                let [ux, uy] = [(px - low[0]) as f64, (py - low[1]) as f64];
+                let length = dx * dx + dy * dy;
+                let part = if length == 0.0 {
+                    0.0
+                } else {
+                    ((ux * dx + uy * dy) / length).clamp(0.0, 1.0)
+                };
+                if (ux - part * dx).powi(2) + (uy - part * dy).powi(2) < squared {
+                    visit(self.node(x as usize, y as usize, 0));
+                }
+            }
+        }
     }
 
     /// Reuse edges from a grid built for the same net on the same unchanged
@@ -92,9 +330,12 @@ impl Grid {
         net: &Net,
         previous: Option<&Self>,
     ) -> Option<(Self, GridReuse)> {
-        Self::prepare::<true>(board, window, pitch, layers, geometry, net, previous)
+        Self::prepare::<true>(
+            board, window, pitch, layers, geometry, net, previous, MAX_NODES,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)] // the window, the rules and the grid to reuse
     fn prepare<const REUSE: bool>(
         board: Bounds,
         window: Bounds,
@@ -103,10 +344,11 @@ impl Grid {
         geometry: &Geometry<'_>,
         net: &Net,
         previous: Option<&Self>,
+        limit: usize,
     ) -> Option<(Self, GridReuse)> {
         let (origin, width, height) = grid_extent(board, window, pitch, geometry.grid_origin())?;
         let cells = width.checked_mul(height)?.checked_mul(layers.len())?;
-        if cells > MAX_NODES {
+        if cells > limit {
             return None;
         }
         let static_key = REUSE.then(|| StaticGridKey {

@@ -56,7 +56,7 @@ impl From<&ecad_edit::Rules> for BoardOptions {
 /// ```
 #[derive(Default)]
 pub struct Autoroute {
-    /// How to route.
+    /// How to route. `movable` is not used: the changes only add copper.
     pub options: BoardOptions,
     /// Why [`again`](Self::again) gave no changes, when the router failed.
     pub errors: Vec<Error>,
@@ -100,7 +100,12 @@ impl Autoroute {
     }
 
     fn with(&mut self, on: &Snapshot, options: &BoardOptions) -> Result<Vec<Change>, Error> {
-        let plan = Plan::new(&on.board, options)?;
+        // The changes only add copper, so nothing on the board may move for it.
+        let options = BoardOptions {
+            movable: None,
+            ..options.clone()
+        };
+        let plan = Plan::new(&on.board, &options)?;
         let reply = self.router.route(&plan.request)?;
         let (tracks, vias) = plan.copper(&on.board, &reply);
         Ok(copper(&on.board, &tracks, &vias))
@@ -166,7 +171,7 @@ mod tests {
         Snapshot::new(board, BoardIds::default(), ecad_edit::Rules::default())
     }
 
-    /// AR-BRD-19, AR-BRD-20
+    /// AR-BRD-25, AR-BRD-26
     #[test]
     fn only_what_no_longer_fits_is_routed_again() {
         let start = board();

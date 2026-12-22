@@ -132,6 +132,8 @@ pub struct BoardOptions {
     pub backend: Backend,
     /// How many times the job may take up its own copper. At most 64.
     pub max_ripups: usize,
+    /// Lay the nets at once and let them give way to each other, before what is left is tried one by one.
+    pub negotiate: bool,
     /// Look for simpler routes afterwards.
     pub optimize: bool,
     /// Keep fast nets on layers beside a ground plane, when the board has one. All tracks of a net use the same
@@ -166,6 +168,7 @@ impl Default for BoardOptions {
             ignore_length_rules: false,
             backend: Backend::Auto,
             max_ripups: 3,
+            negotiate: true,
             optimize: true,
             fast_beside_ground: true,
             pours: PourRules::default(),
@@ -300,6 +303,7 @@ impl<'a> Planner<'a> {
         request.min_hole_to_hole_nm = options.hole_to_hole;
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
+        request.negotiate = options.negotiate;
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for net in &board.nets {
             *counts.entry(&net.name).or_default() += 1;

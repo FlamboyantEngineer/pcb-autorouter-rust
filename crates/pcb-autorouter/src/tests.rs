@@ -2502,3 +2502,101 @@ fn length_limits_are_checked() {
         assert!(crate::validate::validate(&request).is_err());
     }
 }
+
+/// A wall with two gaps on one layer. Both nets are shortest through the lower one, and only the upper net can take
+/// the other.
+fn two_gaps() -> Value {
+    let mut input = fixture();
+    input["routing_layers"] = json!(["F.Cu"]);
+    let wall = |min: [i64; 2], max: [i64; 2]| {
+        json!({"layer": "F.Cu", "polygon":
+            [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]]})
+    };
+    input["obstacles"] = json!([
+        wall([4_300_000, 0], [4_700_000, 2_600_000]),
+        wall([4_300_000, 3_400_000], [4_700_000, 6_600_000]),
+        wall([4_300_000, 7_400_000], [4_700_000, 9_000_000]),
+        wall([0, 3_800_000], [1_500_000, 4_200_000]),
+    ]);
+    let across = |name, y| {
+        net(
+            name,
+            "other",
+            terminal(2_000_000, y, "F.Cu"),
+            terminal(7_000_000, y, "F.Cu"),
+        )
+    };
+    input["nets"] = json!([across("a upper", 4_000_000), across("lower", 2_000_000)]);
+    input
+}
+
+#[test]
+fn nets_that_negotiate_give_way_to_one_with_no_other_way() {
+    let alone = run(two_gaps());
+    assert_eq!(alone.unresolved.len(), 1);
+    assert!(alone.metrics.negotiation.is_none());
+
+    let mut input = two_gaps();
+    input["negotiate"] = json!(true);
+    let reply = run(input.clone());
+    assert_eq!(reply.unresolved, []);
+    let counts = reply.metrics.negotiation.clone().unwrap();
+    assert_eq!((counts.nets, counts.routed, counts.crossings), (2, 2, 0));
+    assert!(counts.rounds > 1);
+    let again = run(input);
+    assert_eq!((again.tracks, again.vias), (reply.tracks, reply.vias));
+}
+
+#[test]
+fn a_net_that_finds_no_way_among_the_others_is_left_out() {
+    let mut input = two_gaps();
+    input["negotiate"] = json!(true);
+    // Without the upper gap one net has to stay open.
+    let obstacles = input["obstacles"].as_array_mut().unwrap();
+    obstacles.push(json!({"layer": "F.Cu", "polygon": [
+        [4_300_000, 6_600_000], [4_700_000, 6_600_000], [4_700_000, 7_400_000], [4_300_000, 7_400_000]
+    ]}));
+    let reply = run(input);
+    assert_eq!(reply.unresolved.len(), 1);
+    assert_eq!(reply.metrics.negotiation.unwrap().routed, 1);
+}
+
+#[test]
+fn a_part_of_the_grid_of_the_board_is_the_same_as_one_made_for_its_window() {
+    use crate::geometry::{Bounds, Geometry};
+    use crate::grid::Grid;
+
+    let mut input = two_gaps();
+    input["obstacles"].as_array_mut().unwrap().push(
+        json!({"layer": "F.Cu", "net": "lower", "polygon": [
+            [6_600_000, 1_600_000], [7_400_000, 1_600_000], [7_400_000, 2_400_000], [6_600_000, 2_400_000]
+        ]}),
+    );
+    let request: Request = serde_json::from_value(input).unwrap();
+    let geometry = Geometry::new(&request);
+    let board = Bounds {
+        min: [0, 0],
+        max: [9_000_000, 9_000_000],
+    };
+    let window = Bounds {
+        min: [3_000_000, 500_000],
+        max: [8_500_000, 5_000_000],
+    };
+    let net = &request.nets[1];
+    let nobody = crate::protocol::Net {
+        name: "\0".to_owned(),
+        ..net.clone()
+    };
+    let (pitch, layers) = (request.grid_nm, [0]);
+    let whole = Grid::build(board, board, pitch, &layers, &geometry, &nobody).unwrap();
+    let own = [Bounds {
+        min: [6_600_000, 1_600_000],
+        max: [7_400_000, 2_400_000],
+    }
+    .grow(net.width_nm + net.clearance_nm)];
+    let part = Grid::cut(&whole, window, &layers, &geometry, net, &own, 1_000_000).unwrap();
+    let made = Grid::build(board, window, pitch, &layers, &geometry, net).unwrap();
+    assert_eq!(part.edges, made.edges);
+    let foreign = Grid::build(board, window, pitch, &layers, &geometry, &nobody).unwrap();
+    assert_ne!(part.edges, foreign.edges);
+}

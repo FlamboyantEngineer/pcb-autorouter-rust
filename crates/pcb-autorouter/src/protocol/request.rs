@@ -94,6 +94,10 @@ pub struct Request {
     /// Pairs of `nets` to route side by side.
     #[serde(default)]
     pub differential_pairs: Vec<DifferentialPair>,
+    /// Lay all nets but power, pairs and those with capacitors at once before the others are tried one by one. They
+    /// may cross at first, and give way to each other round by round. Not with a GPU.
+    #[serde(default)]
+    pub negotiate: bool,
     /// Nets with a length to keep, together or on their own.
     #[serde(default)]
     pub length_matches: Vec<LengthMatch>,
@@ -136,6 +140,7 @@ impl Request {
             netclass_order: HashMap::new(),
             protected_nets: HashSet::new(),
             differential_pairs: Vec::new(),
+            negotiate: false,
             length_matches: Vec::new(),
             max_ripups: default_ripups(),
             movement: None,

@@ -533,4 +533,24 @@ pub struct Metrics {
     pub selection_reason: &'static str,
     /// Time of the job.
     pub elapsed_ms: u128,
+    /// What [`Request::negotiate`](super::Request::negotiate) did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negotiation: Option<NegotiationMetrics>,
+}
+
+/// Counts of the rounds in which nets give way to each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NegotiationMetrics {
+    /// Nets that took part.
+    pub nets: usize,
+    /// Nets that got their route from it.
+    pub routed: usize,
+    /// Rounds.
+    pub rounds: usize,
+    /// Pairs of nets that still crossed at the end.
+    pub crossings: usize,
+    /// Search states that were expanded.
+    pub expanded: u64,
+    /// Time.
+    pub elapsed_us: u128,
 }

@@ -30,6 +30,17 @@
 - **AR-RT-10** A power net with more than two groups joins its nearest islands first, and goes on when one of
   them cannot be reached.
 
+## All nets at once
+
+- **AR-RT-17** With `negotiate`, all nets that are not power, not in a pair and have no capacitor pairs are laid
+  together before the first of them is tried alone. A net may cross another at a price. Each round, nets that cross are
+  laid again. The price of a crossing goes up by 35% per round, and places where nets crossed cost more from then on,
+  so a net with another way takes it and leaves the place to one that has none.
+- **AR-RT-18** It ends when no nets cross, after 40 rounds, or after 10 rounds without a better result. Then nets
+  are left out, the one with the most crossings first, until none cross. What remains is checked with exact distances
+  and laid. The nets left out are routed one by one like any other, and can take up what was laid.
+- **AR-RT-19** `Metrics::negotiation` counts nets, rounds and crossings. A single net and a job with a GPU skip all this.
+
 ## Supply pins and capacitors
 
 - **AR-RT-11** A pair is joined by a track on its own layer when the two pads are at most 12 mm apart. Then

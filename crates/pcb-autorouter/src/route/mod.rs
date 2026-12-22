@@ -40,6 +40,7 @@ mod circuit;
 mod corridor;
 mod differential;
 mod length;
+mod negotiate;
 mod planner;
 mod repair;
 
@@ -541,7 +542,34 @@ impl Job {
         let mut movement = None;
         let mut moves = Vec::new();
         let mut remaining = order.as_slice();
+        let mut negotiated = !request.negotiate || self.gpu.is_some();
         while let Some(&next) = remaining.first() {
+            if !negotiated && request.nets[next].pass != Pass::Power && pair_for_net[next].is_none()
+            {
+                negotiated = true;
+                let nets: Vec<usize> = remaining
+                    .iter()
+                    .copied()
+                    .filter(|&index| pair_for_net[index].is_none())
+                    .collect();
+                let geometry = accepted_geometry(request, &routes);
+                let (laid, metrics) =
+                    negotiate::negotiate(request, &geometry, bounds, &nets, &self.cancel);
+                drop(geometry);
+                self.metrics.negotiation = Some(metrics);
+                for (index, copper) in laid {
+                    routes[index] = Some(copper);
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+            }
+            if routes[next].is_some() && pair_for_net[next].is_none() {
+                remaining = &remaining[1..];
+                self.metrics.passes.record(request.nets[next].pass);
+                progress(&request.nets[next].name, request.nets[next].pass);
+                continue;
+            }
             if let Some(pair_index) = pair_for_net[next] {
                 remaining = &remaining[1..];
                 if pair_attempted[pair_index] {
@@ -2029,13 +2057,14 @@ fn new_drills_clear(request: &Request, vias: &[Via]) -> bool {
     })
 }
 
-fn accept_path<'a>(
+/// Adds the tracks and vias of a path. Nothing is added when they break a rule.
+fn emit_checked(
     request: &Request,
-    net: &'a Net,
+    net: &Net,
     grid: &Grid,
     path: Path,
     copper: &mut Copper,
-    geometry: &mut Geometry<'a>,
+    geometry: &Geometry<'_>,
 ) -> bool {
     let initial_tracks = copper.tracks.len();
     let initial_vias = copper.vias.len();
@@ -2066,6 +2095,23 @@ fn accept_path<'a>(
         copper.breakouts.truncate(initial_breakouts);
         return false;
     }
+    true
+}
+
+fn accept_path<'a>(
+    request: &Request,
+    net: &'a Net,
+    grid: &Grid,
+    path: Path,
+    copper: &mut Copper,
+    geometry: &mut Geometry<'a>,
+) -> bool {
+    let initial_tracks = copper.tracks.len();
+    let initial_vias = copper.vias.len();
+    if !emit_checked(request, net, grid, path, copper, geometry) {
+        return false;
+    }
+    let new_vias = &copper.vias[initial_vias..];
     for via in new_vias {
         geometry.add_drill(via.at, via.drill_nm, Some(&net.name));
     }
