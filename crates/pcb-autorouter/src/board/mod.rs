@@ -1,17 +1,21 @@
 //! From a board of `ecad-model` to a routing job, and from the reply back to tracks and vias.
 
+mod areas;
 #[cfg(feature = "edit")]
 mod edit;
 mod islands;
+mod lengths;
 mod packages;
+mod pours;
+mod select;
 mod shapes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ecad_model::board::{Board, DiffPair, LengthRule, LengthRuleKind, NetId, Track, Via, ViaMask};
+use ecad_model::board::{Board, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask};
 use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
-use ecad_model::length::{infer_diff_pairs, is_power_net};
+use ecad_model::length::infer_diff_pairs;
 use ecad_model::outline::board_regions;
 
 #[cfg(feature = "edit")]
@@ -23,7 +27,11 @@ use crate::protocol::{
     Backend, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point, Polygon,
     Reply, Request, StraightTrack, Terminal,
 };
+use areas::Area;
 use islands::Piece;
+pub use lengths::Impedance;
+pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
+pub use select::{NetKind, NetSelect};
 use shapes::point;
 
 const MAX_GROUPS: usize = 1024;
@@ -83,8 +91,8 @@ pub struct BoardOptions {
     pub net_rules: BTreeMap<String, Rules>,
     /// Net classes to route first within a pass, in this order.
     pub class_order: Vec<String>,
-    /// The nets to route. `None`: all.
-    pub nets: Option<Vec<NetId>>,
+    /// The nets to route. The copper of all others stays and is in the way.
+    pub nets: NetSelect,
     /// The pass of nets where the choice by name is wrong.
     pub passes: BTreeMap<NetId, Pass>,
     /// Layers for new tracks. `None`: all without a plane. An inner layer with a pour and no tracks is a plane.
@@ -104,7 +112,9 @@ pub struct BoardOptions {
     pub pairs: Pairs,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
-    /// Route nets with a length rule as well. The router does not look at the rule, except for pairs.
+    /// Tracks with a set impedance, by net name.
+    pub impedance: BTreeMap<String, Impedance>,
+    /// Do not look at the length rules of the board, except for pairs.
     pub ignore_length_rules: bool,
     /// Where the search runs.
     pub backend: Backend,
@@ -112,6 +122,11 @@ pub struct BoardOptions {
     pub max_ripups: usize,
     /// Look for simpler routes afterwards.
     pub optimize: bool,
+    /// Keep fast nets on layers beside a ground plane, when the board has one. All tracks of a net use the same
+    /// plane, so a via does not change it.
+    pub fast_beside_ground: bool,
+    /// How [`fill_pours`] fills pours.
+    pub pours: PourRules,
 }
 
 impl Default for BoardOptions {
@@ -122,7 +137,7 @@ impl Default for BoardOptions {
             class_rules: BTreeMap::new(),
             net_rules: BTreeMap::new(),
             class_order: Vec::new(),
-            nets: None,
+            nets: NetSelect::All,
             passes: BTreeMap::new(),
             routing_layers: None,
             grid: 100_000,
@@ -132,10 +147,13 @@ impl Default for BoardOptions {
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
             capacitors_first: true,
+            impedance: BTreeMap::new(),
             ignore_length_rules: false,
             backend: Backend::Auto,
             max_ripups: 3,
             optimize: true,
+            fast_beside_ground: true,
+            pours: PourRules::default(),
         }
     }
 }
@@ -232,6 +250,7 @@ struct Planner<'a> {
     /// Copper with a net.
     pieces: Vec<Piece>,
     skipped: BTreeMap<NetId, String>,
+    kinds: Vec<NetKind>,
 }
 
 impl<'a> Planner<'a> {
@@ -285,6 +304,7 @@ impl<'a> Planner<'a> {
             names,
             pieces: Vec::new(),
             skipped: BTreeMap::new(),
+            kinds: NetKind::all(board),
         };
         planner.request.routing_layers = planner.routing_layers();
         Ok(planner)
@@ -644,39 +664,51 @@ impl<'a> Planner<'a> {
         if let Some(&pass) = self.options.passes.get(&net) {
             return pass;
         }
-        let net = &self.board.nets[net];
-        let class = net
-            .class
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if is_power_net(&net.name, net.class.as_deref()) || packages::is_ground(&net.name) {
-            return Pass::Power;
+        match self.kinds[net] {
+            NetKind::Ground | NetKind::Supply => Pass::Power,
+            NetKind::Fast => Pass::Fast,
+            NetKind::Pair if select::is_fast(self.board, net) => Pass::Fast,
+            NetKind::Pair | NetKind::Signal => Pass::Other,
         }
-        let name = net
-            .name
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        let clock = name
-            .split('_')
-            .any(|word| matches!(word, "CLK" | "SCLK" | "SCK" | "MCLK"));
-        let fast = [
-            "fast",
-            "highspeed",
-            "high speed",
-            "high_speed",
-            "high-speed",
-            "clock",
-        ]
-        .iter()
-        .any(|word| class.contains(word));
-        if clock || fast {
-            Pass::Fast
-        } else {
-            Pass::Other
-        }
+    }
+
+    /// The board without its edge.
+    fn inside(&self) -> Area {
+        let request = &self.request;
+        let cutouts = Area::union(request.cutouts.iter().map(Vec::as_slice));
+        Area::union([request.outline.as_slice()])
+            .minus(&cutouts)
+            .grow(-request.edge_clearance_nm)
+    }
+
+    /// The layers for fast nets: for each ground plane, those beside it.
+    fn beside_ground(&self) -> Vec<Vec<String>> {
+        let ground = |layer: Layer| {
+            let mut nets = self
+                .board
+                .zones
+                .iter()
+                .filter(|zone| zone.layer == layer && is_pour(zone))
+                .map(|zone| zone.net);
+            let first = nets.next().flatten();
+            first.is_some_and(|net| self.kinds[net] == NetKind::Ground)
+                && nets.all(|net| net == first)
+        };
+        let routing = |layer: usize| {
+            let name = self.request.layers.get(layer)?;
+            self.request
+                .routing_layers
+                .contains(name)
+                .then(|| name.clone())
+        };
+        (0..self.layers.len())
+            .filter(|&index| routing(index).is_none() && ground(self.layers[index]))
+            .map(|index| {
+                let above = index.checked_sub(1).and_then(routing);
+                above.into_iter().chain(routing(index + 1)).collect()
+            })
+            .filter(|layers: &Vec<String>| !layers.is_empty())
+            .collect()
     }
 
     fn rules(&self, net: NetId) -> Rules {
@@ -709,12 +741,22 @@ impl<'a> Planner<'a> {
         self.drawings();
         self.nets();
         self.pairs();
+        self.impedances();
         self.length_rules();
         self.pours();
         self.capacitors();
         let skipped = &self.skipped;
         let names = &self.names;
         let out: BTreeSet<&str> = skipped.keys().filter_map(|&net| names[net]).collect();
+        self.request
+            .differential_pairs
+            .retain(|pair| !out.contains(pair.positive_net.as_str()));
+        self.request
+            .protected_nets
+            .retain(|net| !out.contains(net.as_str()));
+        self.request
+            .length_matches
+            .retain(|group| !group.nets.iter().any(|net| out.contains(net.as_str())));
         self.request
             .nets
             .retain(|net| !out.contains(net.name.as_str()));
@@ -732,12 +774,14 @@ impl<'a> Planner<'a> {
     fn nets(&mut self) {
         let fanouts = packages::fanouts(self.board);
         let islands = islands::islands(&self.pieces);
+        let chosen: BTreeSet<NetId> = self.options.nets.nets(self.board).into_iter().collect();
+        let beside_ground = if self.options.fast_beside_ground {
+            self.beside_ground()
+        } else {
+            Vec::new()
+        };
         for (id, net) in self.board.nets.iter().enumerate() {
-            let wanted = self
-                .options
-                .nets
-                .as_ref()
-                .is_none_or(|nets| nets.contains(&id));
+            let wanted = chosen.contains(&id);
             if wanted
                 && self.names[id].is_none()
                 && self
@@ -808,9 +852,27 @@ impl<'a> Planner<'a> {
                 .position(|name| Some(name.as_str()) == class)
                 .unwrap_or(self.options.class_order.len());
             self.request.netclass_order.insert(net.name.clone(), order);
+            let pass = self.pass(id);
+            // The plane that the most islands can be reached beside.
+            let reached = |layers: &Vec<String>| {
+                let within = |terminal: &Terminal| {
+                    terminal.layers.iter().any(|layer| layers.contains(layer))
+                };
+                groups
+                    .iter()
+                    .filter(|group| group.iter().any(within))
+                    .count()
+            };
+            let allowed_layers = beside_ground
+                .iter()
+                .filter(|_| pass == Pass::Fast)
+                .rev()
+                .max_by_key(|layers| (reached(layers), layers.len()))
+                .cloned();
             self.request.nets.push(Net {
                 name: net.name.clone(),
-                pass: self.pass(id),
+                pass,
+                allowed_layers,
                 width_nm: rules.width,
                 clearance_nm: rules.clearance,
                 via_diameter_nm: rules.via_diameter,
@@ -944,30 +1006,6 @@ impl<'a> Planner<'a> {
         self.request.differential_pairs.push(request);
     }
 
-    fn length_rules(&mut self) {
-        if self.options.ignore_length_rules {
-            return;
-        }
-        let paired: BTreeSet<String> = self
-            .request
-            .differential_pairs
-            .iter()
-            .flat_map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
-            .collect();
-        for rule in self
-            .board
-            .length_rules
-            .iter()
-            .filter(|rule| rule.enabled && bounds_length(rule))
-        {
-            for &net in &rule.nets {
-                if !paired.contains(self.name(Some(net))) {
-                    self.skip(net, &format!("The rule {} limits its length", rule.name));
-                }
-            }
-        }
-    }
-
     /// Lets nets join their pours with a via.
     fn pours(&mut self) {
         let islands = islands::islands(&self.pieces);
@@ -1084,14 +1122,6 @@ impl<'a> Planner<'a> {
 
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.into_iter().chain(b).min()
-}
-
-fn bounds_length(rule: &LengthRule) -> bool {
-    match rule.kind {
-        LengthRuleKind::Length => rule.min.is_some() || rule.target.is_some() || rule.max.is_some(),
-        LengthRuleKind::Matched | LengthRuleKind::Delay => true,
-        LengthRuleKind::Skew => rule.nets.len() > 1,
-    }
 }
 
 /// Whether a zone is a pour that gives way to new tracks. A fixed area of copper is stored as a zone

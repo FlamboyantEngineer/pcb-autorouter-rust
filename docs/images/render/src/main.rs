@@ -11,7 +11,7 @@ use std::path::Path;
 use ecad_model::board::Board;
 use ecad_model::layer::Layer;
 use ecad_raster::{CaptureRequest, FrameSpec, ImageSpec, capture};
-use pcb_autorouter::board::Plan;
+use pcb_autorouter::board::{Plan, Pour, add_pours, fill_pours};
 use pcb_autorouter::route;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -20,7 +20,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("usage: render-docs-images <output folder>")?;
     let out = Path::new(&out);
     let mut board = demo::board();
-    draw(&board, &[], &out.join("open.png"))?;
+    let outer = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER];
+    draw(&board, &outer, &[], &out.join("open.png"))?;
 
     let plan = Plan::new(&board, &demo::options())?;
     let reply = route(&plan.request)?;
@@ -29,12 +30,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     plan.apply(&mut board, &reply);
     println!("{} tracks, {} vias", board.tracks.len(), board.vias.len());
-    draw(&board, &[], &out.join("routed.png"))?;
-    draw(&board, &["+3V3"], &out.join("supply.png"))
+    draw(&board, &outer, &[], &out.join("routed.png"))?;
+    draw(&board, &outer, &["+3V3"], &out.join("supply.png"))?;
+
+    let ground = board.nets.iter().position(|net| net.name == "GND");
+    let pour = Pour::plane(Layer::TOP_COPPER, ground.ok_or("no ground")?);
+    add_pours(&mut board, &[pour], &demo::options())?;
+    fill_pours(&mut board, &demo::options())?;
+    draw(&board, &outer[..1], &[], &out.join("poured.png"))
 }
 
-/// The outer copper layers, with some nets in full colour.
-fn draw(board: &Board, nets: &[&str], file: &Path) -> Result<(), Box<dyn Error>> {
+/// Copper layers, with some nets in full colour.
+fn draw(board: &Board, layers: &[Layer], nets: &[&str], file: &Path) -> Result<(), Box<dyn Error>> {
     let nets = (0..board.nets.len())
         .filter(|&i| nets.contains(&board.nets[i].name.as_str()))
         .collect();
@@ -46,11 +53,7 @@ fn draw(board: &Board, nets: &[&str], file: &Path) -> Result<(), Box<dyn Error>>
             ..FrameSpec::default()
         },
         images: vec![ImageSpec {
-            layers: Some(vec![
-                Layer::TOP_COPPER,
-                Layer::BOTTOM_COPPER,
-                Layer::BoardOutline,
-            ]),
+            layers: Some([layers, &[Layer::BoardOutline]].concat()),
             nets,
             ..ImageSpec::default()
         }],

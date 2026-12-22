@@ -2370,3 +2370,135 @@ fn quality_routes_replace_the_copper_of_their_net_only() {
     assert_eq!(reply.tracks, [track("B", 2), track("A", 3)]);
     assert_eq!(reply.quality_routes, []);
 }
+
+fn bus_fixture() -> Value {
+    let mut input = fixture();
+    input["routing_layers"] = json!(["F.Cu"]);
+    let row = |name, y, end| {
+        net(
+            name,
+            "fast",
+            terminal(1_000_000, y, "F.Cu"),
+            terminal(end, y, "F.Cu"),
+        )
+    };
+    input["nets"] = json!([
+        row("D0", 3_000_000, 8_000_000),
+        row("D1", 6_000_000, 6_500_000)
+    ]);
+    input["length_matches"] = json!([{"nets": ["D0", "D1"], "max_skew_nm": 100_000}]);
+    input
+}
+
+#[test]
+fn a_short_net_of_a_group_gets_a_bump() {
+    let mut input = bus_fixture();
+    input["optimize"] = json!(true);
+    let reply = run(input);
+    assert_eq!(reply.unresolved, []);
+    let result = &reply.length_matches[0];
+    assert_eq!((result.status, result.reason), ("matched", None));
+    assert!(result.skew_nm.unwrap() <= 100_000.0);
+    assert_eq!(result.lengths_nm[0], Some(7_000_000.0));
+    assert_eq!(reply.length_tuning.len(), 1);
+    let change = &reply.length_tuning[0];
+    assert_eq!((change.net.as_str(), change.before_nm), ("D1", 5_500_000.0));
+    let sum: f64 = reply
+        .tracks
+        .iter()
+        .filter(|track| track.net == "D1")
+        .map(|track| {
+            (0..2)
+                .map(|i| (track.end[i] - track.start[i]) as f64)
+                .fold(0.0, f64::hypot)
+        })
+        .sum();
+    assert!((sum - change.after_nm).abs() < 1.0);
+    assert_eq!(reply.quality_routes, []);
+}
+
+#[test]
+fn a_bump_goes_to_the_side_with_room() {
+    for (low, high) in [(6_300_000, 8_700_000), (3_300_000, 5_700_000)] {
+        let mut input = bus_fixture();
+        input["obstacles"] = json!([{"layer": "F.Cu", "polygon":
+            [[500_000, low], [8_500_000, low], [8_500_000, high], [500_000, high]]}]);
+        let reply = run(input);
+        assert_eq!(reply.unresolved, []);
+        let above = reply
+            .tracks
+            .iter()
+            .filter(|track| track.net == "D1")
+            .any(|track| track.start[1] > 6_000_000);
+        assert_eq!(above, low < 6_000_000);
+    }
+}
+
+#[test]
+fn a_bump_works_on_a_diagonal_track() {
+    let mut input = bus_fixture();
+    input["nets"] = json!([net(
+        "D1",
+        "fast",
+        terminal(2_000_000, 2_000_000, "F.Cu"),
+        terminal(7_000_000, 7_000_000, "F.Cu")
+    )]);
+    input["length_matches"] =
+        json!([{"nets": ["D1"], "min_length_nm": 8_000_000, "max_length_nm": 8_200_000}]);
+    let reply = run(input);
+    assert_eq!(reply.unresolved, []);
+    let length = reply.length_matches[0].lengths_nm[0].unwrap();
+    assert!((8_000_000.0..=8_200_000.0).contains(&length));
+}
+
+#[test]
+fn a_group_that_does_not_fit_is_taken_out_whole() {
+    let mut input = bus_fixture();
+    input["length_matches"][0]["min_length_nm"] = json!(60_000_000);
+    input["nets"].as_array_mut().unwrap().push(net(
+        "OTHER",
+        "other",
+        terminal(1_000_000, 8_000_000, "F.Cu"),
+        terminal(8_000_000, 8_000_000, "F.Cu"),
+    ));
+    let reply = run(input);
+    assert_eq!(reply.length_matches[0].reason, Some("too_short"));
+    assert_eq!(reply.length_tuning, []);
+    let mut open: Vec<_> = reply
+        .unresolved
+        .iter()
+        .map(|net| (net.net.as_str(), net.failure))
+        .collect();
+    open.sort_unstable();
+    assert_eq!(open, [("D0", "length_match"), ("D1", "length_match")]);
+    assert!(reply.tracks.iter().all(|track| track.net == "OTHER"));
+    assert_eq!(reply.metrics.routed_nets, 1);
+}
+
+#[test]
+fn a_failed_group_takes_the_other_half_of_a_pair_with_it() {
+    let mut input = differential_fixture();
+    input["length_matches"] = json!([{"nets": ["TX+"], "max_length_nm": 1_000_000}]);
+    let reply = run(input);
+    assert_eq!(reply.tracks, []);
+    assert_eq!(reply.unresolved.len(), 2);
+    assert_eq!(reply.length_matches[0].reason, Some("too_long"));
+    assert_eq!(reply.differential_pairs[0].status, "unresolved");
+}
+
+#[test]
+fn length_limits_are_checked() {
+    for group in [
+        json!({"nets": [], "max_skew_nm": 0}),
+        json!({"nets": ["D0"]}),
+        json!({"nets": ["D0", "D0"], "max_skew_nm": 0}),
+        json!({"nets": ["NONE"], "max_skew_nm": 0}),
+        json!({"nets": ["D0"], "max_length_nm": -1}),
+        json!({"nets": ["D0"], "min_length_nm": 2, "max_length_nm": 1}),
+    ] {
+        let mut input = bus_fixture();
+        input["length_matches"] = json!([group]);
+        let request: Request = serde_json::from_value(input).unwrap();
+        assert!(crate::validate::validate(&request).is_err());
+    }
+}

@@ -451,6 +451,7 @@ fn overlay(
             allowed_layers: None,
             groups: Vec::new(),
             decoupling: Vec::new(),
+            length_offset_nm: 0,
         };
         match (&item.geometry, after) {
             (

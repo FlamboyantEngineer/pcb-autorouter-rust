@@ -12,7 +12,7 @@ CARGO_TARGET_DIR="$work/target" cargo run --release --locked --manifest-path ren
 python3 - "$work" <<'PY'
 import sys
 from PIL import Image
-for name in ["open", "routed", "supply"]:
+for name in ["open", "routed", "supply", "poured"]:
     image = Image.open(f"{sys.argv[1]}/{name}.png").convert("RGB")
     image.save(f"{name}.webp", lossless=True, method=6)
 PY

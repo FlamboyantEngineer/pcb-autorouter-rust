@@ -30,6 +30,7 @@ The API documentation describes every field. This file has the rules between the
 | Groups of a net, terminals of a group | 1,024 and 4,096 |
 | Supply pin and capacitor pairs of a net | 256 |
 | Differential pairs | 256 |
+| Length groups and `length_offset_nm` | 4,096 and 2 m |
 | `refill_risks` | 64, with 64 nets each |
 | `max_ripups` | 64 |
 | Items that may move, and their travel | 512 and 5 mm |

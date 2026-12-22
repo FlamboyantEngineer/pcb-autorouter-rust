@@ -5,11 +5,13 @@ its requirement and its tests in the same pull request.
 
 | File | Area | Main code | Tests |
 | --- | --- | --- | --- |
-| [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs` |
+| [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs`, `tests/pours.rs` |
+| [POURS.md](POURS.md) | Ground planes and pours: making and filling them | `board/pours.rs` | `tests/pours.rs` |
 | [REQUEST.md](REQUEST.md) | What a job holds, and its limits | `protocol/`, `validate.rs` | `tests.rs` |
 | [GEOMETRY.md](GEOMETRY.md) | Clearances, angles and grids that every track and via keeps | `geometry.rs`, `grid.rs` | `tests.rs` |
 | [ROUTING.md](ROUTING.md) | Order of nets, ways out of pads, search, making room, clean-up | `route/`, `search.rs`, `shove.rs`, `quality.rs` | `tests.rs`, `quality.rs`, `shove.rs` |
 | [PAIRS.md](PAIRS.md) | Differential pairs | `route/differential.rs` | `tests.rs` |
+| [LENGTHS.md](LENGTHS.md) | Lengths of nets, on their own or in a group | `route/length.rs`, `board/lengths.rs` | `tests.rs`, `tests/board.rs` |
 | [GPU.md](GPU.md) | The optional GPU search | `gpu/` | `gpu/device/tests.rs`, `tests.rs` |
 | [PROGRAM.md](PROGRAM.md) | The program `pcb-autorouter` | `crates/autorouter-cli` | `crates/autorouter-cli/tests` |
 
@@ -24,5 +26,5 @@ its requirement and its tests in the same pull request.
 - **AR-CORE-4** A net that cannot be routed is not an error. It is in `Reply::unresolved`, with what
   was in its way, and the copper it did get stays in the reply.
 - **AR-CORE-5** A `CancelToken` ends a job before its next search window. No partial reply is given.
-- **AR-CORE-6** The router proposes. It does not fill pours, and it does not know every rule of a design
+- **AR-CORE-6** The router proposes. It does not know every rule of a design
   tool, so the tool's own check has to run on the result.

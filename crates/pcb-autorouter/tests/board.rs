@@ -300,7 +300,7 @@ fn sizes_come_from_the_net_then_its_class_then_the_board() {
 }
 
 #[test]
-fn pairs_and_length_rules_are_left_alone_unless_asked() {
+fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
     let mut board = blank(&["D+", "D-", "L"]);
     for net in 0..3 {
         let y = 3.0 + net as f64;
@@ -322,11 +322,16 @@ fn pairs_and_length_rules_are_left_alone_unless_asked() {
         priority: None,
     }];
     let plan = |options: BoardOptions| Plan::new(&board, &options).unwrap();
-    let skipped = plan(BoardOptions::default()).skipped;
+    let Plan { request, skipped } = plan(BoardOptions::default());
+    let limits = &request.length_matches;
+    assert_eq!(limits.len(), 1);
+    assert_eq!(
+        (&*limits[0].nets[0], limits[0].max_length_nm),
+        ("L", Some(mm(50.0)))
+    );
     let ids: Vec<usize> = skipped.iter().map(|skipped| skipped.net).collect();
-    assert_eq!(ids, [0, 1, 2]);
+    assert_eq!(ids, [0, 1]);
     assert!(skipped[0].reason.contains("differential pair"));
-    assert!(skipped[2].reason.contains("short"));
 
     let coupled = plan(BoardOptions {
         pairs: Pairs::Coupled { gap: mm(0.2) },
@@ -335,7 +340,7 @@ fn pairs_and_length_rules_are_left_alone_unless_asked() {
     let pair = &coupled.request.differential_pairs[0];
     assert_eq!((&*pair.positive_net, &*pair.negative_net), ("D+", "D-"));
     assert_eq!(pair.max_length_nm, Some(mm(50.0)));
-    assert_eq!(coupled.skipped.len(), 1);
+    assert_eq!(coupled.skipped, []);
 
     let single = plan(BoardOptions {
         pairs: Pairs::Single,
@@ -344,6 +349,7 @@ fn pairs_and_length_rules_are_left_alone_unless_asked() {
     });
     assert_eq!(single.skipped, []);
     assert_eq!(single.request.nets.len(), 3);
+    assert_eq!(single.request.length_matches, []);
 }
 
 #[test]
@@ -370,7 +376,7 @@ fn only_the_chosen_nets_are_routed() {
         board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
     }
     let options = BoardOptions {
-        nets: Some(vec![1]),
+        nets: vec![1].into(),
         ..BoardOptions::default()
     };
     let plan = Plan::new(&board, &options).unwrap();
@@ -426,4 +432,104 @@ fn a_board_without_one_edge_is_an_error() {
         Plan::new(&board, &options),
         Err(Error::Invalid(_))
     ));
+}
+
+/// Three nets from left to right. The second is 3 mm shorter.
+fn bus() -> Board {
+    let mut board = blank(&["D0", "D1", "D2"]);
+    for (net, end) in [18.0, 15.0, 18.0].into_iter().enumerate() {
+        let y = 1.5 + net as f64 * 3.5;
+        board.pads.extend([pad(net, 2.0, y), pad(net, end, y)]);
+    }
+    board
+}
+
+fn matched(nets: Vec<usize>) -> LengthRule {
+    LengthRule {
+        name: "bus".to_owned(),
+        kind: LengthRuleKind::Matched,
+        nets,
+        tolerance: Some(mm(0.2)),
+        enabled: true,
+        ..LengthRule::default()
+    }
+}
+
+#[test]
+fn a_bus_gets_equal_lengths() {
+    let mut board = bus();
+    board.length_rules = vec![matched(vec![0, 1, 2])];
+    let options = BoardOptions::default();
+    let plan = Plan::new(&board, &options).unwrap();
+    assert_eq!(plan.skipped, []);
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    plan.apply(&mut board, &reply);
+    let lengths: Vec<i64> = ecad_model::length::compute(&board)
+        .nets
+        .iter()
+        .map(|net| net.pairs[0].length)
+        .collect();
+    assert_eq!(lengths.len(), 3);
+    let spread = lengths.iter().max().unwrap() - lengths.iter().min().unwrap();
+    assert!(spread <= mm(0.2), "{lengths:?}");
+}
+
+#[test]
+fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
+    let mut board = bus();
+    let step = |board: &mut Board, nets: Vec<usize>| {
+        let options = BoardOptions {
+            nets: nets.into(),
+            ..BoardOptions::default()
+        };
+        let plan = Plan::new(board, &options).unwrap();
+        let reply = route(&plan.request).unwrap();
+        plan.apply(board, &reply);
+        (plan, reply)
+    };
+    step(&mut board, vec![0]);
+    board.length_rules = vec![matched(vec![0, 1])];
+    let (plan, reply) = step(&mut board, vec![1]);
+    let group = &plan.request.length_matches[0];
+    assert_eq!(group.min_length_nm, Some(mm(15.8)));
+    assert_eq!(group.max_length_nm, Some(mm(16.2)));
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.length_tuning.len(), 1);
+
+    // An open net of the group has to be in the same call.
+    board.length_rules = vec![matched(vec![1, 2])];
+    board.tracks.clear();
+    let (plan, _) = step(&mut board, vec![1]);
+    assert!(plan.skipped[0].reason.contains("D2 has to be routed"));
+}
+
+#[test]
+fn the_length_inside_a_part_counts() {
+    let mut board = bus();
+    board.pads[2].die = Some(ecad_model::board::PinLength {
+        length: mm(3.0),
+        ..Default::default()
+    });
+    board.length_rules = vec![matched(vec![0, 1, 2])];
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.length_tuning, []);
+}
+
+#[test]
+fn nets_that_cannot_be_one_path_stay_open_with_their_group() {
+    let mut board = bus();
+    board.pads.push(pad(1, 8.0, 7.0));
+    board.length_rules = vec![matched(vec![0, 1])];
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    let ids: Vec<usize> = plan.skipped.iter().map(|skipped| skipped.net).collect();
+    assert_eq!(ids, [0, 1]);
+    assert!(
+        plan.skipped[0]
+            .reason
+            .contains("D1: it does not join two pads")
+    );
+    assert_eq!(plan.request.length_matches, []);
 }

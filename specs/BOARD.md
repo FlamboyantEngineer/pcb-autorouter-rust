@@ -24,16 +24,33 @@ The module `board` (feature `board`, on by default) makes a request from a board
   where it connects the plated holes and vias inside it. Smaller pours inside it are left out.
 - **AR-BRD-8** Pads outside a pour of their net can reach it with a via. Up to 256 places for one are offered,
   near the pads and clear of everything.
-- **AR-BRD-9** Power nets are those that `ecad-model` takes for rails. Fast nets have a clock name (`CLK`, `SCK`,
-  `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. `passes` replaces this.
+- **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: named `GND`, `AGND`, `DGND`, `PGND`, `VSS` or
+  `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a clock name (`CLK`, `SCK`,
+  `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
+  supplies are in the power pass, clocks and fast classes in the fast pass. `passes` replaces the pass.
 - **AR-BRD-10** With `capacitors_first`, a supply pin of a part `U…` is paired with a capacitor `C…` on the same side
   that has its other pad on ground, at most 4 mm away. No pair is made when a second one is nearly as
   close, or when two pins want the same one. The model has no pin types, so every pad of the part on
   a supply net counts as a supply pin.
 - **AR-BRD-11** Differential pairs come from the board, or from the net names when it lists none. By default they
   stay open. With a gap they are routed as pairs, and length and skew rules of the board apply to them.
-- **AR-BRD-12** A net with a length rule stays open, unless `ignore_length_rules` is set. A net without a name, or
-  with the name of another, stays open too. `Plan::skipped` has all of them, with the reason.
+- **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
+  inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
+  are open have to be in the same call. A net with a rule stays open when it joins more than two pads,
+  has copper already, or has no track layer that both pads reach, and so does the rest of its group. So does a net whose
+  rule limits the delay. `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
+- **AR-BRD-17** A net in `impedance` is one track of that width on that layer, in the fast pass. The layer has to be beside
+  a ground plane as in AR-BRD-16. Otherwise the net stays open, with the other half of its pair. The library does not
+  calculate the width.
+- **AR-BRD-18** A net without a name, or with the name of another, stays open. `Plan::skipped` has all nets that stay
+  open, with the reason.
+- **AR-BRD-15** `nets` chooses what one call routes: by id, name, class, kind, part, or a combination of these. In names,
+  classes and parts `*` stands for any text and `?` for one character, and upper and lower case differ. A name
+  also fits by its part after the last `/`. The copper of all other nets stays as it is. The library has no
+  sequence of its own: the caller makes one call after the other, each on the board that the last one left.
+- **AR-BRD-16** With `fast_beside_ground`, the nets of the fast pass stay on the track layers beside one ground plane, when
+  the board has such a plane. A ground plane is a plane layer where all pours have the same ground net. With several,
+  the one counts beside which the most islands of the net can be reached.
 
 ## Packages
 
@@ -51,7 +68,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.
 
-- **AR-BRD-15** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
+- **AR-BRD-19** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
   the defaults. `Autoroute::route` gives the new copper as changes.
-- **AR-BRD-16** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
+- **AR-BRD-20** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
   everything that fits. When the router fails it gives no changes, and `errors` has the reason.

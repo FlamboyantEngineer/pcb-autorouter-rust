@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use ecad_edit::{Change, Conflict, NetRule, Snapshot, copper};
 use ecad_model::board::NetId;
 
-use super::{BoardOptions, Plan, Rules};
+use super::{BoardOptions, NetSelect, Plan, Rules};
 use crate::{Error, Router};
 
 impl From<&NetRule> for Rules {
@@ -90,7 +90,7 @@ impl Autoroute {
             return Vec::new();
         }
         let options = BoardOptions {
-            nets: Some(nets.into_iter().collect()),
+            nets: NetSelect::Nets(nets.into_iter().collect()),
             ..self.options.clone()
         };
         self.with(now, &options).unwrap_or_else(|error| {
@@ -166,7 +166,7 @@ mod tests {
         Snapshot::new(board, BoardIds::default(), ecad_edit::Rules::default())
     }
 
-    /// AR-BRD-15, AR-BRD-16
+    /// AR-BRD-19, AR-BRD-20
     #[test]
     fn only_what_no_longer_fits_is_routed_again() {
         let start = board();

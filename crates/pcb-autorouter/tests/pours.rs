@@ -1,0 +1,517 @@
+//! Choices of nets, and pours (`specs/BOARD.md`, `specs/POURS.md`).
+#![cfg(feature = "board")]
+
+mod demo;
+
+use ecad_model::Point;
+use ecad_model::board::{
+    Board, Component, KeepOut, Net, Pad, PadKind, PadShape, Track, Via, ViaMask, Zone,
+};
+use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
+use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::outline::point_in_polygon;
+use pcb_autorouter::board::{
+    BoardOptions, Impedance, NetKind, NetSelect, Plan, Pour, PourRules, Rules, add_pours,
+    fill_pours, suggest_pours,
+};
+use pcb_autorouter::{Error, route};
+
+fn blank(nets: &[&str], layers: u8) -> Board {
+    Board {
+        copper_layer_count: layers,
+        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
+        nets: nets
+            .iter()
+            .map(|name| Net {
+                name: (*name).to_owned(),
+                class: None,
+            })
+            .collect(),
+        ..Board::default()
+    }
+}
+
+fn pad(net: usize, x: f64, y: f64) -> Pad {
+    Pad {
+        position: Point::from_mm(x, y),
+        shape: PadShape::Rect,
+        size: Size::new(mm(1.0), mm(0.6)),
+        copper: Some(LayerSpan {
+            from: Layer::TOP_COPPER,
+            to: Layer::TOP_COPPER,
+        }),
+        net: Some(net),
+        ..Pad::default()
+    }
+}
+
+fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
+    Track {
+        layer: Layer::TOP_COPPER,
+        width: mm(0.2),
+        shape: Shape::Line {
+            start: Point::from_mm(from[0], from[1]),
+            end: Point::from_mm(to[0], to[1]),
+        },
+        net: Some(net),
+        component: None,
+    }
+}
+
+/// Whether a point is in copper of the fill, by the even-odd rule.
+fn filled(zone: &Zone, x: f64, y: f64) -> bool {
+    let at = Point::from_mm(x, y);
+    zone.fill.iter().any(|part| {
+        point_in_polygon(at, &part.outline.flatten(100.0))
+            && !part
+                .holes
+                .iter()
+                .any(|hole| point_in_polygon(at, &hole.flatten(100.0)))
+    })
+}
+
+fn segment(at: Point, a: Point, b: Point) -> f64 {
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let (px, py) = ((at.x - a.x) as f64, (at.y - a.y) as f64);
+    let t = ((px * dx + py * dy) / (dx * dx + dy * dy).max(1.0)).clamp(0.0, 1.0);
+    (px - t * dx).hypot(py - t * dy)
+}
+
+/// Every edge of a fill in points that are at most 50 µm apart.
+fn edges(fill: &[Polygon]) -> Vec<Point> {
+    let mut points = Vec::new();
+    for contour in fill
+        .iter()
+        .flat_map(|part| std::iter::once(&part.outline).chain(&part.holes))
+    {
+        let ring = contour.flatten(100.0);
+        for (index, a) in ring.iter().enumerate() {
+            let b = ring[(index + 1) % ring.len()];
+            let steps = (a.distance(b) / 50_000.0).ceil().max(1.0) as i64;
+            points.extend((0..steps).map(|step| {
+                Point::new(
+                    a.x + (b.x - a.x) * step / steps,
+                    a.y + (b.y - a.y) * step / steps,
+                )
+            }));
+        }
+    }
+    points
+}
+
+/// Measures the space between each fill and the copper of other nets.
+fn check_clearance(board: &Board, clearance: f64) {
+    for zone in &board.zones {
+        for at in edges(&zone.fill) {
+            for track in &board.tracks {
+                if let Shape::Line { start, end } = track.shape
+                    && track.net != zone.net
+                    && track.layer == zone.layer
+                {
+                    let space = segment(at, start, end) - track.width as f64 / 2.0;
+                    assert!(space >= clearance - 2.0, "{space} at {at:?}");
+                }
+            }
+            for via in board.vias.iter().filter(|via| via.net != zone.net) {
+                let space = at.distance(via.position) - via.diameter as f64 / 2.0;
+                assert!(space >= clearance - 2.0, "{space} at {at:?}");
+            }
+            for pad in board.pads.iter().filter(|pad| pad.net != zone.net) {
+                let Some(copper) = pad.copper_on(zone.layer) else {
+                    continue;
+                };
+                for polygon in pad.placed_polygons(&copper, 0) {
+                    let ring = polygon.outline.flatten(100.0);
+                    for index in 0..ring.len() {
+                        let space = segment(at, ring[index], ring[(index + 1) % ring.len()]);
+                        assert!(space >= clearance - 102.0, "{space} at {at:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn open(board: &Board, options: &BoardOptions) -> Vec<String> {
+    let plan = Plan::new(board, options).unwrap();
+    plan.request.nets.into_iter().map(|net| net.name).collect()
+}
+
+fn run(board: &mut Board, options: &BoardOptions) -> Vec<String> {
+    let plan = Plan::new(board, options).unwrap();
+    let reply = route(&plan.request).unwrap();
+    plan.apply(board, &reply);
+    reply.unresolved.into_iter().map(|net| net.net).collect()
+}
+
+#[test]
+fn nets_are_chosen_by_name_class_kind_and_part() {
+    let mut board = blank(
+        &[
+            "GND",
+            "+3V3",
+            "/cpu/DDR_D0",
+            "/cpu/DDR_D1",
+            "/cpu/DDR_CLK",
+            "USB_P",
+            "USB_N",
+            "LED",
+        ],
+        2,
+    );
+    board.nets[7].class = Some("Slow".to_owned());
+    board.components = ["U1", "R1"]
+        .map(|name| Component {
+            designator: name.to_owned(),
+            ..Component::default()
+        })
+        .into();
+    for (part, net) in [(0, 0), (0, 2), (1, 7), (1, 1)] {
+        board.pads.push(Pad {
+            component: Some(part),
+            ..pad(net, 5.0, 5.0)
+        });
+    }
+    let find = |select: NetSelect| select.nets(&board);
+    assert_eq!(find(NetSelect::All).len(), 8);
+    assert_eq!(find(vec![3, 99].into()), [3]);
+    assert_eq!(find(NetSelect::prefix("DDR_")), [2, 3, 4]);
+    assert_eq!(find(NetSelect::prefix("/cpu/")), [2, 3, 4]);
+    assert_eq!(find(NetSelect::Name("DDR_D?".into())), [2, 3]);
+    assert_eq!(find(NetSelect::names(["LED", "GND"])), [0, 7]);
+    assert_eq!(find(NetSelect::Class("s*".into())), [0; 0]);
+    assert_eq!(find(NetSelect::Class("S*".into())), [7]);
+    assert_eq!(find(NetSelect::Component("U1".into())), [0, 2]);
+    for (kind, nets) in [
+        (NetKind::Ground, vec![0]),
+        (NetKind::Supply, vec![1]),
+        (NetKind::Pair, vec![5, 6]),
+        (NetKind::Fast, vec![4]),
+        (NetKind::Signal, vec![2, 3, 7]),
+    ] {
+        assert_eq!(find(NetSelect::Kind(kind)), nets, "{kind:?}");
+    }
+    let bus = NetSelect::prefix("DDR_").except(NetSelect::Kind(NetKind::Fast));
+    assert_eq!(find(bus.clone()), [2, 3]);
+    assert_eq!(
+        find(NetSelect::Every(vec![
+            bus,
+            NetSelect::Component("U*".into())
+        ])),
+        [2]
+    );
+}
+
+#[test]
+fn one_call_after_the_other_completes_the_board() {
+    let mut board = demo::board();
+    let options = |nets| BoardOptions {
+        nets,
+        ..demo::options()
+    };
+    let kind = NetSelect::Kind;
+    let rails = NetSelect::Any(vec![kind(NetKind::Ground), kind(NetKind::Supply)]);
+    for nets in [
+        rails,
+        kind(NetKind::Pair),
+        NetSelect::Component("U2".into()),
+        NetSelect::All,
+    ] {
+        let names: Vec<String> = nets
+            .nets(&board)
+            .into_iter()
+            .map(|net| board.nets[net].name.clone())
+            .collect();
+        let before = board.tracks.len();
+        let left = run(&mut board, &options(nets));
+        assert_eq!(left, [""; 0]);
+        for track in &board.tracks[before..] {
+            assert!(names.contains(&board.nets[track.net.unwrap()].name));
+        }
+    }
+    assert_eq!(open(&board, &demo::options()), [""; 0]);
+}
+
+#[test]
+fn a_pour_keeps_its_distance_and_joins_its_pads() {
+    let mut board = blank(&["GND", "A"], 2);
+    board.pads = vec![pad(0, 4.0, 5.0), pad(1, 10.0, 5.0), pad(0, 16.0, 5.0)];
+    board.tracks = vec![track(1, [10.0, 5.0], [10.0, 8.0])];
+    board.vias = vec![Via {
+        position: Point::from_mm(13.0, 2.0),
+        diameter: mm(0.6),
+        drill: mm(0.3),
+        span: LayerSpan::THROUGH,
+        net: Some(1),
+        mask: [ViaMask::Covered; 2],
+        layer_diameters: Vec::new(),
+    }];
+    let options = BoardOptions::default();
+    let top = Pour::plane(Layer::TOP_COPPER, 0);
+    add_pours(&mut board, &[top], &options).unwrap();
+    assert_eq!(open(&board, &options), ["GND"], "not filled yet");
+    fill_pours(&mut board, &options).unwrap();
+    check_clearance(&board, options.rules.clearance as f64);
+    assert_eq!(open(&board, &options), [""; 0], "AR-PR-7");
+    let zone = &board.zones[0];
+    // The gap beside a pad, a bridge over it, and the edge of the board.
+    assert!(!filled(zone, 4.65, 4.8) && filled(zone, 4.65, 5.0));
+    assert!(!filled(zone, 0.2, 5.0) && filled(zone, 0.4, 5.0));
+
+    let solid = BoardOptions {
+        pours: PourRules {
+            thermal: None,
+            ..PourRules::default()
+        },
+        ..options
+    };
+    fill_pours(&mut board, &solid).unwrap();
+    assert!(filled(&board.zones[0], 4.65, 4.8));
+    assert_eq!(open(&board, &solid), [""; 0]);
+}
+
+#[test]
+fn a_teardrop_covers_its_pad() {
+    let mut board = blank(&["GND"], 2);
+    board.pads = vec![pad(0, 4.0, 5.0)];
+    let options = BoardOptions::default();
+    let drop = Pour {
+        area: Some(Contour::from_points(
+            &[[3.6, 4.7], [5.5, 4.9], [5.5, 5.1], [3.6, 5.3]].map(|[x, y]| Point::from_mm(x, y)),
+        )),
+        ..Pour::plane(Layer::TOP_COPPER, 0)
+    };
+    add_pours(&mut board, &[drop], &options).unwrap();
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[0], 4.0, 5.1) && filled(&board.zones[0], 4.6, 5.1));
+}
+
+#[test]
+fn islands_and_narrow_copper_are_left_out() {
+    let mut board = blank(&["GND", "A"], 2);
+    board.pads = vec![pad(0, 4.0, 5.0), pad(0, 6.0, 2.0)];
+    // A wall across the board, and two tracks with 0.5 mm between them: 0.1 mm of copper would fit.
+    board.tracks = vec![
+        track(1, [12.0, 0.1], [12.0, 9.9]),
+        track(1, [8.0, 3.0], [8.0, 7.0]),
+        track(1, [8.7, 3.0], [8.7, 7.0]),
+    ];
+    let options = BoardOptions::default();
+    add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[0], 2.0, 8.0));
+    assert!(!filled(&board.zones[0], 16.0, 5.0), "an island");
+    assert!(!filled(&board.zones[0], 8.35, 5.0), "too narrow");
+    let keep = BoardOptions {
+        pours: PourRules {
+            keep_islands: true,
+            min_width: mm(0.05),
+            ..PourRules::default()
+        },
+        ..options
+    };
+    fill_pours(&mut board, &keep).unwrap();
+    assert!(filled(&board.zones[0], 16.0, 5.0));
+    assert!(filled(&board.zones[0], 8.35, 5.0));
+}
+
+#[test]
+fn keep_outs_for_pours_count_and_those_for_tracks_do_not() {
+    let mut board = blank(&["GND"], 2);
+    board.pads = vec![pad(0, 4.0, 5.0)];
+    let options = BoardOptions::default();
+    add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
+    let area = |x: f64, keepout| Zone {
+        layer: Layer::KeepOut,
+        net: None,
+        outline: Contour::rect(Point::from_mm(x, 2.0), Point::from_mm(x + 2.0, 8.0)),
+        holes: Vec::new(),
+        fill: Vec::new(),
+        priority: 0,
+        keepout: Some(keepout),
+        component: None,
+        name: None,
+    };
+    board.zones.push(area(
+        8.0,
+        KeepOut {
+            pours: true,
+            ..KeepOut::NONE
+        },
+    ));
+    board.zones.push(area(
+        14.0,
+        KeepOut {
+            tracks: true,
+            vias: true,
+            ..KeepOut::NONE
+        },
+    ));
+    fill_pours(&mut board, &options).unwrap();
+    assert!(!filled(&board.zones[0], 9.0, 5.0));
+    assert!(filled(&board.zones[0], 15.0, 5.0));
+}
+
+#[test]
+fn nets_share_a_plane_by_the_place_of_their_pads() {
+    let mut board = blank(&["+3V3", "+5V", "GND"], 4);
+    board.pads = vec![
+        pad(0, 2.0, 5.0),
+        pad(0, 6.0, 5.0),
+        pad(1, 14.0, 5.0),
+        pad(1, 18.0, 5.0),
+        pad(2, 2.0, 8.0),
+        pad(2, 18.0, 8.0),
+    ];
+    let options = BoardOptions::default();
+    let pours = suggest_pours(&board);
+    assert_eq!(pours[0], Pour::plane(Layer::Copper(1), 2));
+    assert_eq!(
+        (pours[1].layer, &*pours[1].nets),
+        (Layer::Copper(2), &[0, 1][..])
+    );
+    add_pours(&mut board, &pours, &options).unwrap();
+    assert_eq!(board.zones.len(), 3);
+    assert_eq!(suggest_pours(&board), [], "nothing more to suggest");
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[1], 4.0, 2.0) && !filled(&board.zones[1], 12.0, 2.0));
+    assert!(filled(&board.zones[2], 12.0, 2.0) && !filled(&board.zones[2], 4.0, 2.0));
+
+    // Every pad needs one via.
+    assert_eq!(run(&mut board, &options), [""; 0]);
+    fill_pours(&mut board, &options).unwrap();
+    assert_eq!(open(&board, &options), [""; 0]);
+    assert_eq!(board.vias.len(), 6);
+    check_clearance(&board, options.rules.clearance as f64);
+}
+
+#[test]
+fn a_higher_priority_and_then_the_first_wins() {
+    let mut board = blank(&["GND", "A", "B"], 2);
+    board.pads = vec![pad(0, 3.0, 5.0), pad(1, 10.0, 5.0), pad(2, 11.5, 5.0)];
+    let options = BoardOptions::default();
+    let area = |net, priority, from: f64, to: f64| Pour {
+        area: Some(Contour::rect(
+            Point::from_mm(from, 3.0),
+            Point::from_mm(to, 7.0),
+        )),
+        priority,
+        ..Pour::plane(Layer::TOP_COPPER, net)
+    };
+    let ground = Pour::plane(Layer::TOP_COPPER, 0);
+    add_pours(&mut board, &[ground, area(1, 1, 8.0, 14.0)], &options).unwrap();
+    // It gets what the one before it leaves.
+    let error = add_pours(&mut board, &[area(2, 1, 9.0, 12.0)], &options).unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+    assert_eq!(board.zones.len(), 2);
+    fill_pours(&mut board, &options).unwrap();
+    assert!(!filled(&board.zones[0], 9.0, 4.0) && filled(&board.zones[1], 9.0, 4.0));
+    assert!(filled(&board.zones[0], 7.7, 4.0) && !filled(&board.zones[0], 7.9, 4.0));
+    check_clearance(&board, options.rules.clearance as f64);
+}
+
+#[test]
+fn two_layers_with_a_ground_pour_on_both() {
+    let mut board = blank(&["GND", "A", "B"], 2);
+    let mut hole = pad(0, 18.0, 8.0);
+    hole.kind = PadKind::ThroughHole;
+    hole.copper = Some(LayerSpan::THROUGH);
+    hole.size = Size::new(mm(1.6), mm(1.6));
+    hole.drill = Some(ecad_model::board::Drill {
+        diameter: mm(0.8),
+        plated: true,
+        ..Default::default()
+    });
+    board.pads = vec![
+        pad(0, 5.0, 5.0),
+        hole,
+        pad(1, 8.0, 1.0),
+        pad(1, 8.0, 9.0),
+        pad(2, 2.0, 1.0),
+        pad(2, 2.0, 9.0),
+        pad(0, 1.2, 5.0),
+    ];
+    let signals = BoardOptions {
+        nets: NetSelect::Not(Box::new(NetSelect::Kind(NetKind::Ground))),
+        ..BoardOptions::default()
+    };
+    assert_eq!(run(&mut board, &signals), [""; 0]);
+    let options = BoardOptions::default();
+    let pours = suggest_pours(&board);
+    assert_eq!(pours.len(), 2);
+    add_pours(&mut board, &pours, &options).unwrap();
+    fill_pours(&mut board, &options).unwrap();
+    assert_eq!(run(&mut board, &options), [""; 0]);
+    fill_pours(&mut board, &options).unwrap();
+    assert_eq!(open(&board, &options), [""; 0]);
+    check_clearance(&board, options.rules.clearance as f64);
+}
+
+#[test]
+fn fast_nets_stay_beside_the_ground_plane() {
+    let mut board = blank(&["GND", "+3V3", "CLK", "A"], 4);
+    for net in 0..4 {
+        let y = 2.0 + net as f64 * 2.0;
+        board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
+    }
+    let options = BoardOptions {
+        rules: Rules::default(),
+        ..BoardOptions::default()
+    };
+    let pours = suggest_pours(&board);
+    add_pours(&mut board, &pours, &options).unwrap();
+    let layers = |options: &BoardOptions| {
+        let plan = Plan::new(&board, options).unwrap();
+        plan.request
+            .nets
+            .into_iter()
+            .filter(|net| net.name == "CLK" || net.name == "A")
+            .map(|net| net.allowed_layers)
+            .collect::<Vec<_>>()
+    };
+    let top = vec![Layer::TOP_COPPER.key()];
+    assert_eq!(layers(&options), [Some(top), None]);
+    let free = BoardOptions {
+        fast_beside_ground: false,
+        ..options
+    };
+    assert_eq!(layers(&free), [None, None]);
+}
+
+#[test]
+fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
+    let mut board = blank(&["GND", "+3V3", "RF"], 4);
+    for net in 0..3 {
+        let y = 2.0 + net as f64 * 2.0;
+        board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
+    }
+    let options = |layer| BoardOptions {
+        nets: vec![2].into(),
+        impedance: [(
+            "RF".to_owned(),
+            Impedance {
+                layer,
+                width: mm(0.35),
+            },
+        )]
+        .into(),
+        ..BoardOptions::default()
+    };
+    let top = options(Layer::TOP_COPPER);
+    let without = Plan::new(&board, &top).unwrap();
+    assert!(without.skipped[0].reason.contains("no ground plane beside"));
+    assert_eq!(without.request.nets, []);
+
+    let pours = suggest_pours(&board);
+    add_pours(&mut board, &pours, &top).unwrap();
+    let plan = Plan::new(&board, &top).unwrap();
+    assert_eq!(plan.skipped, []);
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.length_matches[0].status, "matched");
+    assert!(reply.tracks.iter().all(|track| track.width_nm == mm(0.35)));
+    assert_eq!(reply.vias, []);
+
+    let bottom = Plan::new(&board, &options(Layer::BOTTOM_COPPER)).unwrap();
+    assert_eq!(bottom.skipped.len(), 1);
+}
