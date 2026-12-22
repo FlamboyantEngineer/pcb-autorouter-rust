@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use pcb_autorouter::{Reply, Router, VERSION};
 
-use crate::{MAX_INPUT, read_request, report_error, route, router};
+use crate::{MAX_INPUT, read_request, report, report_error, route, router};
 
 const REQUEST: &str = "request.json";
 const RESULT: &str = "result.json";
@@ -38,7 +38,7 @@ pub fn run() -> Result<(), String> {
         }
         require_empty_result()?;
         let response = respond(Path::new(""), job(&mut router), MAX_RESULT)?;
-        eprintln!("session-job-end");
+        report(&"session-job-end");
         signal(&mut output, response)?;
     }
 }

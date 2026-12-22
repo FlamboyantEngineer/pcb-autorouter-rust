@@ -4,6 +4,7 @@ mod session;
 
 use std::{
     env,
+    fmt::Display,
     io::{self, Read, Write},
 };
 
@@ -34,8 +35,10 @@ fn run() -> Result<(), String> {
         }
         (Some(arg), None) if arg == "--session" => session::run(),
         (Some(arg), None) if arg == "--session-probe" => {
-            println!("session-v1");
-            Ok(())
+            let mut output = io::stdout().lock();
+            writeln!(output, "session-v1")
+                .and_then(|()| output.flush())
+                .map_err(|error| error.to_string())
         }
         _ => Err(format!(
             "usage: {} [--session | --session-probe]",
@@ -65,18 +68,17 @@ fn router() -> Result<Router, String> {
 /// Routes and writes a line to stderr for each net it starts.
 fn route(router: &mut Router, request: &Request) -> Result<Reply, Error> {
     router.route_with(request, &CancelToken::new(), |net, pass| {
-        eprintln!(
-            "{}",
-            serde_json::json!({"event": "route_net", "net": net, "pass": pass})
-        );
+        report(&serde_json::json!({"event": "route_net", "net": net, "pass": pass}));
     })
 }
 
 fn report_error(error: &str) {
-    eprintln!(
-        "{}",
-        serde_json::json!({"event": "error", "message": error})
-    );
+    report(&serde_json::json!({"event": "error", "message": error}));
+}
+
+/// Writes a line to stderr. That nobody reads it is no reason to lose the result.
+fn report(line: &impl Display) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 fn read_request(input: impl Read) -> Result<Request, String> {
