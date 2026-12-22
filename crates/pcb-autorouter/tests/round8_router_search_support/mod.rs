@@ -1,5 +1,5 @@
 //! Made-up boards and an independent check of the copper that comes back.
-#![allow(dead_code)] // each test file uses its own part
+#![allow(dead_code, reason = "each test file uses its own part")]
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;

@@ -35,6 +35,11 @@
 //! The router checks clearances to everything in the request, but it does not know every rule of a
 //! design tool. Fill the pours again and run the tool's own check before you keep the result.
 
+#![cfg_attr(
+    not(test),
+    warn(clippy::print_stderr, clippy::print_stdout, clippy::unwrap_used)
+)]
+
 #[cfg(feature = "board")]
 pub mod board;
 mod clock;

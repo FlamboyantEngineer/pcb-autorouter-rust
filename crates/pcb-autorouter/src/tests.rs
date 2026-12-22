@@ -1,5 +1,8 @@
 //! Whole jobs, written as the JSON a caller sends.
-#![allow(clippy::needless_pass_by_value)] // JSON values go into the request
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "JSON values go into the request"
+)]
 
 use serde_json::{Value, json};
 

@@ -86,7 +86,7 @@ fn the_order_of_the_groups_does_not_matter() {
             request.length_matches.clone_from(&groups);
             let reply = route(&request).unwrap();
             assert!(matched(&reply), "{:?}", reply.length_matches);
-            let mut nets: Vec<_> = reply.length_tuning.clone();
+            let mut nets: Vec<_> = reply.length_tuning;
             nets.sort_by(|a, b| a.net.cmp(&b.net));
             assert_eq!(nets.len(), 2, "{nets:?}");
             assert!(

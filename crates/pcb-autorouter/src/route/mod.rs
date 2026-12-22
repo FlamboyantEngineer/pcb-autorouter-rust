@@ -499,7 +499,6 @@ impl Job {
 
     /// Searches one window and lays the path. A failure adds to the evidence of the net. Returns
     /// whether the path was laid, and whether both sides had a way into the window.
-    #[allow(clippy::too_many_arguments)] // the connection, its window and the copper it grows
     fn search_window<'a>(
         &mut self,
         connection: &Connection<'a, '_>,
@@ -621,7 +620,10 @@ impl Job {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // the window, the rules and the grid to reuse
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the window, the rules and the grid to reuse"
+    )]
     fn prepare_serial_grid(
         &mut self,
         bounds: Bounds,
@@ -1481,7 +1483,10 @@ impl Job {
     }
 
     /// Takes an island that no short way with one via joins to the rail there like any other branch.
-    #[allow(clippy::too_many_arguments)] // the net, the island and the copper it grows
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the net, the island and the copper it grows"
+    )]
     fn attach_island(
         &mut self,
         request: &Request,
@@ -1539,7 +1544,10 @@ impl Job {
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)] // the net, its groups and the copper it grows
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the net, its groups and the copper it grows"
+    )]
     fn route_groups<'a>(
         &mut self,
         request: &'a Request,
@@ -1765,7 +1773,10 @@ impl Job {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)] // the net, its groups and the copper it grows
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the net, its groups and the copper it grows"
+    )]
     fn route_power_forest<'a>(
         &mut self,
         request: &'a Request,

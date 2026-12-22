@@ -340,7 +340,10 @@ impl Grid {
         )
     }
 
-    #[allow(clippy::too_many_arguments)] // the window, the rules and the grid to reuse
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the window, the rules and the grid to reuse"
+    )]
     fn prepare<const REUSE: bool>(
         board: Bounds,
         window: Bounds,

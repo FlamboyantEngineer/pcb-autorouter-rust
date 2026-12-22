@@ -459,7 +459,7 @@ mod tests {
 
         // One end is gone.
         target.0.board.pads.retain(|p| p.net != Some(0));
-        let conflict = ecad_edit::Conflict {
+        let conflict = Conflict {
             changes: Vec::new(),
             net: Some("N0".into()),
             component: None,

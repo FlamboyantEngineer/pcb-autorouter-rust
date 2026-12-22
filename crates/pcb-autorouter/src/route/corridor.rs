@@ -381,7 +381,10 @@ impl Job {
         Ok(reached)
     }
 
-    #[allow(clippy::too_many_arguments)] // the plan, its budget and the copper it grows
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the plan, its budget and the copper it grows"
+    )]
     fn refine_corridor<'a>(
         &mut self,
         corridor: &Connection<'a, '_>,

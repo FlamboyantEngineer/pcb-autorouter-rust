@@ -1,6 +1,5 @@
 //! What a routed board looks like: holes, shifted copper and pours (`specs/BOARD.md`, `specs/CHECKED.md`).
 #![cfg(feature = "board")]
-#![allow(clippy::wildcard_imports)]
 
 use ecad_model::Point;
 use ecad_model::board::*;
