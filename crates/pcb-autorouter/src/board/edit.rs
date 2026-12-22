@@ -1,12 +1,12 @@
 //! Routes as changes for [`ecad_edit`], which puts them on a board that changed meanwhile.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_edit::{Change, Conflict, NetRule, Snapshot, copper};
-use ecad_model::board::NetId;
+use ecad_model::board::{Board, NetId};
 
-use super::{BoardOptions, NetSelect, Plan, Rules};
-use crate::{Error, Router};
+use super::{BoardOptions, NetSelect, Rules, fill_pours, route_board_with};
+use crate::{CancelToken, Error, Router};
 
 impl From<&NetRule> for Rules {
     fn from(rule: &NetRule) -> Self {
@@ -35,6 +35,8 @@ impl From<&ecad_edit::Rules> for BoardOptions {
 
 /// Routes a board for [`ecad_edit::run`], and routes again what did not fit in the end.
 ///
+/// It works as [`route_board`](super::route_board): pads that a pour connects stay connected.
+///
 /// ```no_run
 /// use ecad_edit::{Options, Target, run};
 /// use pcb_autorouter::board::{Autoroute, BoardOptions};
@@ -60,6 +62,12 @@ pub struct Autoroute {
     pub options: BoardOptions,
     /// Why [`again`](Self::again) gave no changes, when the router failed.
     pub errors: Vec<Error>,
+    /// The chosen nets that still have open connections, by name, with the reason.
+    pub open: BTreeMap<String, String>,
+    /// Nets whose pour was cut and that got tracks or vias to join it again. They need not be among the chosen ones.
+    pub mended: BTreeSet<String>,
+    /// Stops the routing. A token stays cancelled: give a new one before the next call.
+    pub cancel: CancelToken,
     router: Router,
 }
 
@@ -75,8 +83,10 @@ impl Autoroute {
     /// New copper for the open connections of a board.
     ///
     /// # Errors
-    /// As [`Plan::new`] and [`Router::route`].
+    /// As [`route_board_with`].
     pub fn route(&mut self, board: &Snapshot) -> Result<Vec<Change>, Error> {
+        self.open.clear();
+        self.mended.clear();
         let options = self.options.clone();
         self.with(board, &options)
     }
@@ -88,6 +98,11 @@ impl Autoroute {
         let nets: BTreeSet<NetId> = nets.collect();
         if nets.is_empty() {
             return Vec::new();
+        }
+        for net in &nets {
+            let name = &now.board.nets[*net].name;
+            self.open.remove(name);
+            self.mended.remove(name);
         }
         let options = BoardOptions {
             nets: NetSelect::Nets(nets.into_iter().collect()),
@@ -105,10 +120,21 @@ impl Autoroute {
             movable: None,
             ..options.clone()
         };
-        let plan = Plan::new(&on.board, &options)?;
-        let reply = self.router.route(&plan.request)?;
-        let (tracks, vias) = plan.copper(&on.board, &reply);
-        Ok(copper(&on.board, &tracks, &vias))
+        let mut board = on.board.clone();
+        let mut fill = |board: &mut Board| fill_pours(board, &options);
+        let routed = route_board_with(
+            &mut board,
+            &options,
+            &mut self.router,
+            &self.cancel,
+            &mut fill,
+        )?;
+        let name = |net: NetId| on.board.nets[net].name.clone();
+        let open = routed.open.into_iter();
+        self.open.extend(open.map(|s| (name(s.net), s.reason)));
+        self.mended.extend(routed.mended.into_iter().map(name));
+        let tracks = &board.tracks[routed.first_track..];
+        Ok(copper(&on.board, tracks, &board.vias[routed.first_via..]))
     }
 }
 
@@ -117,7 +143,7 @@ mod tests {
     use std::convert::Infallible;
 
     use ecad_edit::{Access, Applied, ApplyError, BoardIds, Options, Target, merge, run};
-    use ecad_model::board::{Board, Net, Pad, Track};
+    use ecad_model::board::{Net, Pad, Track};
     use ecad_model::geometry::{Contour, Point, Shape, Size};
     use ecad_model::layer::Layer;
 
@@ -208,6 +234,37 @@ mod tests {
         assert_eq!(report.warnings, []);
         assert_eq!(router.errors, []);
         // Nothing is open any more.
+        assert!(router.open.is_empty());
         assert_eq!(router.route(&target.0).unwrap(), []);
+    }
+
+    /// AR-BRD-27
+    #[test]
+    fn a_net_that_stays_open_has_a_reason_and_a_cancelled_job_gives_nothing() {
+        let mut start = board();
+        // A wall on both layers between the pads of the middle net.
+        for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+            start.board.tracks.push(Track {
+                layer,
+                width: 200_000,
+                shape: Shape::Line {
+                    start: Point::from_mm(10.0, 0.3),
+                    end: Point::from_mm(10.0, 19.7),
+                },
+                net: None,
+                component: None,
+            });
+        }
+        let options = BoardOptions {
+            nets: NetSelect::Name("N1".into()),
+            ..BoardOptions::from(&start.rules)
+        };
+        let mut router = Autoroute::new(options);
+        assert_eq!(router.route(&start).unwrap(), []);
+        assert_eq!(router.open.keys().collect::<Vec<_>>(), ["N1"]);
+        assert!(!router.open["N1"].is_empty());
+
+        router.cancel.cancel();
+        assert_eq!(router.route(&board()), Err(Error::Cancelled));
     }
 }
