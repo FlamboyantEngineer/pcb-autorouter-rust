@@ -2,8 +2,10 @@
 
 mod round8_router_search_support;
 
+use std::time::{Duration, Instant};
+
 use pcb_autorouter::{CancelToken, DifferentialPair, Error, Pass, Router};
-use round8_router_search_support::{F, MM, board, net, random, routed, terminal};
+use round8_router_search_support::{F, MM, board, net, obstacle, random, rect, routed, terminal};
 
 #[test]
 fn ar_core_5_pairs_report_progress_and_can_be_cancelled() {
@@ -56,4 +58,40 @@ fn ar_rt_13_the_order_of_the_nets_in_a_request_does_not_matter() {
         assert_eq!(reversed.vias, reply.vias, "seed {seed}");
         assert_eq!(reversed.unresolved, reply.unresolved, "seed {seed}");
     }
+}
+
+/// 80 nets that a wall parts. All of them are tried a second time, which takes long.
+#[test]
+fn ar_core_5_a_second_round_can_be_cancelled() {
+    let mut request = board(100 * MM, 100 * MM, 4);
+    for layer in request.layers.clone() {
+        let wall = rect(50 * MM, 0, 51 * MM, 100 * MM);
+        request.obstacles.push(obstacle("W", &layer, wall));
+    }
+    for index in 0..80 {
+        let y = 5 * MM + index * MM;
+        let ends = vec![terminal(20 * MM, y, F), terminal(80 * MM, y, F)];
+        request
+            .nets
+            .push(net(&format!("N{index}"), Pass::Other, ends));
+    }
+    let cancel = CancelToken::new();
+    let mut started = 0;
+    let mut asked = None;
+    std::thread::scope(|scope| {
+        let result = Router::new().route_with(&request, &cancel, |_, _| {
+            started += 1;
+            if started == 80 {
+                asked = Some(Instant::now());
+                // The last net of the first round starts now and needs less than this.
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    cancel.cancel();
+                });
+            }
+        });
+        assert_eq!(result.unwrap_err(), Error::Cancelled);
+    });
+    let waited = asked.unwrap().elapsed();
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
 }

@@ -28,6 +28,18 @@ const SEARCH_REACH: [i64; 3] = [8, 24, 64];
 const POWER_WINDOW_LIMIT: usize = 320;
 const POWER_NODE_LIMIT: usize = 4_000_000;
 const POWER_TIME_LIMIT: Duration = Duration::from_secs(60);
+/// What each group adds to the two limits above in the second round, since each needs a link: a
+/// request may have 1,024.
+const POWER_WINDOWS_PER_GROUP: usize = 2;
+const POWER_NODES_PER_GROUP: usize = 20_000;
+/// Coarse plans of a net in the first round.
+const FIRST_CORRIDORS: usize = 4;
+/// In the second round, coarse plans without a result that a net, and each of its groups, gets. One that is blocked fails
+/// in some milliseconds, one that is only large can take the 4 s of a plan.
+const CORRIDOR_FAILURES: usize = 16;
+const CORRIDOR_FAILURES_PER_GROUP: usize = 4;
+/// Further searches of a window whose path has two holes too close to each other.
+const VIA_SPACING_RETRIES: usize = 6;
 const PROFILE_NETS: usize = 12;
 const PROFILE_ATTEMPTS: usize = 4;
 const PROFILE_WINDOWS: usize = 2;
@@ -53,6 +65,54 @@ struct Copper {
     breakouts: Vec<PadBreakout>,
     branches: Vec<repair::Branch>,
     locked_recipe: bool,
+}
+
+/// Two groups of a net that a track shall join.
+struct Connection<'a, 'b> {
+    request: &'a Request,
+    net: &'a Net,
+    index: usize,
+    bounds: Bounds,
+    layers: &'b [usize],
+    start: &'b [&'b Terminal],
+    end: &'b [&'b Terminal],
+}
+
+/// Where the work on a net ends. The counts are those of `Job::attempt`.
+#[derive(Clone, Copy)]
+struct Limits {
+    windows: usize,
+    nodes: usize,
+    deadline: Instant,
+}
+
+/// The coarse plans of a net that led to nothing.
+struct CorridorFailures {
+    total: usize,
+    groups: Vec<usize>,
+}
+
+impl CorridorFailures {
+    fn new(groups: usize) -> Self {
+        Self {
+            total: 0,
+            groups: vec![0; groups],
+        }
+    }
+
+    fn allows(&self, pair: [usize; 2]) -> bool {
+        self.total < CORRIDOR_FAILURES
+            && pair
+                .iter()
+                .all(|&group| self.groups[group] < CORRIDOR_FAILURES_PER_GROUP)
+    }
+
+    fn add(&mut self, pair: [usize; 2]) {
+        self.total += 1;
+        for group in pair {
+            self.groups[group] += 1;
+        }
+    }
 }
 
 struct BatchWindow<'a> {
@@ -82,6 +142,11 @@ pub(crate) struct Job {
     failed_repairs: HashSet<(u64, usize, Vec<repair::Displacement>)>,
     repaired_pairs: HashSet<(usize, usize)>,
     overlay_revision: usize,
+    /// Whether the nets that stayed open are tried again with more effort. Doing so only when every
+    /// net had its first try keeps what they need from the nets that are easy.
+    second_round: bool,
+    /// The nets for which a second round has more to try.
+    postponed: Vec<bool>,
     cancel: CancelToken,
     #[cfg(test)]
     simulate_batches: bool,
@@ -153,6 +218,8 @@ impl Job {
             failed_repairs: HashSet::new(),
             repaired_pairs: HashSet::new(),
             overlay_revision: 0,
+            second_round: false,
+            postponed: Vec::new(),
             cancel,
             #[cfg(test)]
             simulate_batches: false,
@@ -415,6 +482,138 @@ impl Job {
             .collect())
     }
 
+    fn postpone(&mut self, index: usize) {
+        self.postponed[index] = true;
+    }
+
+    /// The time that a net still has. Both rounds share its limit.
+    fn time_left(&self, index: usize, limit: Duration) -> Duration {
+        if !self.second_round {
+            return limit;
+        }
+        let used = u64::try_from(self.profiles[index].elapsed_us).unwrap_or(u64::MAX);
+        limit.saturating_sub(Duration::from_micros(used))
+    }
+
+    fn spent(&self, limits: Limits) -> bool {
+        self.attempt.windows_built >= limits.windows
+            || self.attempt.grid_nodes >= limits.nodes
+            || Instant::now() >= limits.deadline
+    }
+
+    /// Searches one window and lays the path. A failure adds to the evidence of the net. Returns
+    /// whether the path was laid, and whether both sides had a way into the window.
+    #[allow(clippy::too_many_arguments)] // the connection, its window and the copper it grows
+    fn search_window<'a>(
+        &mut self,
+        connection: &Connection<'a, '_>,
+        grid: &mut Grid,
+        preparation: Instant,
+        distance: i64,
+        copper: &mut Copper,
+        geometry: &mut Geometry<'a>,
+    ) -> Result<(bool, bool), Error> {
+        let Connection {
+            request,
+            net,
+            index,
+            bounds,
+            layers,
+            start,
+            end,
+        } = *connection;
+        self.price_fine_grid(request, net, grid);
+        let search = Search::new(
+            grid,
+            anchors(request, geometry, net, grid, start),
+            anchors(request, geometry, net, grid, end),
+        );
+        let elapsed_us = preparation.elapsed().as_micros();
+        self.metrics.grid_prepare_us += elapsed_us;
+        self.metrics.connection_attempts += 1;
+        let (path, frontier) = self.find_window(&search, elapsed_us, true)?;
+        let anchored = !search.is_empty();
+        if anchored {
+            self.evidence[index].searched += 1;
+            self.metrics.blocked_frontier_windows += usize::from(!frontier.is_empty());
+            self.evidence[index].inspect_frontier(grid, geometry, net, frontier);
+            if path.is_none() && distance >= 4_000_000 {
+                for (anchors, terminals) in [(&search.sources, start), (&search.targets, end)] {
+                    if search.enclosed_anchors(anchors, bounds, request.grid_nm) {
+                        self.evidence[index].enclosed_anchors += 1;
+                        self.metrics.blocked_pad_windows += 1;
+                        self.evidence[index].inspect_pad(request, geometry, net, layers, terminals);
+                    }
+                }
+            }
+        } else {
+            self.metrics.blocked_pad_windows += 1;
+            self.evidence[index].empty_anchors += 1;
+            for (anchors, terminals) in [(&search.sources, start), (&search.targets, end)] {
+                if anchors.is_empty() {
+                    self.evidence[index].inspect_pad(request, geometry, net, layers, terminals);
+                }
+            }
+        }
+        let Search {
+            sources, targets, ..
+        } = search;
+        let path = self.settle(connection, grid, [sources, targets], path, copper, geometry)?;
+        Ok((path.is_some(), anchored))
+    }
+
+    /// Lays a path. When two of its holes are too close to each other, it keeps the place of one,
+    /// closes those around it and searches again, then the same with the other.
+    fn settle<'a>(
+        &mut self,
+        &Connection { request, net, .. }: &Connection<'a, '_>,
+        grid: &mut Grid,
+        [sources, targets]: [Vec<Anchor>; 2],
+        path: Option<Path>,
+        copper: &mut Copper,
+        geometry: &mut Geometry<'a>,
+    ) -> Result<Option<Path>, Error> {
+        let Some(first) = path else {
+            return Ok(None);
+        };
+        if crowded_vias(request, net, grid, &first, geometry).is_none() {
+            return Ok(
+                accept_path(request, net, grid, first.clone(), copper, geometry).then_some(first),
+            );
+        }
+        let edges = grid.edges.clone();
+        for keep in [0, 1] {
+            grid.edges.clone_from(&edges);
+            let mut path = first.clone();
+            for _ in 0..VIA_SPACING_RETRIES / 2 {
+                let Some(places) = crowded_vias(request, net, grid, &path, geometry) else {
+                    break;
+                };
+                let kept = places[keep];
+                grid.block_vias(|at| {
+                    at != kept
+                        && !geometry.reuses_drill(net, at)
+                        && !drills_separate(
+                            at,
+                            net.via_drill_nm,
+                            kept,
+                            net.via_drill_nm,
+                            request.min_hole_to_hole_nm,
+                        )
+                });
+                let search = Search::new(grid, sources.clone(), targets.clone());
+                let Some(next) = self.find(&search, 0)? else {
+                    break;
+                };
+                path = next;
+            }
+            if accept_path(request, net, grid, path.clone(), copper, geometry) {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
     fn find(&mut self, search: &Search<'_>, prepare_us: u128) -> Result<Option<Path>, Error> {
         self.find_window(search, prepare_us, false)
             .map(|(path, _)| path)
@@ -505,6 +704,7 @@ impl Job {
         self.metrics.estimated_corridor_tiles = self.corridor_demand.len();
         self.metrics.corridor_planning_us += demand_started.elapsed().as_micros();
         self.evidence = order.iter().map(|_| planner::Evidence::default()).collect();
+        self.postponed = vec![false; order.len()];
         self.profiles = request
             .nets
             .iter()
@@ -687,6 +887,26 @@ impl Job {
                 }
             }
         }
+        self.second_round = true;
+        self.failed_repairs.clear();
+        for &index in &order {
+            let net = &request.nets[index];
+            let ripup = net.decoupling.is_empty() && request.max_ripups > 0;
+            if pair_for_net[index].is_some()
+                || unresolved[index].is_none()
+                || !(self.postponed[index] || ripup && power_forest(net))
+            {
+                continue;
+            }
+            let active = movement.as_ref().unwrap_or(request);
+            self.try_again(active, bounds, index, &mut routes, &mut unresolved)?;
+            if ripup
+                && unresolved[index].is_some()
+                && self.reroute(active, bounds, index, &mut routes)?
+            {
+                unresolved[index] = None;
+            }
+        }
         if self.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -798,6 +1018,33 @@ impl Job {
         }
         reply.metrics.elapsed_ms = started.elapsed().as_millis();
         Ok(reply)
+    }
+
+    /// Routes an open net again and keeps what gets further than before.
+    fn try_again(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &mut [Option<Copper>],
+        unresolved: &mut [Option<String>],
+    ) -> Result<(), Error> {
+        let progress = |copper: &Copper| {
+            let fed = |pair: &&DecouplingResult| pair.status == "connected";
+            copper.branches.len() + copper.decoupling.iter().filter(fed).count()
+        };
+        let previous = routes[index].take();
+        let demand = self.corridor_demand.clone();
+        self.evidence[index] = planner::Evidence::default();
+        let (copper, reason) = self.route_net(request, bounds, index, routes)?;
+        if reason.is_none() || progress(&copper) > previous.as_ref().map_or(0, progress) {
+            routes[index] = Some(copper);
+            unresolved[index] = reason;
+        } else {
+            routes[index] = previous;
+            self.corridor_demand = demand;
+        }
+        Ok(())
     }
 
     fn try_movement(
@@ -1172,48 +1419,181 @@ impl Job {
             .and(routes[index].as_ref())
             .cloned()
             .unwrap_or_default();
-        let circuit =
-            self.prepare_circuit(request, net, bounds, &layers, &mut geometry, &mut copper)?;
-        if circuit.is_some() {
-            let routed: Vec<_> = copper
-                .decoupling
-                .iter()
-                .filter(|pair| !pair.direct_tracks.is_empty())
-                .collect();
-            let tracks: Vec<_> = routed.iter().flat_map(|pair| &pair.direct_tracks).collect();
-            let pads = routed
-                .iter()
-                .flat_map(|pair| [pair.ic_pad_id.as_str(), pair.capacitor_pad_id.as_str()])
-                .collect();
-            geometry.protect_decoupling(&tracks, &pads);
+        let deadline = Instant::now() + self.time_left(index, POWER_TIME_LIMIT);
+        let circuit = self.prepare_circuit(
+            request,
+            net,
+            bounds,
+            &layers,
+            &mut geometry,
+            &mut copper,
+            deadline,
+        )?;
+        let Some(circuit::Circuit { groups, stranded }) = circuit else {
+            let reason = self.route_groups(
+                request,
+                net,
+                index,
+                bounds,
+                &layers,
+                &net.groups,
+                &mut copper,
+                &mut geometry,
+                deadline,
+            )?;
+            return Ok((copper, reason));
+        };
+        protect_pairs(&mut geometry, &copper.decoupling, &HashSet::new());
+        let mut reason = self.route_groups(
+            request,
+            net,
+            index,
+            bounds,
+            &layers,
+            &groups,
+            &mut copper,
+            &mut geometry,
+            deadline,
+        )?;
+        copper.branches.clear();
+        let rail = groups.concat();
+        if !self.second_round && !stranded.is_empty() {
+            self.postpone(index);
         }
-        let groups = circuit.as_deref().unwrap_or(&net.groups);
-        let circuit_unresolved = copper
-            .incomplete
-            .then(|| "a decoupling island could not reach the rail with one shared via".to_owned());
+        for island in &stranded {
+            if !self.second_round
+                || !self.attach_island(
+                    request,
+                    net,
+                    index,
+                    bounds,
+                    &layers,
+                    routes,
+                    island,
+                    &rail,
+                    &mut copper,
+                    deadline,
+                )?
+            {
+                copper.incomplete = true;
+                reason = Some("a decoupling island could not reach the rail".to_owned());
+            }
+        }
+        Ok((copper, reason))
+    }
+
+    /// Takes an island that no short way with one via joins to the rail there like any other branch.
+    #[allow(clippy::too_many_arguments)] // the net, the island and the copper it grows
+    fn attach_island(
+        &mut self,
+        request: &Request,
+        net: &Net,
+        index: usize,
+        bounds: Bounds,
+        layers: &[usize],
+        routes: &[Option<Copper>],
+        island: &circuit::Island,
+        rail: &[Terminal],
+        copper: &mut Copper,
+        deadline: Instant,
+    ) -> Result<bool, Error> {
+        // The island and the end at the rail are open here. The other pairs stay closed.
+        let ends: HashSet<_> = island
+            .terminals
+            .iter()
+            .chain(rail)
+            .filter_map(|terminal| terminal.pad_id.as_deref())
+            .collect();
+        let mut geometry = accepted_geometry(request, routes);
+        for via in &copper.vias {
+            geometry.add_drill(via.at, via.drill_nm, Some(&net.name));
+        }
+        if net.pass != Pass::Power {
+            for track in &copper.tracks {
+                geometry.add_current_branch(track, net);
+            }
+        }
+        protect_pairs(&mut geometry, &copper.decoupling, &ends);
+        let vias = copper.vias.len();
+        let groups = [island.terminals.clone(), rail.to_vec()];
+        let reason = self.route_power_forest(
+            request,
+            net,
+            index,
+            &groups,
+            bounds,
+            layers,
+            copper,
+            &mut geometry,
+            deadline,
+        )?;
+        copper.branches.clear();
+        if reason.is_some() {
+            return Ok(false);
+        }
+        for &report in &island.reports {
+            let rail_vias = copper.vias[vias..].to_vec();
+            let result = &mut copper.decoupling[report];
+            result.status = "connected";
+            result.reason = None;
+            result.rail_vias = rail_vias;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)] // the net, its groups and the copper it grows
+    fn route_groups<'a>(
+        &mut self,
+        request: &'a Request,
+        net: &'a Net,
+        index: usize,
+        bounds: Bounds,
+        layers: &[usize],
+        groups: &[Vec<Terminal>],
+        copper: &mut Copper,
+        geometry: &mut Geometry<'a>,
+        deadline: Instant,
+    ) -> Result<Option<String>, Error> {
         if groups.len() < 2 {
-            return Ok((copper, circuit_unresolved));
+            return Ok(None);
         }
         if power_forest(net) {
-            let (mut remaining, reason) =
-                self.route_power_forest(request, net, groups, bounds, &layers, &mut geometry)?;
-            copper.incomplete |= remaining.incomplete;
-            copper.tracks.append(&mut remaining.tracks);
-            copper.vias.append(&mut remaining.vias);
-            copper.breakouts.append(&mut remaining.breakouts);
-            if net.decoupling.is_empty() {
-                copper.branches = remaining.branches;
-            }
-            return Ok((copper, circuit_unresolved.or(reason)));
+            return self.route_power_forest(
+                request, net, index, groups, bounds, layers, copper, geometry, deadline,
+            );
         }
+        let filtered;
+        let groups = if groups.iter().flatten().any(|terminal| terminal.via_only) {
+            filtered = usable_groups(net, groups, geometry)
+                .into_iter()
+                .zip(groups)
+                // Without a free place, the search says what blocks them.
+                .map(|(usable, all)| {
+                    if usable.is_empty() {
+                        all.clone()
+                    } else {
+                        usable
+                    }
+                })
+                .collect::<Vec<_>>();
+            &filtered
+        } else {
+            groups
+        };
+        let limits = Limits {
+            windows: SIGNAL_WINDOW_LIMIT,
+            nodes: SIGNAL_NODE_LIMIT,
+            deadline: Instant::now() + self.time_left(index, SIGNAL_TIME_LIMIT),
+        };
+        let whole_board = grid_extent(bounds, bounds, request.grid_nm, request.grid_origin_nm);
         let required = groups.len() - 1;
         let mut linked = 0;
         let mut connected = vec![false; groups.len()];
         let mut newly_connected = Some(first_group(groups));
         let mut pairs = BinaryHeap::new();
         let mut had_window = false;
-        let mut corridor_attempts = 0;
-        let started = Instant::now();
+        let mut corridor_failures = CorridorFailures::new(groups.len());
+        let mut corridors = 0;
         while linked < required {
             if let Some(a) = newly_connected.take() {
                 connected[a] = true;
@@ -1243,7 +1623,7 @@ impl Job {
                     reason.to_owned()
                 };
                 copper.incomplete = true;
-                return Ok((copper, circuit_unresolved.or(Some(reason))));
+                return Ok(Some(reason));
             };
             let original_sizes = copper.sizes();
             'connection: for pad_fallback in [false, true] {
@@ -1266,6 +1646,7 @@ impl Job {
                 let mut oversized = false;
                 let mut has_anchor_pair = false;
                 let mut built_window = false;
+                let mut saw_board = false;
                 let distance = if pad_fallback {
                     group_distance(&source, &target)
                 } else {
@@ -1277,16 +1658,13 @@ impl Job {
                 // path is accepted and adds copper to the geometry.
                 let mut previous_grid = None;
                 for reach in SEARCH_REACH {
-                    if self.attempt.grid_nodes >= SIGNAL_NODE_LIMIT
-                        || self.attempt.windows_built >= SIGNAL_WINDOW_LIMIT
-                        || started.elapsed() >= SIGNAL_TIME_LIMIT
-                    {
+                    if self.spent(limits) {
                         self.evidence[index].budget_limited = true;
                         copper.incomplete = true;
                         let reason = format!(
                             "signal routing search budget reached; linked {linked} of {required} required group connections"
                         );
-                        return Ok((copper, Some(reason)));
+                        return Ok(Some(reason));
                     }
                     let (range, start, end) =
                         route_window(&source, &target, request.grid_nm * reach);
@@ -1308,8 +1686,8 @@ impl Job {
                         bounds,
                         range,
                         request.grid_nm,
-                        &layers,
-                        &geometry,
+                        layers,
+                        geometry,
                         net,
                         previous_grid.as_ref(),
                     ) else {
@@ -1323,48 +1701,26 @@ impl Job {
                     };
                     had_window = true;
                     built_window = true;
-                    self.price_fine_grid(request, net, &mut grid);
-                    let search = Search::new(
-                        &grid,
-                        anchors(request, &geometry, net, &grid, &start),
-                        anchors(request, &geometry, net, &grid, &end),
-                    );
-                    let elapsed_us = preparation.elapsed().as_micros();
-                    self.metrics.grid_prepare_us += elapsed_us;
-                    self.metrics.connection_attempts += 1;
-                    let (path, frontier) = self.find_window(&search, elapsed_us, true)?;
-                    if search.is_empty() {
-                        self.metrics.blocked_pad_windows += 1;
-                        self.evidence[index].empty_anchors += 1;
-                        if search.sources.is_empty() {
-                            self.evidence[index]
-                                .inspect_pad(request, &geometry, net, &layers, &start);
-                        }
-                        if search.targets.is_empty() {
-                            self.evidence[index]
-                                .inspect_pad(request, &geometry, net, &layers, &end);
-                        }
-                    } else {
-                        has_anchor_pair = true;
-                        self.evidence[index].searched += 1;
-                        self.metrics.blocked_frontier_windows += usize::from(!frontier.is_empty());
-                        self.evidence[index].inspect_frontier(&grid, &geometry, net, frontier);
-                        if path.is_none() && distance >= 4_000_000 {
-                            for (anchors, terminals) in
-                                [(&search.sources, &start), (&search.targets, &end)]
-                            {
-                                if search.enclosed_anchors(anchors, bounds, request.grid_nm) {
-                                    self.evidence[index].enclosed_anchors += 1;
-                                    self.metrics.blocked_pad_windows += 1;
-                                    self.evidence[index]
-                                        .inspect_pad(request, &geometry, net, &layers, terminals);
-                                }
-                            }
-                        }
-                    }
-                    if path.is_some_and(|path| {
-                        accept_path(request, net, &grid, path, &mut copper, &mut geometry)
-                    }) {
+                    saw_board |= extent == whole_board;
+                    let connection = Connection {
+                        request,
+                        net,
+                        index,
+                        bounds,
+                        layers,
+                        start: &start,
+                        end: &end,
+                    };
+                    let (laid, anchored) = self.search_window(
+                        &connection,
+                        &mut grid,
+                        preparation,
+                        distance,
+                        copper,
+                        geometry,
+                    )?;
+                    has_anchor_pair |= anchored;
+                    if laid {
                         copper.record_branch([a, b], original_sizes);
                         linked += 1;
                         newly_connected = Some(b);
@@ -1374,63 +1730,68 @@ impl Job {
                         previous_grid = Some(grid);
                     }
                 }
-                if (oversized || long_connection) && (has_anchor_pair || !built_window) {
-                    if corridor_attempts < 4 {
-                        corridor_attempts += 1;
+                let large = oversized || long_connection;
+                // A window on the whole board leaves nothing for a coarse plan to find.
+                if (large || !saw_board) && (has_anchor_pair || !built_window) {
+                    let allowed = if self.second_round {
+                        corridor_failures.allows([a, b])
+                    } else {
+                        large && corridors < FIRST_CORRIDORS
+                    };
+                    if allowed {
+                        corridors += 1;
                         let (_, start, end) = route_window(&source, &target, request.grid_nm * 64);
-                        if self.route_corridor(
+                        let connection = Connection {
                             request,
                             net,
+                            index,
                             bounds,
-                            &layers,
-                            &start,
-                            &end,
-                            &mut copper,
-                            &mut geometry,
-                        )? {
+                            layers,
+                            start: &start,
+                            end: &end,
+                        };
+                        if self.route_corridor(&connection, limits, copper, geometry)? {
                             copper.record_branch([a, b], original_sizes);
                             linked += 1;
                             newly_connected = Some(b);
                             break 'connection;
                         }
+                        corridor_failures.add([a, b]);
+                    } else {
+                        self.postpone(index);
                     }
-                    self.evidence[index].budget_limited = true;
+                    self.evidence[index].budget_limited |= large;
                 }
             }
         }
-        Ok((copper, circuit_unresolved))
+        Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)] // the net, its groups and the copper it grows
     fn route_power_forest<'a>(
         &mut self,
-        request: &Request,
+        request: &'a Request,
         net: &'a Net,
+        index: usize,
         terminals: &[Vec<Terminal>],
         bounds: Bounds,
         layers: &[usize],
+        copper: &mut Copper,
         geometry: &mut Geometry<'a>,
-    ) -> Result<(Copper, Option<String>), Error> {
+        deadline: Instant,
+    ) -> Result<Option<String>, Error> {
         let started = Instant::now();
-        let groups: Vec<Vec<_>> = terminals
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .filter(|port| {
-                        !port.via_only || geometry.terminal_via_clear(net, port.position())
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .collect();
+        let groups = usable_groups(net, terminals, geometry);
         let mut pairs = BinaryHeap::new();
-        for (a, first) in groups
-            .iter()
-            .enumerate()
-            .filter(|(_, group)| !group.is_empty())
-        {
-            if started.elapsed() >= POWER_TIME_LIMIT {
+        for (a, first) in groups.iter().enumerate() {
+            if Instant::now() >= deadline {
                 break;
+            }
+            if first.is_empty() {
+                let blocked: Vec<_> = terminals[a].iter().collect();
+                self.evidence[index].empty_anchors += 1;
+                self.evidence[index].inspect_pad(request, geometry, net, layers, &blocked);
+                continue;
             }
             for (b, second) in groups
                 .iter()
@@ -1439,33 +1800,70 @@ impl Job {
                 .filter(|(_, group)| !group.is_empty())
             {
                 let distance = group_distance(first, second);
-                pairs.push(Reverse((distance, a, b, 0)));
+                pairs.push(Reverse((false, distance, a, b, 0)));
             }
         }
         self.metrics.grid_prepare_us += started.elapsed().as_micros();
+        let whole_board = grid_extent(bounds, bounds, request.grid_nm, request.grid_origin_nm);
         let mut parents: Vec<_> = (0..groups.len()).collect();
         let mut missing = groups.len() - 1;
         let total = missing;
-        let mut windows = 0;
-        let mut grid_nodes = 0;
+        let extra = if self.second_round { groups.len() } else { 0 };
+        let limits = Limits {
+            windows: self.attempt.windows_built
+                + POWER_WINDOW_LIMIT
+                + extra * POWER_WINDOWS_PER_GROUP,
+            nodes: self.attempt.grid_nodes + POWER_NODE_LIMIT + extra * POWER_NODES_PER_GROUP,
+            deadline,
+        };
+        let mut corridor_failures = CorridorFailures::new(groups.len());
         let mut budget_hit = false;
-        let mut copper = Copper::default();
-        while let Some(Reverse((priority, a, b, stage))) = pairs.pop() {
+        // Coarse plans come last, when every pair had its windows: a link that a window finds is
+        // shorter to search and does not depend on a coarse grid.
+        while let Some(Reverse((coarse, priority, a, b, stage))) = pairs.pop() {
             if missing == 0 {
-                return Ok((copper, None));
+                return Ok(None);
             }
             let first = component(&mut parents, a);
             let second = component(&mut parents, b);
             if first == second {
                 continue;
             }
-            if windows >= POWER_WINDOW_LIMIT || started.elapsed() >= POWER_TIME_LIMIT {
+            if self.spent(limits) {
                 budget_hit = true;
                 break;
             }
-            let preparation = Instant::now();
+            let original_sizes = copper.sizes();
             let reach = SEARCH_REACH[stage];
             let (range, start, end) = route_window(&groups[a], &groups[b], request.grid_nm * reach);
+            let connection = Connection {
+                request,
+                net,
+                index,
+                bounds,
+                layers,
+                start: &start,
+                end: &end,
+            };
+            if coarse && !self.second_round {
+                self.postpone(index);
+                break;
+            }
+            if coarse {
+                if corridor_failures.allows([a, b]) {
+                    if self.route_corridor(&connection, limits, copper, geometry)? {
+                        copper.record_branch([a, b], original_sizes);
+                        parents[second] = first;
+                        missing -= 1;
+                        continue;
+                    }
+                    corridor_failures.add([a, b]);
+                }
+                self.evidence[index].budget_limited |= priority > request.grid_nm * 256;
+                continue;
+            }
+            let preparation = Instant::now();
+            let widest = SEARCH_REACH.len() - 1;
             let Some(nodes) = Grid::window_nodes(
                 bounds,
                 range,
@@ -1476,57 +1874,60 @@ impl Job {
                 let elapsed_us = preparation.elapsed().as_micros();
                 self.metrics.grid_prepare_us += elapsed_us;
                 self.skip_window(elapsed_us);
+                self.metrics.oversized_windows += 1;
+                self.evidence[index].oversized += 1;
+                pairs.push(Reverse((true, priority, a, b, widest)));
                 continue;
             };
-            if grid_nodes + nodes > POWER_NODE_LIMIT {
+            if self.attempt.grid_nodes + nodes > limits.nodes {
                 let elapsed_us = preparation.elapsed().as_micros();
                 self.metrics.grid_prepare_us += elapsed_us;
                 self.skip_window(elapsed_us);
                 budget_hit = true;
                 continue;
             }
-            windows += 1;
-            grid_nodes += nodes;
             let mut grid = Grid::build(bounds, range, request.grid_nm, layers, geometry, net)
                 .expect("prepared routing window fits the fixed node limit");
-            self.price_fine_grid(request, net, &mut grid);
-            let search = Search::new(
-                &grid,
-                anchors(request, geometry, net, &grid, &start),
-                anchors(request, geometry, net, &grid, &end),
-            );
-            let elapsed_us = preparation.elapsed().as_micros();
-            self.metrics.grid_prepare_us += elapsed_us;
-            self.metrics.connection_attempts += 1;
-            let original_sizes = copper.sizes();
-            if self
-                .find(&search, elapsed_us)?
-                .is_some_and(|path| accept_path(request, net, &grid, path, &mut copper, geometry))
-            {
+            let (laid, anchored) = self.search_window(
+                &connection,
+                &mut grid,
+                preparation,
+                group_distance(&groups[a], &groups[b]),
+                copper,
+                geometry,
+            )?;
+            if laid {
                 copper.record_branch([a, b], original_sizes);
                 parents[second] = first;
                 missing -= 1;
             } else if let Some(next_reach) = SEARCH_REACH.get(stage + 1) {
                 let penalty = (next_reach - reach) * request.grid_nm;
-                pairs.push(Reverse((priority + penalty, a, b, stage + 1)));
+                pairs.push(Reverse((false, priority + penalty, a, b, stage + 1)));
+            } else if anchored
+                && grid_extent(bounds, range, request.grid_nm, request.grid_origin_nm)
+                    != whole_board
+            {
+                pairs.push(Reverse((true, priority, a, b, widest)));
             }
         }
         if missing == 0 {
-            return Ok((copper, None));
+            return Ok(None);
         }
         copper.incomplete = true;
-        let detail = if budget_hit || started.elapsed() >= POWER_TIME_LIMIT {
+        budget_hit |= self.spent(limits);
+        if budget_hit {
+            self.postpone(index);
+        }
+        self.evidence[index].budget_limited |= budget_hit;
+        let detail = if budget_hit {
             "power routing search budget reached"
         } else {
             "remaining groups have no clearance-safe route in the searched windows"
         };
         let linked = total - missing;
-        Ok((
-            copper,
-            Some(format!(
-                "{detail}; linked {linked} of {total} required group connections"
-            )),
-        ))
+        Ok(Some(format!(
+            "{detail}; linked {linked} of {total} required group connections"
+        )))
     }
 }
 
@@ -1690,6 +2091,42 @@ fn incomplete(reason: &str) -> (Copper, Option<String>) {
 
 fn power_forest(net: &Net) -> bool {
     net.pass == Pass::Power && net.groups.len() > 2
+}
+
+/// The groups without the via places that are blocked, before a window takes only the nearest ones.
+fn usable_groups(
+    net: &Net,
+    groups: &[Vec<Terminal>],
+    geometry: &Geometry<'_>,
+) -> Vec<Vec<Terminal>> {
+    groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .filter(|port| !port.via_only || geometry.terminal_via_clear(net, port.position()))
+                .cloned()
+                .collect()
+        })
+        .collect()
+}
+
+/// Closes the joined pairs to other branches, but for the pads in `open` and the tracks to them.
+fn protect_pairs(geometry: &mut Geometry<'_>, pairs: &[DecouplingResult], open: &HashSet<&str>) {
+    let closed: Vec<_> = pairs
+        .iter()
+        .filter(|pair| {
+            !pair.direct_tracks.is_empty()
+                && !open.contains(pair.ic_pad_id.as_str())
+                && !open.contains(pair.capacitor_pad_id.as_str())
+        })
+        .collect();
+    let tracks: Vec<_> = closed.iter().flat_map(|pair| &pair.direct_tracks).collect();
+    let pads = closed
+        .iter()
+        .flat_map(|pair| [pair.ic_pad_id.as_str(), pair.capacitor_pad_id.as_str()])
+        .collect();
+    geometry.protect_decoupling(&tracks, &pads);
 }
 
 fn component(parents: &mut [usize], mut index: usize) -> usize {
@@ -2075,6 +2512,39 @@ fn new_drills_clear(request: &Request, vias: &[Via]) -> bool {
     })
 }
 
+/// The first two new vias of a path whose holes are too close to each other.
+fn crowded_vias(
+    request: &Request,
+    net: &Net,
+    grid: &Grid,
+    path: &Path,
+    geometry: &Geometry<'_>,
+) -> Option<[Point; 2]> {
+    let changes = path
+        .nodes
+        .windows(2)
+        .filter(|pair| grid.xyz(pair[0]).2 != grid.xyz(pair[1]).2)
+        .map(|pair| grid.point(pair[0]));
+    let vias: Vec<_> = path
+        .source
+        .via_at
+        .into_iter()
+        .chain(changes)
+        .chain(path.target.via_at)
+        .filter(|&at| !geometry.reuses_drill(net, at))
+        .collect();
+    let drill = net.via_drill_nm;
+    vias.iter().enumerate().find_map(|(index, &first)| {
+        vias[index + 1..]
+            .iter()
+            .find(|&&second| {
+                first != second
+                    && !drills_separate(first, drill, second, drill, request.min_hole_to_hole_nm)
+            })
+            .map(|&second| [first, second])
+    })
+}
+
 /// Adds the tracks and vias of a path. Nothing is added when they break a rule.
 fn emit_checked(
     request: &Request,
@@ -2139,4 +2609,56 @@ fn accept_path<'a>(
         }
     }
     true
+}
+
+#[test]
+fn both_rounds_of_a_net_share_its_time() {
+    let square = |side: i64| vec![[0, 0], [side, 0], [side, side], [0, side]];
+    let end = |x_nm| {
+        vec![Terminal {
+            x_nm,
+            y_nm: 5_000_000,
+            layers: vec!["F".to_owned()],
+            ..Terminal::default()
+        }]
+    };
+    let mut request = Request::new(square(10_000_000), vec!["F".to_owned()]);
+    let bounds = Bounds::polygon(&request.outline);
+    for (groups, limit) in [
+        (vec![end(2_000_000), end(8_000_000)], SIGNAL_TIME_LIMIT),
+        (
+            vec![end(2_000_000), end(5_000_000), end(8_000_000)],
+            POWER_TIME_LIMIT,
+        ),
+    ] {
+        let power = groups.len() > 2;
+        request.nets = vec![Net {
+            name: "A".to_owned(),
+            pass: if power { Pass::Power } else { Pass::Other },
+            width_nm: 200_000,
+            clearance_nm: 200_000,
+            via_diameter_nm: 600_000,
+            via_drill_nm: 300_000,
+            groups,
+            ..Net::default()
+        }];
+        for (second_round, used, routed) in [
+            (false, limit, true),
+            (true, limit / 2, true),
+            (true, limit, false),
+        ] {
+            let mut job = Job::new(Backend::Cpu).unwrap();
+            job.second_round = second_round;
+            job.evidence = vec![planner::Evidence::default()];
+            job.postponed = vec![false];
+            job.profiles = vec![NetProfile {
+                elapsed_us: used.as_micros(),
+                ..NetProfile::default()
+            }];
+            let (_, reason) = job.route_net(&request, bounds, 0, &[None]).unwrap();
+            assert_eq!(reason.is_none(), routed, "{reason:?}");
+            assert!(reason.is_none_or(|reason| reason.contains("budget reached")));
+            assert_eq!(job.evidence[0].budget_limited, !routed);
+        }
+    }
 }

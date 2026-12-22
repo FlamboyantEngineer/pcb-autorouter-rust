@@ -33,6 +33,7 @@ pub struct Search<'a> {
     target_bounds: Option<(usize, usize, usize, usize, u32)>,
 }
 
+#[derive(Clone)]
 pub struct Path {
     pub source: Anchor,
     pub target: Anchor,
@@ -215,6 +216,28 @@ impl<'a> Search<'a> {
             Vec::new()
         };
         (path, expanded, frontier)
+    }
+
+    /// What it costs from the sources to each state of the grid. It needs no targets.
+    pub(crate) fn costs(&self) -> Vec<u32> {
+        let mut distances = self.start_costs.clone();
+        let mut open: BinaryHeap<_> = self
+            .start_states
+            .iter()
+            .map(|&state| Reverse((distances[state], state)))
+            .collect();
+        while let Some(Reverse((reached, state))) = open.pop() {
+            if reached != distances[state] {
+                continue;
+            }
+            self.grid.successors(state, |next, cost| {
+                if reached + cost < distances[next] {
+                    distances[next] = reached + cost;
+                    open.push(Reverse((reached + cost, next)));
+                }
+            });
+        }
+        distances
     }
 
     fn failed_frontier(&self, distances: &[u32]) -> Vec<Frontier> {
@@ -828,11 +851,12 @@ pub fn anchors(
                     .map(|p| {
                         let dx = p[1][0].abs_diff(p[0][0]) as f64;
                         let dy = p[1][1].abs_diff(p[0][1]) as f64;
-                        (dx.hypot(dy) * 1000.0 / request.grid_nm as f64).ceil() as u32
+                        (dx.hypot(dy) * 1000.0 / grid.lead_pitch as f64).ceil() as u32
                     })
                     .sum::<u32>()
                     + if terminal.via_only { VIA_COST } else { 0 }
-                    + penalty;
+                    // A penalty is a detour in steps of the fine grid.
+                    + (i64::from(penalty) * request.grid_nm / grid.lead_pitch) as u32;
                 let heading = if points.len() == 1 {
                     NO_HEADING
                 } else {

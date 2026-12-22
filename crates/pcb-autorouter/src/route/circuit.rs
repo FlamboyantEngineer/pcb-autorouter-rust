@@ -4,8 +4,24 @@ use super::{
 };
 
 const CIRCUIT_WINDOW_NODES: usize = 30_000;
-const CIRCUIT_ATTEMPTS: usize = 96;
+/// Searches that each pair, and each island on its way to the rail, has for itself.
+const CIRCUIT_ATTEMPTS_EACH: usize = 8;
+/// Further searches that the pairs of a net share, so that blocked ones stay cheap.
+const CIRCUIT_ATTEMPTS_SHARED: usize = 96;
 const LOCAL_DISTANCE_NM: i64 = 12_000_000;
+
+/// The groups of a net after its supply pins and capacitors are joined.
+pub(super) struct Circuit {
+    pub(super) groups: Vec<Vec<Terminal>>,
+    pub(super) stranded: Vec<Island>,
+}
+
+/// Joined pads that no short way with one via takes to the rail.
+pub(super) struct Island {
+    pub(super) terminals: Vec<Terminal>,
+    /// Its pairs in `Copper::decoupling`.
+    pub(super) reports: Vec<usize>,
+}
 
 struct CircuitSearch<'a, 'b> {
     request: &'a Request,
@@ -14,10 +30,13 @@ struct CircuitSearch<'a, 'b> {
     layers: &'b [usize],
     geometry: &'b mut Geometry<'a>,
     copper: &'b mut Copper,
+    deadline: Instant,
     attempts: usize,
+    shared_attempts: usize,
 }
 
 impl Job {
+    #[allow(clippy::too_many_arguments)] // the job, the net and the copper it grows
     pub(super) fn prepare_circuit<'a>(
         &mut self,
         request: &'a Request,
@@ -26,7 +45,8 @@ impl Job {
         layers: &[usize],
         geometry: &mut Geometry<'a>,
         copper: &mut Copper,
-    ) -> Result<Option<Vec<Vec<Terminal>>>, Error> {
+        deadline: Instant,
+    ) -> Result<Option<Circuit>, Error> {
         if net.decoupling.is_empty() {
             return Ok(None);
         }
@@ -37,7 +57,9 @@ impl Job {
             layers,
             geometry,
             copper,
+            deadline,
             attempts: 0,
+            shared_attempts: CIRCUIT_ATTEMPTS_SHARED,
         }
         .prepare(self)
         .map(Some)
@@ -56,11 +78,12 @@ fn pad_group(groups: &[Vec<Terminal>], id: &str) -> Option<(usize, Vec<Terminal>
 }
 
 impl CircuitSearch<'_, '_> {
-    fn prepare(&mut self, router: &mut Job) -> Result<Vec<Vec<Terminal>>, Error> {
+    fn prepare(&mut self, router: &mut Job) -> Result<Circuit, Error> {
         let mut groups = self.net.groups.clone();
         let mut parents: Vec<_> = (0..groups.len()).collect();
         let mut local = Vec::new();
         for pair in &self.net.decoupling {
+            self.attempts = CIRCUIT_ATTEMPTS_EACH;
             let mut result = DecouplingResult {
                 net: self.net.name.clone(),
                 id: pair.id.clone(),
@@ -144,6 +167,7 @@ impl CircuitSearch<'_, '_> {
                 rail.push(index);
             }
         }
+        let mut stranded = Vec::new();
         for chunk in islands.chunk_by(|first, second| first.0 == second.0) {
             let island = chunk[0].0;
             if rail.contains(&island) {
@@ -162,6 +186,7 @@ impl CircuitSearch<'_, '_> {
             targets.sort_unstable();
             let via_start = self.copper.vias.len();
             let mut attached = false;
+            self.attempts = CIRCUIT_ATTEMPTS_EACH;
             for (_, index) in targets.into_iter().take(4) {
                 if self.uplink(router, &groups[island], &groups[index])? {
                     attached = true;
@@ -175,18 +200,21 @@ impl CircuitSearch<'_, '_> {
                 } else {
                     result.status = "rail_failed";
                     result.reason =
-                        Some("direct copper retained; no bounded single-via rail connection");
+                        Some("direct copper retained; no clearance-safe rail connection");
                 }
             }
-            self.copper.incomplete |= !attached;
             // Do not expose a merged island's pads for independent future rail
             // branches. A successful island is represented by its rail root.
-            groups[island].clear();
+            let terminals = std::mem::take(&mut groups[island]);
+            if !attached {
+                stranded.push(Island {
+                    terminals,
+                    reports: chunk.iter().map(|&(_, report)| report).collect(),
+                });
+            }
         }
-        Ok(groups
-            .into_iter()
-            .filter(|group| !group.is_empty())
-            .collect())
+        groups.retain(|group| !group.is_empty());
+        Ok(Circuit { groups, stranded })
     }
 
     fn same_layer(
@@ -253,10 +281,13 @@ impl CircuitSearch<'_, '_> {
         targets: &[Terminal],
         layers: &[usize],
     ) -> Result<bool, Error> {
-        if self.attempts >= CIRCUIT_ATTEMPTS || sources.is_empty() || targets.is_empty() {
+        if sources.is_empty()
+            || targets.is_empty()
+            || self.attempts + self.shared_attempts == 0
+            || Instant::now() >= self.deadline
+        {
             return Ok(false);
         }
-        self.attempts += 1;
         let started = Instant::now();
         let (range, start, end) = route_window(sources, targets, self.request.grid_nm * 8);
         let Some(nodes) = Grid::window_nodes(
@@ -272,6 +303,11 @@ impl CircuitSearch<'_, '_> {
         if nodes > CIRCUIT_WINDOW_NODES {
             router.skip_window(started.elapsed().as_micros());
             return Ok(false);
+        }
+        if self.attempts > 0 {
+            self.attempts -= 1;
+        } else {
+            self.shared_attempts -= 1;
         }
         let mut grid = Grid::build(
             self.bounds,
