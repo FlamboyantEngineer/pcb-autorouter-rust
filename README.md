@@ -163,7 +163,7 @@ python3 scripts/clean-build.py clippy --locked --workspace --all-targets -- -D w
 
 Every call starts with a clean local `target` and holds a lock until its last stage ends. `:::` separates
 stages that share one cleanup, and `--preview` shows what would be cleaned. Formatting alone can use
-`cargo fmt --all --check`.
+`cargo fmt --check`.
 
 ## License
 

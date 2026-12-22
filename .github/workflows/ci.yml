@@ -47,7 +47,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
       - name: Format
         working-directory: pcb-autorouter-rust
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Lint, test, document and check the library for the web in one clean build
         working-directory: pcb-autorouter-rust
         env:
