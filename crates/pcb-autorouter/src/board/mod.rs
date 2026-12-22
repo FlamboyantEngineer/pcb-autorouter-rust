@@ -1,6 +1,5 @@
 //! From a board of `ecad-model` to a routing job, and from the reply back to tracks and vias.
 
-mod again;
 mod areas;
 mod checked;
 #[cfg(feature = "edit")]
@@ -34,7 +33,7 @@ use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
 use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
-pub use movable::{Movable, Shifted};
+pub use movable::Movable;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
 pub use select::{NetKind, NetSelect};
 use shapes::{Region, point};
@@ -267,12 +266,6 @@ impl Plan {
         let groups = self.request.length_matches.iter();
         let groups = groups.map(|group| group.nets.clone());
         pairs.chain(groups).filter(|nets| nets.len() > 1).collect()
-    }
-
-    /// The tracks and vias of the board that the reply shifts. The new copper of [`copper`](Self::copper) fits only
-    /// when they are shifted too.
-    pub fn shifted(&self, board: &Board, reply: &Reply) -> Shifted {
-        movable::shifted(board, &reply.moves)
     }
 
     /// Adds the new tracks and vias of a reply to the board, and shifts those that made room.

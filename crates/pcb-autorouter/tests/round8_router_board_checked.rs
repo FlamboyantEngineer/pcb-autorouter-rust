@@ -214,6 +214,8 @@ fn a_slot_that_is_longer_than_its_land_is_in_the_way_on_that_side() {
 /// A track of B beside the only way for A, which it can leave.
 fn shift_board() -> Board {
     let mut board = blank(&["A", "B", "GND"], 2);
+    // Too low for A to pass above the pads of B, with exactly the clearance.
+    board.outlines = vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 9.8))];
     board.pads = vec![
         pad(0, 0.9, 5.0),
         pad(0, 19.1, 5.0),
@@ -300,96 +302,7 @@ fn the_pours_are_filled_around_shifted_copper_that_stays() {
     assert!(space >= 199_000.0, "{space}");
 }
 
-/// The changes that `Plan::shifted` names are those of `Plan::apply`.
-#[test]
-fn a_plan_says_what_shifts() {
-    let mut board = shift_board();
-    board.zones.pop();
-    let plan = Plan::new(&board, &shift_options()).unwrap();
-    let reply = route(&plan.request).unwrap();
-    let Shifted { tracks, vias } = plan.shifted(&board, &reply);
-    assert_eq!((tracks.len(), vias.len()), (reply.moves.len(), 0));
-    assert!(!tracks.is_empty(), "{tracks:?}");
-    let mut routed = board.clone();
-    plan.apply(&mut routed, &reply);
-    for (index, track) in tracks {
-        assert_eq!(routed.tracks[index], track);
-        assert_eq!(track.net, Some(1));
-        board.tracks[index] = track;
-    }
-    assert_eq!(routed.tracks[..board.tracks.len()], board.tracks);
-}
-
-/// AR-BRD-25
-#[test]
-fn options_follow_the_pads_and_nets_of_a_board_that_changed() {
-    let mut from = blank(&["N0", "N1", "N2"], 2);
-    from.components = ["U1", "C1"]
-        .map(|name| Component {
-            designator: name.to_owned(),
-            ..Component::default()
-        })
-        .into();
-    let part = |part, number: &str, pad| Pad {
-        component: Some(part),
-        number: number.to_owned(),
-        ..pad
-    };
-    from.pads = vec![
-        part(0, "1", pad(0, 3.0, 5.0)),
-        part(0, "2", pad(0, 17.0, 5.0)),
-        part(1, "1", pad(1, 3.0, 8.0)),
-        pad(1, 17.0, 8.0),
-    ];
-    let options = BoardOptions {
-        nets: NetSelect::Any(vec![vec![0, 2].into(), NetSelect::Name("X".into())]),
-        connection: Some([0, 1]),
-        movable: Some(Movable {
-            nets: NetSelect::Not(Box::new(vec![1].into())),
-            region: None,
-            distance: 1,
-        }),
-        passes: [
-            (1, pcb_autorouter::Pass::Fast),
-            (2, pcb_autorouter::Pass::Power),
-        ]
-        .into(),
-        vias_in_pads: vec![0, 3, 9],
-        capacitors: vec![[0, 2], [0, 7]],
-        ..BoardOptions::default()
-    };
-    assert_eq!(
-        options.for_changed_board(&from, &from).unwrap(),
-        BoardOptions {
-            vias_in_pads: vec![0, 3],
-            capacitors: vec![[0, 2]],
-            ..options.clone()
-        }
-    );
-
-    // The order of everything is another one, one net is gone, and the first part moved.
-    let mut to = from.clone();
-    to.nets = vec![from.nets[1].clone(), from.nets[0].clone()];
-    to.components.reverse();
-    to.pads.reverse();
-    for pad in &mut to.pads {
-        pad.net = pad.net.map(|net| 1 - net);
-        pad.component = pad.component.map(|part| 1 - part);
-    }
-    to.pads[3].position = Point::from_mm(4.0, 5.0);
-    let moved = options.for_changed_board(&from, &to).unwrap();
-    assert_eq!(moved.nets.nets(&to), [1]);
-    assert_eq!(moved.connection, Some([3, 2]));
-    assert_eq!(moved.movable.unwrap().nets.nets(&to), [1]);
-    assert_eq!(moved.passes, [(0, pcb_autorouter::Pass::Fast)].into());
-    assert_eq!(moved.vias_in_pads, [3, 0]);
-    assert_eq!(moved.capacitors, [[3, 1]]);
-
-    to.pads.pop();
-    assert!(options.for_changed_board(&from, &to).is_err());
-}
-
-/// AR-DP-8, AR-LEN-5
+/// AR-BRD-34, AR-DP-8, AR-LEN-5
 #[test]
 fn a_plan_names_the_nets_that_belong_together() {
     let mut board = blank(&["D_P", "D_N", "A", "B", "C"], 2);

@@ -255,7 +255,7 @@ fn nets_that_share_a_name_are_open() {
     assert_eq!(route_board(&mut board, &options).unwrap().open, skipped);
 }
 
-/// AR-BRD-26
+/// AR-BRD-32
 #[test]
 fn a_pad_without_a_shape_leaves_its_net_open() {
     let mut board = blank(&["A"], 1);
@@ -306,7 +306,7 @@ fn a_hole_in_a_stronger_pour_does_not_reach_the_plane() {
     }
 }
 
-/// AR-BRD-27
+/// AR-BRD-33
 #[test]
 fn a_net_in_one_piece_gets_a_via_to_its_plane() {
     let mut board = blank(&["GND"], 4);
@@ -331,7 +331,7 @@ fn a_net_in_one_piece_gets_a_via_to_its_plane() {
     assert_eq!(routed.open, plan.skipped);
 }
 
-/// AR-BRD-28
+/// AR-BRD-30
 #[test]
 fn the_direction_of_a_hole_does_not_count() {
     let square = |low: f64, high: f64, turned: bool| {
@@ -405,7 +405,7 @@ fn assert_routed(board: &Board, options: &BoardOptions, what: &str) {
     assert_eq!(reply.unresolved, [], "{what}");
 }
 
-/// AR-BRD-29
+/// AR-BRD-31
 #[test]
 fn one_odd_item_does_not_stop_the_rest() {
     let options = BoardOptions::default();
@@ -471,7 +471,7 @@ fn one_odd_item_does_not_stop_the_rest() {
     assert_routed(&board, &approved, "a via in a pad without copper");
 }
 
-/// AR-BRD-29
+/// AR-BRD-31
 #[test]
 fn a_net_that_the_board_does_not_have_is_no_net() {
     let mut board = two();
@@ -499,7 +499,7 @@ fn a_net_that_the_board_does_not_have_is_no_net() {
     assert_eq!(routed.open, []);
 }
 
-/// AR-BRD-29
+/// AR-BRD-31
 #[test]
 fn numbers_that_no_board_has_are_an_error() {
     let invalid = |board: &Board, options: &BoardOptions| {

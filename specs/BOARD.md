@@ -15,8 +15,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-4** A pour is no obstacle: it is filled again after routing. A zone whose one fill is its outline with the
   same holes, and a zone of a component, is a fixed area and stays in the way.
 - **AR-BRD-5** A keep-out for tracks or for vias keeps both away. Other keep-outs do not count.
-- **AR-BRD-28** The direction in which an outline or a hole is drawn has no meaning.
-- **AR-BRD-29** One odd item does not refuse the board. A hole of size 0 is no hole. Copper more than 2 m from the
+- **AR-BRD-30** The direction in which an outline or a hole is drawn has no meaning.
+- **AR-BRD-31** One odd item does not refuse the board. A hole of size 0 is no hole. Copper more than 2 m from the
   origin is cut off there. A net number that the board does not have counts as no net. A capacitor pair that is
   named twice counts once, and a pad without copper cannot be in `vias_in_pads`. The outline, the grid and the
   distances in the options have to be inside the [limits](REQUEST.md) of a request.
@@ -66,16 +66,16 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 - **AR-BRD-19** With `connection`, a call routes between two pads of one net and leaves the rest of the net as it is. `nets`
   does not count then. Pads that are connected already give an empty job.
-- **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#no-room), in a
+- **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#making-room), in a
   region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
   the pads to connect are taken.
 - **AR-BRD-21** `capacitors` names pairs of a supply pin and a capacitor. They come before those of AR-BRD-10. A pair whose pads
   are not both open on one net is ignored.
 - **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
 - **AR-BRD-23** `negotiate` is on: nets are [laid at once](ROUTING.md#all-nets-at-once) first. In a plain request it is off.
-- **AR-BRD-26** A net stays open when one of its pads should have copper but has a size of 0 or is more than 2 m from the
+- **AR-BRD-32** A net stays open when one of its pads should have copper but has a size of 0 or is more than 2 m from the
   origin. So does `connection` when one of its pads has no copper.
-- **AR-BRD-27** A net whose pads are all connected is in the job when it has a plane that they do not reach, filled or not:
+- **AR-BRD-33** A net whose pads are all connected is in the job when it has a plane that they do not reach, filled or not:
   it gets a via. When there is no place for one, it stays open.
 
 ## Packages
@@ -89,11 +89,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
 - **AR-BRD-14** New vias are covered by solder mask.
-- **AR-BRD-25** Pads and nets in the options are indices of one board. `BoardOptions::for_changed_board` finds them again on
-  a later state of it: nets by name, pads by part, number and net, and by their place when several fit. What is
-  gone is left out. A `connection` whose pad is gone is an error.
-- **AR-BRD-30** `Plan::bonds` names the nets that are routed together
-  or not at all, and `Plan::shifted` the copper that made room.
+- **AR-BRD-34** `Plan::bonds` names the nets that are routed together or not at all.
 
 ## Boards that change meanwhile
 
@@ -105,9 +101,6 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.
 - **AR-BRD-26** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
-- **AR-BRD-23** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
-  the defaults. `Autoroute::route` gives the new copper as changes.
-- **AR-BRD-24** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
   everything that fits. When the router fails it gives no changes, and `errors` has the reason.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
