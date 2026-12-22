@@ -1,20 +1,11 @@
 use serde_json::json;
 
 use super::Gpu;
-use crate::GpuOptions;
 use crate::geometry::{Bounds, Geometry};
 use crate::grid::Grid;
 use crate::octilinear::{DIRECTIONS, NO_HEADING, VIA_COST, step_cost};
 use crate::protocol::Request;
 use crate::search::{Anchor, Path, Search};
-
-/// The adapter that `PCB_AUTOROUTER_GPU_ADAPTER` names, such as `llvmpipe` for Mesa on the CPU.
-fn options() -> GpuOptions {
-    GpuOptions {
-        adapter: std::env::var("PCB_AUTOROUTER_GPU_ADAPTER").ok(),
-        ..GpuOptions::default()
-    }
-}
 
 fn anchor(grid: &Grid, x: usize, y: usize, layer: usize, heading: usize, cost: u32) -> Anchor {
     let node = grid.node(x, y, layer);
@@ -122,7 +113,10 @@ fn packed_search_preserves_cost_and_order_for_heterogeneous_windows() {
         .collect();
     assert!(expected[0].is_some() && expected[1].is_some());
     assert_eq!(expected[2..], [None, None]);
-    let gpu = Gpu::new(&options()).unwrap();
+    let gpu = Gpu::new(&crate::gpu::test_options(|key| std::env::var(key).ok())).unwrap();
+    if let Ok(api) = std::env::var("PCB_AUTOROUTER_GPU_API") {
+        assert!(gpu.api.eq_ignore_ascii_case(&api), "selected {}", gpu.api);
+    }
     let (paths, batched_dispatches) = gpu.search_batch(&searches).unwrap();
     let actual: Vec<_> = paths
         .iter()

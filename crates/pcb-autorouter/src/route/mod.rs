@@ -98,11 +98,7 @@ impl Copper {
 impl Job {
     #[cfg(test)]
     pub(crate) fn new(backend: Backend) -> Result<Self, Error> {
-        // The adapter that this names, such as `llvmpipe` for Mesa on the CPU.
-        let options = GpuOptions {
-            adapter: std::env::var("PCB_AUTOROUTER_GPU_ADAPTER").ok(),
-            ..GpuOptions::default()
-        };
+        let options = crate::gpu::test_options(|key| std::env::var(key).ok());
         Self::start(backend, None, &options, CancelToken::default())
     }
 

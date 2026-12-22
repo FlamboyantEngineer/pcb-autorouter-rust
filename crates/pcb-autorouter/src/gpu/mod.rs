@@ -36,6 +36,39 @@ pub enum GpuApi {
     Metal,
 }
 
+#[cfg(test)]
+pub(crate) fn test_options(read: impl Fn(&str) -> Option<String>) -> GpuOptions {
+    let api = read("PCB_AUTOROUTER_GPU_API").map(|name| match name.to_ascii_lowercase().as_str() {
+        "dx12" => GpuApi::Dx12,
+        "vulkan" => GpuApi::Vulkan,
+        "metal" => GpuApi::Metal,
+        _ => panic!("unknown PCB_AUTOROUTER_GPU_API, use dx12, vulkan or metal"),
+    });
+    GpuOptions {
+        adapter: read("PCB_AUTOROUTER_GPU_ADAPTER"),
+        api,
+        ..GpuOptions::default()
+    }
+}
+
+#[test]
+fn gpu_tests_honor_the_requested_api() {
+    for (name, expected) in [
+        ("dx12", GpuApi::Dx12),
+        ("Vulkan", GpuApi::Vulkan),
+        ("metal", GpuApi::Metal),
+    ] {
+        let options =
+            test_options(|key| (key == "PCB_AUTOROUTER_GPU_API").then(|| name.to_owned()));
+        assert_eq!(options.api, Some(expected));
+    }
+    assert_eq!(test_options(|_| None), GpuOptions::default());
+    let options =
+        test_options(|key| (key == "PCB_AUTOROUTER_GPU_ADAPTER").then(|| "llvmpipe".into()));
+    assert_eq!(options.adapter.as_deref(), Some("llvmpipe"));
+    assert_eq!(options.api, None);
+}
+
 #[derive(Default)]
 pub(crate) struct WindowResult {
     pub(crate) path: Option<Path>,

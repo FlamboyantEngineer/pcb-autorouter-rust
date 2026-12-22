@@ -21,3 +21,26 @@ The tests that need a GPU are ignored by default. They run on Mesa's software dr
 sudo apt-get install mesa-vulkan-drivers
 PCB_AUTOROUTER_GPU_ADAPTER=llvmpipe python3 scripts/clean-build.py test --locked --workspace --all-features -- --include-ignored
 ```
+
+Set `PCB_AUTOROUTER_GPU_API` to `dx12`, `vulkan` or `metal` to test a specific API. The hardware
+tests check which API opened. With the variable unset, the device chooses in its usual order.
+
+### Windows hardware measurements
+
+On Windows 11 24H2, an NVIDIA RTX A2000 8GB Laptop GPU with driver 32.0.15.9671 ran the
+ignored search tests with both DX12 and Vulkan. The packed search matched CPU path costs.
+The machine also had Intel UHD Graphics with driver 32.0.101.7088. No run selected that adapter.
+
+These are single elapsed times in milliseconds for `Router::route_with` on generated boards.
+Each process started with a fresh router, so times include device startup. The router crate
+used optimization level 1. Other builds were running on the same machine.
+
+| Copper layers | Chosen connections | CPU | DX12 | Vulkan |
+| --- | --- | --- | --- | --- |
+| 2 | 1 | 94 | 3386 | 2710 |
+| 4 | 1 | 112 | 4254 | 1404 |
+| 6 | 3 | 771 | 1629 | 1407 |
+
+For each row the track and via lists were identical across all three runs. On a larger
+board both GPU APIs left more nets unresolved than the CPU. Equal path costs in a search
+do not guarantee identical routing of an entire board. `Backend::Auto` still uses the CPU.
