@@ -165,3 +165,65 @@ fn copper_goes_back_when_the_net_that_needed_room_is_taken_out() {
     assert_eq!(reply.tracks, []);
     assert_eq!(reply.moves, []);
 }
+
+/// Of three nets that each needed room, the second one is still there in the end.
+#[test]
+fn the_copper_of_each_net_goes_back_when_it_can() {
+    let mut request = Request::new(rect(0, 0, 20 * MM, 30 * MM), vec!["F".into()]);
+    request.backend = Backend::Cpu;
+    let mut items = Vec::new();
+    for row in 0..3 {
+        // No way around through the next row.
+        let border = wall(rect(-MM, row * 10 * MM - 300_000, 21 * MM, row * 10 * MM));
+        request.obstacles.push(border);
+        let up = |[x, y]: Point| [x, y + row * 10 * MM];
+        let part = board(MM, 400_000, 1_500_000);
+        for mut item in part.obstacles {
+            item.polygon = item.polygon.into_iter().map(up).collect();
+            if let Some(track) = &mut item.straight_track {
+                [track.start, track.end] = [up(track.start), up(track.end)];
+                item.net = format!("OLD{row}");
+                item.item_id = item.item_id.map(|id| format!("{row}{id}"));
+            }
+            request.obstacles.push(item);
+        }
+        for mut item in part.movement.unwrap().items {
+            item.id = format!("{row}{}", item.id);
+            item.fingerprint.clone_from(&item.id);
+            item.net = format!("OLD{row}");
+            if let MovementGeometry::Track { start, end, .. } = &mut item.geometry {
+                [*start, *end] = [up(*start), up(*end)];
+            }
+            items.push(item);
+        }
+        let mut net = part.nets[0].clone();
+        net.name = format!("NEW{row}");
+        for end in net.groups.iter_mut().flatten() {
+            end.y_nm += row * 10 * MM;
+        }
+        request.nets.push(net);
+    }
+    request.movement = Some(MovementScope {
+        version: 1,
+        region: [0, 0, 20 * MM, 30 * MM],
+        max_displacement_nm: 1_500_000,
+        items,
+    });
+    let rows = |reply: &Reply| {
+        let rows = reply.moves.iter().map(|edit| edit.id[..1].to_owned());
+        rows.collect::<std::collections::BTreeSet<_>>()
+    };
+    let reply = route(&request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(rows(&reply), ["0", "1", "2"].map(str::to_owned).into());
+    for name in ["NEW0", "NEW2"] {
+        request.length_matches.push(LengthMatch {
+            nets: vec![name.into()],
+            max_length_nm: Some(MM),
+            ..LengthMatch::default()
+        });
+    }
+    let reply = route(&request).unwrap();
+    assert_eq!(reply.unresolved.len(), 2);
+    assert_eq!(rows(&reply), ["1".to_owned()].into());
+}

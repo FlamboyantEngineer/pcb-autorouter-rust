@@ -68,7 +68,8 @@
   their fixed ends, and a through via with its tracks. Both stay in the region and within the travel, and keep
   all their connections. The tracks that a shifted one meets keep their direction and get longer or shorter. A joint of three tracks, a joint with other copper, and a net that is being
   routed do not move. A shift that would turn a track around, or make a corner at a moved via sharper than 45
-  degrees and than it was, is not made. Copper goes back when the net that needed the room has no tracks in the end.
+  degrees and than it was, is not made. The copper of each net
+  goes back when nothing needs the room in the end.
 
 ## Clean-up
 

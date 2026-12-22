@@ -923,15 +923,17 @@ impl Job {
                 result.reason = Some("pair_length_or_skew_unmet");
             }
         }
-        if !moves.is_empty() {
+        // One net's copper can go back only after that of another, so ask again after each step.
+        for _ in 0..MOVEMENT_JOB_LIMIT {
+            // All copper first, then that of each net, then a few steps on the way back.
+            let choices = moves.len() + 4;
             let cleanup = crate::shove::cleanup_candidates(request, &moves)
-                .take(4)
+                .take(choices)
                 .find(|candidate| {
                     movement_clear(&candidate.request, &routes, &moves, &candidate.moves)
                 });
-            if let Some(candidate) = cleanup {
-                moves = candidate.moves;
-            }
+            let Some(candidate) = cleanup else { break };
+            moves = candidate.moves;
         }
         let backend = if self.gpu.is_some() { "gpu" } else { "cpu" };
         self.metrics.profiled_net_count = self.profiles.len();
