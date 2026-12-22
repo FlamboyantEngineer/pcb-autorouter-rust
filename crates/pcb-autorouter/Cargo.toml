@@ -12,13 +12,14 @@ categories = ["algorithms", "wasm"]
 
 [features]
 default = ["board"]
-# Jobs from boards of `ecad-model`, and the result back.
-board = ["dep:ecad-model"]
+# Jobs from boards of `ecad-model`, and the result back. Pours.
+board = ["dep:ecad-model", "dep:i_overlay"]
 # Search on a GPU with wgpu.
 gpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu"]
 
 [dependencies]
 ecad-model = { workspace = true, optional = true }
+i_overlay = { version = "9.3.0", default-features = false, optional = true }
 bytemuck = { version = "1", optional = true }
 pollster = { version = "0.4", optional = true }
 serde = { workspace = true }

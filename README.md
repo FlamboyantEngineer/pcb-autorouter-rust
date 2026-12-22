@@ -17,6 +17,10 @@ gives the same to other languages, as JSON.
 | <img src="docs/images/open.webp" width="400" alt="The same board before routing: only pads"> | <img src="docs/images/supply.webp" width="400" alt="The supply net in full colour: each supply pin runs straight to its capacitor, with one via on the way"> |
 | The board as it came in. | The supply net: each pin goes to its capacitor first, and one via takes both to the plane. |
 
+<img src="docs/images/poured.webp" width="640" alt="The top layer with a ground pour: it flows around tracks and pads of other nets, and joins the ground pads with narrow bridges">
+
+*The top layer with a ground pour.*
+
 [How the pictures are made](docs/images/README.md).
 
 ## What it does
@@ -26,6 +30,8 @@ gives the same to other languages, as JSON.
 | Tracks | Horizontal, vertical and 45 degrees, on a grid, with exact clearances to the copper, the board edge and other holes |
 | Vias | Through all layers. Never in a pad, unless the job approves that pad |
 | Ways out of pads | Along a long pad, outward from a package, or to a via between the balls of a grid array |
+| Choice of nets | One net, or many by name, prefix, class, kind or part. Call it again for the next group |
+| Pours | Ground planes, supplies that share a plane, and copper areas, filled with clearances and thermal reliefs |
 | Order | Power, then fast signals, then the others; the nets with the fewest ways out first |
 | Differential pairs | Side by side on one layer, with limits on length and difference in length |
 | Capacitors | Supply pin to capacitor first, then one via for both |
@@ -34,7 +40,7 @@ gives the same to other languages, as JSON.
 | GPU | Optional search with DirectX 12, Vulkan or Metal |
 
 It does not do buried or blind vias, rounded corners, pairs that change layer, or lengths matched over a group of
-nets. It does not fill pours and does not replace the design rule check of the design tool: run that on the
+nets. It does not replace the design rule check of the design tool: run that on the
 result.
 
 ## Install
@@ -56,7 +62,7 @@ Rust 1.95 or newer.
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `board` | yes | Jobs from boards of `ecad-model`. Without it, `serde` is the only dependency |
+| `board` | yes | Jobs from boards of `ecad-model`, and pours, with `i_overlay`. Without it, `serde` is the only dependency |
 | `gpu` | no | GPU search, with `wgpu` |
 
 ## Use
@@ -98,6 +104,28 @@ assert_eq!(board.tracks.len(), 1);
 
 `BoardOptions` also has sizes for net classes and nets, the grid, the layers, the nets to route and what to do
 with differential pairs. `Plan::skipped` names the nets that were left out.
+
+Choose the nets of each call to route in the order you want, and make pours between two calls:
+
+```rust
+# #[cfg(feature = "board")]
+# fn step(mut board: ecad_model::board::Board) -> Result<(), pcb_autorouter::Error> {
+use pcb_autorouter::board::{BoardOptions, NetKind, NetSelect, Plan, add_pours, fill_pours, suggest_pours};
+
+let mut options = BoardOptions::default();
+let ground = NetSelect::Kind(NetKind::Ground);
+for nets in [NetSelect::prefix("DDR_"), NetSelect::Component("U3".into()), NetSelect::All.except(ground)] {
+    options.nets = nets;
+    let plan = Plan::new(&board, &options)?;
+    let reply = pcb_autorouter::route(&plan.request)?;
+    plan.apply(&mut board, &reply);
+}
+let pours = suggest_pours(&board); // ground on the free layers, or your own list
+add_pours(&mut board, &pours, &options)?;
+fill_pours(&mut board, &options)?;
+# Ok(())
+# }
+```
 
 Or describe the job yourself, without a board.
 
