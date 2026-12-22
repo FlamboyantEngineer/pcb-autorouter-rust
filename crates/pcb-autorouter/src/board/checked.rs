@@ -43,6 +43,8 @@ pub struct Routed {
     pub mended: Vec<NetId>,
     /// Nets that were taken back because nothing else kept the pours whole.
     pub withheld: Vec<NetId>,
+    /// Nets that are laid together or not at all: pairs, and groups with matched lengths.
+    pub bonds: Vec<BTreeSet<NetId>>,
 }
 
 /// Routes the chosen nets, fills the pours again, and makes sure that no pads are parted that were connected
@@ -185,6 +187,8 @@ pub fn route_board_with(
                 .unwrap_or_else(|| "Its pour does not reach all of its pads".to_owned()),
         })
         .collect();
+    work.bonds.sort();
+    work.bonds.dedup();
     let routed = Routed {
         reply,
         first_track: work.base.tracks.len(),
@@ -193,6 +197,7 @@ pub fn route_board_with(
         detours: detours.into_iter().collect(),
         mended: mended.into_iter().collect(),
         withheld: withheld.into_iter().collect(),
+        bonds: std::mem::take(&mut work.bonds),
     };
     *board = state.board;
     Ok(routed)

@@ -6,8 +6,8 @@ use ecad_edit::{Change, Conflict, NetRule, Snapshot, copper};
 use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
-use super::{BoardOptions, NetSelect, Pass, Plan, Rules};
-use crate::{Error, Router};
+use super::{BoardOptions, NetSelect, Pass, Rules, fill_pours, route_board_with};
+use crate::{CancelToken, Error, Router};
 
 impl From<&NetRule> for Rules {
     fn from(rule: &NetRule) -> Self {
@@ -36,6 +36,8 @@ impl From<&ecad_edit::Rules> for BoardOptions {
 
 /// Routes a board for [`ecad_edit::run`], and routes again what did not fit in the end.
 ///
+/// It works as [`route_board`](super::route_board): pads that a pour connects stay connected.
+///
 /// ```no_run
 /// use ecad_edit::{Options, Target, run};
 /// use pcb_autorouter::board::{Autoroute, BoardOptions};
@@ -63,11 +65,15 @@ pub struct Autoroute {
     pub options: BoardOptions,
     /// Why [`again`](Self::again) gave no changes, when the router failed.
     pub errors: Vec<Error>,
+    /// The chosen nets that still have open connections, by name, with the reason.
+    pub open: BTreeMap<String, String>,
+    /// Nets whose pour was cut and that got tracks or vias to join it again. They need not be among the chosen ones.
+    pub mended: BTreeSet<String>,
+    /// Stops the routing. A token stays cancelled: give a new one before the next call.
+    pub cancel: CancelToken,
     /// Nets that [`route`](Self::route) laid as a pair or with matched lengths, for
     /// [`Options::bonded`](ecad_edit::Options::bonded).
     pub bonded: Vec<Vec<String>>,
-    /// Nets that are open after the last time they were tried, each with the reason.
-    pub open: BTreeMap<String, String>,
     router: Router,
     named: Option<Named>,
 }
@@ -166,16 +172,15 @@ impl Autoroute {
     /// New copper for the open connections of a board.
     ///
     /// # Errors
-    /// As [`Plan::new`] and [`Router::route`].
+    /// As [`route_board_with`].
     pub fn route(&mut self, board: &Snapshot) -> Result<Vec<Change>, Error> {
+        self.open.clear();
+        self.mended.clear();
+        self.bonded.clear();
         let options = self.options.clone();
         self.named = Some(Named::new(&options, &board.board));
-        self.open.clear();
-        let (changes, plan) = self.with(board, &options)?;
-        let pairs = plan.request.differential_pairs.iter();
-        let pairs = pairs.map(|p| vec![p.positive_net.clone(), p.negative_net.clone()]);
-        let groups = plan.request.length_matches.iter().map(|g| g.nets.clone());
-        self.bonded = pairs.chain(groups).collect();
+        let (changes, bonded) = self.with(board, &options)?;
+        self.bonded = bonded;
         Ok(changes)
     }
 
@@ -201,6 +206,11 @@ impl Autoroute {
             if options.connection.is_some_and(other) {
                 return Ok(Vec::new());
             }
+            for net in &nets {
+                let name = &now.board.nets[*net].name;
+                self.open.remove(name);
+                self.mended.remove(name);
+            }
             let options = BoardOptions {
                 nets: NetSelect::Nets(nets.iter().copied().collect()),
                 ..options
@@ -213,30 +223,35 @@ impl Autoroute {
         })
     }
 
+    /// The changes, and the nets that go together.
     fn with(
         &mut self,
         on: &Snapshot,
         options: &BoardOptions,
-    ) -> Result<(Vec<Change>, Plan), Error> {
+    ) -> Result<(Vec<Change>, Vec<Vec<String>>), Error> {
         // The changes only add copper, so nothing on the board may move for it.
         let options = BoardOptions {
             movable: None,
             ..options.clone()
         };
-        let plan = Plan::new(&on.board, &options)?;
-        let reply = self.router.route(&plan.request)?;
-        for net in &plan.request.nets {
-            self.open.remove(&net.name);
-        }
-        for skipped in &plan.skipped {
-            let name = on.board.nets[skipped.net].name.clone();
-            self.open.insert(name, skipped.reason.clone());
-        }
-        for left in &reply.unresolved {
-            self.open.insert(left.net.clone(), left.reason.clone());
-        }
-        let (tracks, vias) = plan.copper(&on.board, &reply);
-        Ok((copper(&on.board, &tracks, &vias), plan))
+        let mut board = on.board.clone();
+        let mut fill = |board: &mut Board| fill_pours(board, &options);
+        let routed = route_board_with(
+            &mut board,
+            &options,
+            &mut self.router,
+            &self.cancel,
+            &mut fill,
+        )?;
+        let name = |net: NetId| on.board.nets[net].name.clone();
+        let open = routed.open.into_iter();
+        self.open.extend(open.map(|s| (name(s.net), s.reason)));
+        self.mended.extend(routed.mended.into_iter().map(name));
+        let bonds = routed.bonds.into_iter();
+        let bonds = bonds.map(|nets| nets.into_iter().map(name).collect());
+        let tracks = &board.tracks[routed.first_track..];
+        let changes = copper(&on.board, tracks, &board.vias[routed.first_via..]);
+        Ok((changes, bonds.collect()))
     }
 }
 
@@ -245,7 +260,7 @@ mod tests {
     use std::convert::Infallible;
 
     use ecad_edit::{Access, Applied, ApplyError, BoardIds, Options, Target, merge, run};
-    use ecad_model::board::{Board, Net, Pad, Track};
+    use ecad_model::board::{Net, Pad, Track};
     use ecad_model::geometry::{Contour, Point, Shape, Size};
     use ecad_model::layer::Layer;
 
@@ -336,8 +351,40 @@ mod tests {
         assert_eq!(report.warnings, []);
         assert_eq!(router.errors, []);
         // Nothing is open any more.
+        assert!(router.open.is_empty());
         assert_eq!(router.route(&target.0).unwrap(), []);
     }
+
+    /// AR-BRD-27
+    #[test]
+    fn a_net_that_stays_open_has_a_reason_and_a_cancelled_job_gives_nothing() {
+        let mut start = board();
+        // A wall on both layers between the pads of the middle net.
+        for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+            start.board.tracks.push(Track {
+                layer,
+                width: 200_000,
+                shape: Shape::Line {
+                    start: Point::from_mm(10.0, 0.3),
+                    end: Point::from_mm(10.0, 19.7),
+                },
+                net: None,
+                component: None,
+            });
+        }
+        let options = BoardOptions {
+            nets: NetSelect::Name("N1".into()),
+            ..BoardOptions::from(&start.rules)
+        };
+        let mut router = Autoroute::new(options);
+        assert_eq!(router.route(&start).unwrap(), []);
+        assert_eq!(router.open.keys().collect::<Vec<_>>(), ["N1"]);
+        assert_ne!(router.open["N1"], "");
+
+        router.cancel.cancel();
+        assert_eq!(router.route(&board()), Err(Error::Cancelled));
+    }
+
     fn across(x: f64, y: [f64; 2]) -> Track {
         Track {
             layer: Layer::TOP_COPPER,
@@ -351,7 +398,7 @@ mod tests {
         }
     }
 
-    /// AR-BRD-27
+    /// AR-BRD-28
     #[test]
     fn a_pair_is_laid_whole_or_not_at_all() {
         let mut start = board();
@@ -389,7 +436,7 @@ mod tests {
         assert_ne!(nets.len(), 1, "{:?}", router.open);
     }
 
-    /// AR-BRD-28
+    /// AR-BRD-29
     #[test]
     fn indices_in_the_options_are_those_of_the_first_board() {
         let start = board();
