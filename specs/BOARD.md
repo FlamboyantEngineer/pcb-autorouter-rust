@@ -103,6 +103,9 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.
 - **AR-BRD-26** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
+- **AR-BRD-23** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
+  the defaults. `Autoroute::route` gives the new copper as changes.
+- **AR-BRD-24** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
   everything that fits. When the router fails it gives no changes, and `errors` has the reason.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
