@@ -534,6 +534,166 @@ fn numbers_that_no_board_has_are_an_error() {
     }
 }
 
+fn length(nets: &[usize]) -> LengthRule {
+    LengthRule {
+        name: "Lengths".to_owned(),
+        nets: nets.to_vec(),
+        enabled: true,
+        ..LengthRule::default()
+    }
+}
+
+/// AR-BRD-12
+#[test]
+fn a_rule_that_nothing_can_meet_leaves_its_nets_open() {
+    let limit = |min: Option<f64>, target: Option<f64>, max: Option<f64>| LengthRule {
+        min: min.map(mm),
+        target: target.map(mm),
+        max: max.map(mm),
+        ..length(&[0, 1])
+    };
+    let skew = LengthRule {
+        kind: LengthRuleKind::Skew,
+        tolerance: Some(-1),
+        ..length(&[0, 1])
+    };
+    let bad = [
+        limit(Some(40.0), None, Some(20.0)),
+        limit(None, Some(40.0), Some(20.0)),
+        limit(None, None, Some(-1.0)),
+        limit(Some(5000.0), None, None),
+        skew,
+    ];
+    for rule in bad {
+        let mut board = two();
+        board.nets.push(Net {
+            name: "C".to_owned(),
+            class: None,
+        });
+        board.pads.extend([pad(2, 2.0, 8.0), pad(2, 18.0, 8.0)]);
+        board.length_rules = vec![rule];
+        let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+        assert_eq!(job(&plan), ["C"]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert!(
+            plan.skipped[0].reason.contains("rule Lengths"),
+            "{:?}",
+            plan.skipped
+        );
+        assert_eq!(route(&plan.request).unwrap().unresolved, []);
+    }
+    let mut board = two();
+    board.length_rules = vec![limit(None, None, Some(5000.0))];
+    assert_routed(&board, &BoardOptions::default(), "a limit of 5 m");
+}
+
+/// AR-BRD-12
+#[test]
+fn one_length_rule_of_a_kind_applies_to_a_net() {
+    let rule = |priority, max: f64| LengthRule {
+        max: Some(mm(max)),
+        priority,
+        ..length(&[0, 1])
+    };
+    for (rules, expected) in [
+        ([rule(Some(1), 40.0), rule(Some(2), 10.0)], 40.0),
+        ([rule(Some(2), 40.0), rule(Some(1), 10.0)], 10.0),
+        ([rule(None, 40.0), rule(None, 10.0)], 10.0),
+        ([rule(None, 10.0), rule(None, 40.0)], 40.0),
+        ([rule(Some(3), 10.0), rule(None, 40.0)], 10.0),
+    ] {
+        let mut board = two();
+        board.length_rules = rules.to_vec();
+        let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+        let limits: Vec<_> = plan
+            .request
+            .length_matches
+            .iter()
+            .map(|group| group.max_length_nm)
+            .collect();
+        assert_eq!(limits, [Some(mm(expected))]);
+    }
+    // Each kind has its own, and so does each net.
+    let mut board = two();
+    board.pads.extend([pad(1, 2.0, 8.0), pad(1, 18.0, 8.0)]);
+    let matched = LengthRule {
+        kind: LengthRuleKind::Matched,
+        tolerance: Some(mm(1.0)),
+        ..length(&[0, 1])
+    };
+    let special = LengthRule {
+        max: Some(mm(30.0)),
+        ..length(&[1])
+    };
+    board.length_rules = vec![rule(None, 40.0), matched, special];
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    let mut groups: Vec<_> = plan
+        .request
+        .length_matches
+        .iter()
+        .map(|group| (group.nets.join(" "), group.max_length_nm))
+        .collect();
+    groups.sort();
+    assert_eq!(
+        groups,
+        [
+            ("A".to_owned(), Some(mm(40.0))),
+            ("A B".to_owned(), None),
+            ("B".to_owned(), Some(mm(30.0))),
+        ]
+    );
+}
+
+fn pair_board() -> Board {
+    let mut board = blank(&["D_P", "D_N"], 2);
+    board.pads = vec![
+        pad(0, 2.0, 5.3),
+        pad(0, 18.0, 5.3),
+        pad(1, 2.0, 4.7),
+        pad(1, 18.0, 4.7),
+    ];
+    for pad in &mut board.pads {
+        pad.size = Size::new(mm(1.0), mm(0.3));
+    }
+    board
+}
+
+/// AR-BRD-12
+#[test]
+fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
+    let options = BoardOptions {
+        pairs: Pairs::Coupled { gap: mm(0.2) },
+        ..BoardOptions::default()
+    };
+    let mut board = pair_board();
+    let die = |length| {
+        Some(PinLength {
+            length: mm(length),
+            ..PinLength::default()
+        })
+    };
+    board.pads[0].die = die(3.0);
+    board.pads[1].die = die(1.0);
+    let plan = Plan::new(&board, &options).unwrap();
+    let nets = plan.request.nets.iter();
+    let offsets: Vec<_> = nets.map(|net| net.length_offset_nm).collect();
+    assert_eq!(offsets, [mm(4.0), 0]);
+
+    let mut board = pair_board();
+    board.length_rules = vec![LengthRule {
+        min: Some(mm(30.0)),
+        max: Some(mm(20.0)),
+        ..length(&[0, 1])
+    }];
+    let plan = Plan::new(&board, &options).unwrap();
+    assert_eq!((plan.request.nets.len(), plan.skipped.len()), (0, 2));
+    assert!(
+        plan.skipped[0].reason.contains("rule Lengths"),
+        "{:?}",
+        plan.skipped
+    );
+}
+
 /// AR-BRD-4
 #[test]
 fn a_fill_with_holes_of_its_own_is_a_pour() {

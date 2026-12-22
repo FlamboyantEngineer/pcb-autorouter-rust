@@ -1126,7 +1126,12 @@ impl<'a> Planner<'a> {
                     if copper {
                         "Half of a differential pair that is partly routed"
                     } else {
-                        self.couple(&pair, gap, [positive, negative]);
+                        let result = self.couple(&pair, gap, [positive, negative]);
+                        if let Err(reason) = result {
+                            for member in members {
+                                self.skip(member, &reason);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -1138,10 +1143,8 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) {
-        for net in nets {
-            self.request.nets[net].pass = Pass::Fast;
-        }
+    /// Makes a pair of two nets, or says why the rules of the board do not allow it.
+    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) -> Result<(), String> {
         let members = [pair.positive, pair.negative];
         let mut request = DifferentialPair {
             id: format!("pair:{}", self.request.differential_pairs.len()),
@@ -1150,26 +1153,46 @@ impl<'a> Planner<'a> {
             gap_nm: gap,
             ..DifferentialPair::default()
         };
-        for rule in self.board.length_rules.iter().filter(|rule| rule.enabled) {
+        let applied = lengths::applied(self.board);
+        for (rule, governed) in &applied {
             let covered = members
                 .iter()
-                .filter(|member| rule.nets.contains(member))
+                .filter(|member| governed.contains(member))
                 .count();
-            match rule.kind {
-                LengthRuleKind::Length if covered > 0 => {
-                    request.min_length_nm = request.min_length_nm.max(rule.min);
-                    request.max_length_nm = least(request.max_length_nm, rule.max);
-                }
-                LengthRuleKind::Skew | LengthRuleKind::Matched if covered == 2 => {
-                    request.max_skew_nm = least(request.max_skew_nm, rule.max.or(rule.tolerance));
-                }
-                _ => {}
+            let is_length = rule.kind == LengthRuleKind::Length;
+            if covered == 0 || !is_length && covered < 2 {
+                continue;
             }
+            let limits = lengths::Limits::of(rule)
+                .map_err(|reason| format!("The rule {} is not met: {reason}", rule.name))?;
+            match rule.kind {
+                LengthRuleKind::Length => {
+                    request.min_length_nm = request.min_length_nm.max(limits.min);
+                    request.max_length_nm = least(request.max_length_nm, limits.max);
+                }
+                LengthRuleKind::Skew | LengthRuleKind::Matched => {
+                    request.max_skew_nm =
+                        least(request.max_skew_nm, limits.max.or(limits.tolerance));
+                }
+                LengthRuleKind::Delay => {}
+            }
+        }
+        if let (Some(min), Some(max)) = (request.min_length_nm, request.max_length_nm)
+            && min > max
+        {
+            return Err("The length rules of its two nets contradict each other".to_owned());
+        }
+        for net in nets {
+            let offset = self.length_inside(&self.request.nets[net].groups);
+            let net = &mut self.request.nets[net];
+            net.pass = Pass::Fast;
+            net.length_offset_nm = offset;
         }
         self.request
             .protected_nets
             .extend([request.positive_net.clone(), request.negative_net.clone()]);
         self.request.differential_pairs.push(request);
+        Ok(())
     }
 
     /// Lets nets join their pours with a via.

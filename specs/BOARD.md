@@ -46,7 +46,9 @@ The module `board` (feature `board`, on by default) makes a request from a board
   inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
   are open have to be in the same call. A net with a rule stays open when it joins more than two pads,
   has copper already, or has no track layer that both pads reach, and so does the rest of its group. So does a net whose
-  rule limits the delay. `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
+  rule limits the delay, contradicts itself or has a limit below 0. Of several rules of one kind only one applies to a
+  net: the one with the lowest priority number, and among those without a number the last one.
+  `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
 - **AR-BRD-17** A net in `impedance` is one track of that width on that layer, in the fast pass. The layer has to be beside
   a ground plane as in AR-BRD-16. Otherwise the net stays open, with the other half of its pair. The library does not
   calculate the width.
