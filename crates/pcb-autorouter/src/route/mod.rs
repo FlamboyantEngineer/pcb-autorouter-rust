@@ -887,7 +887,8 @@ impl Job {
             if self.metrics.ripup_attempts >= request.max_ripups {
                 break;
             }
-            blockers.sort_unstable();
+            // By name, so that the order of the nets in the request does not matter.
+            blockers.sort_unstable_by_key(|row| (&request.nets[row.net].name, row.branch));
             let signature = (revision, index, blockers.clone());
             let exchange = |other: usize| (index.min(other), index.max(other));
             if self.failed_repairs.contains(&signature)

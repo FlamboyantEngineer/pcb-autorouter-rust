@@ -3,7 +3,7 @@
 mod round8_router_search_support;
 
 use pcb_autorouter::{CancelToken, DifferentialPair, Error, Pass, Router};
-use round8_router_search_support::{F, MM, board, net, terminal};
+use round8_router_search_support::{F, MM, board, net, random, routed, terminal};
 
 #[test]
 fn ar_core_5_pairs_report_progress_and_can_be_cancelled() {
@@ -42,4 +42,18 @@ fn ar_core_5_pairs_report_progress_and_can_be_cancelled() {
     let cancel = CancelToken::new();
     let reply = router.route_with(&request, &cancel, |_, _| cancel.cancel());
     assert_eq!(reply.unwrap_err(), Error::Cancelled);
+}
+
+#[test]
+fn ar_rt_13_the_order_of_the_nets_in_a_request_does_not_matter() {
+    for seed in [27, 83, 323, 444, 978] {
+        let mut request = random(seed, 12, 14);
+        request.max_ripups = 20;
+        let reply = routed(&request);
+        request.nets.reverse();
+        let reversed = routed(&request);
+        assert_eq!(reversed.tracks, reply.tracks, "seed {seed}");
+        assert_eq!(reversed.vias, reply.vias, "seed {seed}");
+        assert_eq!(reversed.unresolved, reply.unresolved, "seed {seed}");
+    }
 }
