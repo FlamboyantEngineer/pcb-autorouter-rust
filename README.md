@@ -185,7 +185,7 @@ assert_eq!(reply.vias.len(), 2); // under the GND track, on the bottom
 From another language, write the same request as JSON to the program:
 
 ```sh
-cargo run --release --bin pcb-autorouter < request.json > reply.json
+python3 scripts/clean-build.py run --locked --release --bin pcb-autorouter < request.json
 ```
 
 [specs/PROGRAM.md](specs/PROGRAM.md) describes it, with a mode for many jobs in one process.
@@ -194,11 +194,41 @@ cargo run --release --bin pcb-autorouter < request.json > reply.json
 
 - [Specification](specs/README.md): how a board is read, what a job holds, the rules that every result keeps, the order, the costs
   and the limits.
-- API: `cargo doc --no-deps --open`.
+- API: `python3 scripts/clean-build.py doc --locked --no-deps --open`.
 - [CI](.github/workflows/ci.yml) checks format, Clippy, tests (the GPU search too, on a software driver),
   documentation, the WebAssembly build and Rust 1.95.
 
 ## Building
+
+### Local development
+
+Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
+the repositories, use the following commands (`python3` on Linux and WSL).
+
+```sh
+python ../pcb-dev.py preview
+python ../pcb-dev.py autorouter check ::: test --workspace
+```
+
+The launcher checks disk space and locks the shared `../.pcb-cache` through the
+last stage. It reuses compatible Cargo outputs across invocations and supplies
+`--locked`. Dev builds are incremental and tests are nonincremental. Both use
+`debug = 0`. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1`
+when debugging. Release settings are unchanged. Only PCB Copilot maintains the
+shared cache. If the launcher is absent, explicitly choose the cold workflow
+below. Resolve safety errors before retrying.
+
+Check optional features with `check --workspace --all-features`. Compile the
+benchmark harnesses with `bench --workspace --no-run`. Keep PCBWorld data,
+input boards, reference routes, measurement histories and exported replies outside
+`target`. The tests use synthetic routing jobs.
+
+The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
+tests. Tests hold a shared file lock. The runner removes known outputs on
+success or failure and checks interrupted runs again on the next test.
+Busy, redirected, unmarked or unexpected files stay in place.
+
+### Cold verification and CI
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a checkout of
 [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) beside this one: Cargo finds

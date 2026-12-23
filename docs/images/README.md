@@ -7,13 +7,14 @@ own, so the library does not depend on the renderer.
 To make them again, with Python and Pillow, from this folder:
 
 ```sh
-work=$(mktemp -d)
-CARGO_TARGET_DIR="$work/target" cargo run --release --locked --manifest-path render/Cargo.toml -- "$work"
-python3 - "$work" <<'PY'
-import sys
+python3 - <<'PY'
+import subprocess, sys, tempfile
 from PIL import Image
-for name in ["open", "routed", "supply", "poured"]:
-    image = Image.open(f"{sys.argv[1]}/{name}.png").convert("RGB")
-    image.save(f"{name}.webp", lossless=True, method=6)
+with tempfile.TemporaryDirectory(prefix="router-pictures-") as work:
+    subprocess.run([sys.executable, "../../../scripts/clean-build.py", "run", "--release", "--locked",
+                    "--", work], cwd="render", check=True)
+    for name in ["open", "routed", "supply", "poured"]:
+        image = Image.open(f"{work}/{name}.png").convert("RGB")
+        image.save(f"{name}.webp", lossless=True, method=6)
 PY
 ```

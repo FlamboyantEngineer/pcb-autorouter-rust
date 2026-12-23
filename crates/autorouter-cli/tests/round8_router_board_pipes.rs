@@ -1,5 +1,7 @@
 //! The program when its caller does not read everything it writes (`specs/PROGRAM.md`).
 
+mod fixture;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -49,9 +51,7 @@ fn a_reply_comes_when_nobody_reads_the_progress() {
 /// AR-PRG-2, AR-PRG-3
 #[test]
 fn a_session_goes_on_when_nobody_reads_the_progress() {
-    let directory =
-        std::env::temp_dir().join(format!("pcb-autorouter-pipes-{}", std::process::id()));
-    fs::create_dir(&directory).unwrap();
+    let directory = fixture::Fixture::new();
     let mut child = Command::new(WORKER)
         .arg("--session")
         .current_dir(&directory)
@@ -77,7 +77,6 @@ fn a_session_goes_on_when_nobody_reads_the_progress() {
     }
     drop(input);
     assert!(child.wait().unwrap().success());
-    fs::remove_dir_all(&directory).unwrap();
 }
 
 /// AR-PRG-3
