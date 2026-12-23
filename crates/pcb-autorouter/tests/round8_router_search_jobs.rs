@@ -85,6 +85,7 @@ fn ar_core_5_a_second_round_can_be_cancelled() {
                 asked = Some(Instant::now());
                 // The last net of the first round starts now and needs less than this.
                 scope.spawn(|| {
+                    // anti-slop: allow(sleep-in-test) -- cancels in the middle of the last net
                     std::thread::sleep(Duration::from_secs(2));
                     cancel.cancel();
                 });
