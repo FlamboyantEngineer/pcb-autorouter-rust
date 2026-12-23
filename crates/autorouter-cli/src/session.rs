@@ -156,16 +156,18 @@ impl Write for BoundedOutput {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixture/mod.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::respond;
+    use super::{fixture, respond};
 
     #[test]
     fn session_reply_over_the_result_limit_fails_only_its_own_job() {
-        let root =
-            std::env::temp_dir().join(format!("pcb-autorouter-respond-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = fixture::Fixture::new();
         let result = root.join("result.json");
         let read =
             || -> Value { serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap() };
@@ -187,6 +189,5 @@ mod tests {
         let reply = json!({"version": 1, "tracks": []});
         assert_eq!(respond(&root, Ok(&reply), 1024).unwrap(), b"ok\n");
         assert_eq!(read(), reply);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

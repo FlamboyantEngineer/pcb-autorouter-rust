@@ -1,20 +1,19 @@
 //! Drives the program as its caller does.
 
+mod fixture;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_pcb-autorouter");
-static NEXT_SPOOL: AtomicU64 = AtomicU64::new(0);
 
 struct WorkerSession {
-    directory: PathBuf,
+    directory: fixture::Fixture,
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
@@ -23,12 +22,7 @@ struct WorkerSession {
 
 impl WorkerSession {
     fn start() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "pcb-autorouter-test-{}-{}",
-            std::process::id(),
-            NEXT_SPOOL.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&directory).unwrap();
+        let directory = fixture::Fixture::new();
         let mut child = Command::new(WORKER)
             .arg("--session")
             .current_dir(&directory)
@@ -101,7 +95,6 @@ impl Drop for WorkerSession {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
