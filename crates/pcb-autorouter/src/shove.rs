@@ -541,10 +541,7 @@ fn overlay(
         *clearance = (*clearance).max(obstacle.clearance_nm);
         match after {
             MovementPosition::Track { start, end } => {
-                let track = obstacle
-                    .straight_track
-                    .as_mut()
-                    .expect("validated projection");
+                let track = obstacle.straight_track.as_mut()?;
                 track.start = start;
                 track.end = end;
                 let bounds = Bounds::between(start, end).grow(item.radius());
