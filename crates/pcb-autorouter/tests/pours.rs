@@ -5,7 +5,8 @@ mod demo;
 
 use ecad_model::Point;
 use ecad_model::board::{
-    Board, Component, KeepOut, Net, Pad, PadKind, PadShape, Track, Via, ViaMask, Zone,
+    Board, Component, KeepOut, Net, Pad, PadKind, PadShape, Track, Via, ViaMask, ViaProtection,
+    Zone,
 };
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
@@ -245,6 +246,7 @@ fn a_pour_keeps_its_distance_and_joins_its_pads() {
         net: Some(1),
         mask: [ViaMask::Covered; 2],
         layer_diameters: Vec::new(),
+        protection: ViaProtection::default(),
     }];
     let options = BoardOptions::default();
     let top = Pour::plane(Layer::TOP_COPPER, 0);

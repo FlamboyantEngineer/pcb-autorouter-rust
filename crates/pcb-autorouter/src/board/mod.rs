@@ -14,7 +14,9 @@ mod shapes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ecad_model::board::{Board, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask};
+use ecad_model::board::{
+    Board, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask, ViaProtection,
+};
 use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::length::infer_diff_pairs;
@@ -253,6 +255,7 @@ impl Plan {
                 net: Some(*nets.get(via.net.as_str())?),
                 mask: [ViaMask::Covered; 2],
                 layer_diameters: Vec::new(),
+                protection: ViaProtection::default(),
             })
         });
         (tracks.collect(), vias.collect())
