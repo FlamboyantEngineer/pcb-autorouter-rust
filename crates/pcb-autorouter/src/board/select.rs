@@ -1,14 +1,17 @@
 //! Which nets a call routes.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use ecad_model::board::{Board, NetId};
 use ecad_model::length::{infer_diff_pairs, is_power_net};
+use serde::{Deserialize, Serialize};
 
 use super::packages::is_ground;
 
 /// What a net is for, by its name and its class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NetKind {
     /// `GND`, `AGND`, `DGND`, `PGND`, `VSS` or `0V`.
     Ground,
@@ -70,7 +73,11 @@ impl NetKind {
 ///     ]));
 /// # let _ = (bus, part);
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// As JSON it is `"all"`, or an object with the kind of choice in lower case:
+/// `{"any": [{"name": "DDR_*"}, {"kind": "fast"}]}`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NetSelect {
     /// All nets.
     #[default]
@@ -120,6 +127,28 @@ impl NetSelect {
     pub fn nets(&self, board: &Board) -> Vec<NetId> {
         let kinds = NetKind::all(board);
         self.find(board, &kinds).into_iter().collect()
+    }
+
+    /// The names, classes and parts in this choice, also those it leaves out, that no net of the board has: typing
+    /// errors, most likely. In the order of the choice.
+    pub fn unmatched(&self, board: &Board) -> Vec<Unmatched> {
+        let (what, name) = match self {
+            Self::All | Self::Nets(_) | Self::Kind(_) => return Vec::new(),
+            Self::Any(parts) | Self::Every(parts) => {
+                let parts = parts.iter();
+                return parts.flat_map(|part| part.unmatched(board)).collect();
+            }
+            Self::Not(part) => return part.unmatched(board),
+            Self::Name(name) => (UnmatchedKind::Name, name),
+            Self::Class(name) => (UnmatchedKind::Class, name),
+            Self::Component(name) => (UnmatchedKind::Component, name),
+        };
+        // None of these three looks at the kinds.
+        if self.find(board, &[]).is_empty() {
+            let name = name.clone();
+            return vec![Unmatched { what, name }];
+        }
+        Vec::new()
     }
 
     fn find(&self, board: &Board, kinds: &[NetKind]) -> BTreeSet<NetId> {
@@ -175,6 +204,37 @@ impl NetSelect {
                 all.filter(|net| !found.contains(net)).collect()
             }
         }
+    }
+}
+
+/// What a pattern of a [`NetSelect`] is compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmatchedKind {
+    /// Names of nets, by [`NetSelect::Name`].
+    Name,
+    /// Names of net classes, by [`NetSelect::Class`].
+    Class,
+    /// Designators of parts, by [`NetSelect::Component`].
+    Component,
+}
+
+/// A pattern of a [`NetSelect`] that no net of the board fits. Its text says so: `no net is called DDR_X*`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unmatched {
+    /// What the pattern is for.
+    pub what: UnmatchedKind,
+    /// The pattern.
+    pub name: String,
+}
+
+impl fmt::Display for Unmatched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self.what {
+            UnmatchedKind::Name => "is called",
+            UnmatchedKind::Class => "is in the class",
+            UnmatchedKind::Component => "is on the part",
+        };
+        write!(f, "no net {what} {}", self.name)
     }
 }
 
