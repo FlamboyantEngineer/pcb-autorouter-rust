@@ -6,11 +6,13 @@ use std::convert::Infallible;
 
 use ecad_edit::{
     Access, Applied, ApplyError, BoardIds, Change, Conflict, Options, Reason, Report, Rules,
-    Snapshot, Target, run,
+    Snapshot, Target, merge, preview, run,
 };
 use ecad_model::Point;
-use ecad_model::board::{Board, LengthRule, LengthRuleKind, Net, Pad, PadShape, Track};
-use ecad_model::geometry::{Contour, Shape, Size, mm};
+use ecad_model::board::{
+    Board, BoardText, LengthRule, LengthRuleKind, Net, Pad, PadShape, TextFrame, TextRole, Track,
+};
+use ecad_model::geometry::{Contour, HAlign, Shape, Size, Text, TextStyle, VAlign, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::{Autoroute, BoardOptions, Pour, add_pours, fill_pours};
 
@@ -130,6 +132,7 @@ fn conflict(net: &str) -> Conflict {
         changes: Vec::new(),
         net: Some(net.to_owned()),
         component: None,
+        component_id: None,
         reason: Reason::NetChanged,
     }
 }
@@ -271,6 +274,82 @@ fn a_net_whose_copper_was_left_out_is_open_with_the_reason() {
     assert_eq!(report.conflicts, []);
     assert!(router.open.is_empty() && router.mended.contains("GND"));
     assert_eq!(ground(&now, &[]), sets(&[&[0, 1], &[4], &[5]]));
+}
+
+/// AR-BRD-35
+#[test]
+fn a_preview_routes_again_and_says_what_the_run_will() {
+    for rounds in [0, 3] {
+        let start = board();
+        let mut router = Autoroute::new(only_a());
+        let changes = router.route(&start).unwrap();
+        let mut target = Memory {
+            board: start.clone(),
+            check: |_| None,
+        };
+        wall(&mut target.board.board);
+        let before = target.board.clone();
+        let options = Options {
+            rounds,
+            ..router.edit_options("Route")
+        };
+        let planned = preview(&mut target, &start, changes, &options, |now, conflicts| {
+            router.again(now, conflicts)
+        });
+        let planned = planned.unwrap();
+        router.settle(&planned.conflicts, planned.taken_back);
+        assert_eq!(target.board, before);
+
+        let (done, report, _) = open_after(|_| None, rounds, wall);
+        assert_eq!(planned.applied, report.applied);
+        assert_eq!(planned.conflicts, report.conflicts);
+        assert_eq!(router.open, done.open);
+        assert_eq!(router.mended, done.mended);
+        assert_eq!(router.open.contains_key("A"), rounds == 0);
+    }
+}
+
+/// AR-BRD-2
+#[test]
+fn a_text_in_a_frame_is_in_the_way_where_it_is_drawn() {
+    let mut start = board();
+    start.board.zones.clear();
+    // Drawn in the middle of its frame, across the straight way of A. The anchor is the corner of the frame.
+    start.board.texts.push(BoardText {
+        layer: Layer::TOP_COPPER,
+        text: Text {
+            position: Point::from_mm(6.0, 4.0),
+            text: "X".to_owned(),
+            style: TextStyle {
+                height: mm(2.0),
+                ..TextStyle::default()
+            },
+            visible: true,
+            rotation: 0.0,
+        },
+        frame: Some(TextFrame {
+            size: Size::new(mm(8.0), mm(2.0)),
+            horizontal: HAlign::Center,
+            vertical: VAlign::Middle,
+            border: 0,
+        }),
+        role: TextRole::Plain,
+        component: None,
+        knockout: false,
+    });
+    let mut router = Autoroute::new(only_a());
+    let changes = router.route(&start).unwrap();
+    assert!(router.open.is_empty(), "{:?}", router.open);
+    let blank = {
+        let mut blank = start.clone();
+        blank.board.texts.clear();
+        blank
+    };
+    // Planned without the text, it goes through it.
+    let through = Autoroute::new(only_a()).route(&blank).unwrap();
+    assert_ne!(merge(&blank, &start, &through).conflicts, []);
+    // Planned with it, it fits also on a board where nothing is allowed from the start.
+    assert_eq!(merge(&blank, &start, &changes).conflicts, []);
 }
 
 /// AR-BRD-35

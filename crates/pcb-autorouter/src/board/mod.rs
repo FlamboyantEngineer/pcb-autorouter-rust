@@ -725,7 +725,7 @@ impl<'a> Planner<'a> {
             if !text.layer.is_copper() || self.is_negative(text.layer) || !text.text.visible {
                 continue;
             }
-            let bounds = ecad_model::board::text_bbox(&text.text);
+            let bounds = text.estimated_bbox();
             if bounds.is_empty() {
                 continue;
             }

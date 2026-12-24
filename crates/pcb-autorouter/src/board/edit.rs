@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_edit::{Change, Conflict, NetRule, Options, Reason, Snapshot, copper};
+use ecad_edit::{Change, Conflict, NetRule, Options, Snapshot, copper};
 use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
@@ -215,13 +215,14 @@ impl Autoroute {
 
     /// Makes [`open`](Self::open) and [`mended`](Self::mended) what they are on the board after all: a chosen net is
     /// open too when its copper is among the conflicts that are left, or when the changes were taken back. The
-    /// arguments are those of a [`Report`](ecad_edit::Report), or the conflicts of a [`Merge`](ecad_edit::Merge).
+    /// arguments are those of the [`Report`](ecad_edit::Report) of a run or of a [preview](ecad_edit::preview).
     pub fn settle(&mut self, conflicts: &[Conflict], taken_back: bool) {
         let chosen = |name: &str| (self.named.as_ref()).is_some_and(|n| n.nets.contains(name));
         let mut out: BTreeMap<String, String> = BTreeMap::new();
         for conflict in conflicts {
             if let Some(net) = &conflict.net {
-                out.insert(net.clone(), left_out(&conflict.reason));
+                let reason = format!("Its new copper was left out: {}", conflict.reason);
+                out.insert(net.clone(), reason);
             }
         }
         if taken_back {
@@ -243,6 +244,9 @@ impl Autoroute {
     /// New copper for the nets of the conflicts, on the board as it is now. A net that was not chosen gets only what
     /// joins pads again that the copper of the chosen ones parted. Pads and nets that the options name by
     /// index are those of the board that [`route`](Self::route) had.
+    ///
+    /// What it finds adds to [`open`](Self::open) and the rest, so each [`ecad_edit::run`] and each
+    /// [`ecad_edit::preview`] needs its own call of [`route`](Self::route) before it.
     pub fn again(&mut self, now: &Snapshot, conflicts: &[Conflict]) -> Vec<Change> {
         let nets = conflicts.iter().filter_map(|c| c.net.as_deref());
         let nets = nets.filter_map(|name| now.board.net_by_name(name));
@@ -374,27 +378,11 @@ fn without(board: &Board, gone: impl Fn(&Change) -> bool) -> Board {
     out
 }
 
-/// Why the new copper of a net is not on the board.
-fn left_out(reason: &Reason) -> String {
-    let why = match reason {
-        Reason::Unusable { error } => error.to_string(),
-        Reason::PartMoved => "a part of it was moved or turned meanwhile".to_owned(),
-        Reason::PartDeleted => "a part of it was deleted or locked meanwhile".to_owned(),
-        Reason::NetChanged => "a pad, track or via of the net was changed meanwhile".to_owned(),
-        Reason::NeedsPart { component } => {
-            format!("it was planned for another place of {component}")
-        }
-        Reason::NeedsNet { net } => format!("it goes together with {net}, which was left out"),
-        Reason::Blocked { .. } => "something is in the way".to_owned(),
-    };
-    format!("Its new copper was left out: {why}")
-}
-
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
 
-    use ecad_edit::{Access, Applied, ApplyError, BoardIds, Options, Target, merge, run};
+    use ecad_edit::{Access, Applied, ApplyError, BoardIds, Reason, Target, merge, run};
     use ecad_model::board::{Net, Pad, Track};
     use ecad_model::geometry::{Contour, Point, Shape, Size};
     use ecad_model::layer::Layer;
@@ -598,6 +586,7 @@ mod tests {
             changes: Vec::new(),
             net: Some("N0".into()),
             component: None,
+            component_id: None,
             reason: Reason::NetChanged,
         };
         assert_eq!(router.again(&target.0, &[conflict]), []);

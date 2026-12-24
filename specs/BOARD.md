@@ -8,7 +8,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out.
   Arcs become lines that are at most 0.5 µm off, and clearances make up for it.
 - **AR-BRD-2** Pads, tracks, vias, holes, copper drawings and copper texts are obstacles with their own shape
-  on each layer. A text counts as a box. A drawing that erases copper is not used. A pad's hole that is not all
+  on each layer. A text counts as a box, where it is drawn: one with a frame at its place in the frame. A drawing that erases copper is not used. A pad's hole that is not all
   inside its land is in the way by itself, on every layer: with the net of the pad when it is plated, else for all nets.
 - **AR-BRD-3** New tracks go on all copper layers without a plane. A plane is a layer that the board lists as
   negative, or an inner layer with a pour of a net and no tracks. `routing_layers` replaces this choice.
@@ -113,4 +113,4 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   the board can have another order by then. When a pad of `connection` is gone, that is an error.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
   in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed
-  meanwhile is not.
+  meanwhile is not. After `ecad_edit::preview` it says the same of what a run would do.
