@@ -51,6 +51,9 @@ jobs:
       - name: Check the code quality rules
         working-directory: pcb-autorouter-rust
         run: python3 scripts/check-slop.py
+      - name: Verify cold build and routing scratch ownership
+        working-directory: pcb-autorouter-rust
+        run: python3 -B scripts/test-clean-build.py
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1

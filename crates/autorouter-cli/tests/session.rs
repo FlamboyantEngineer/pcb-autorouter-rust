@@ -12,6 +12,31 @@ use serde_json::{Value, json};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_pcb-autorouter");
 
+#[test]
+fn standalone_fixture_only_removes_its_own_synthetic_spool() {
+    let fixture = fixture::Fixture::in_root(None);
+    let path = fixture.to_path_buf();
+    for name in ["request.json", "result.json", "result.json.part"] {
+        fs::write(path.join(name), b"{}").unwrap();
+    }
+    drop(fixture);
+    assert!(!path.exists());
+
+    let fixture = fixture::Fixture::in_root(None);
+    let path = fixture.to_path_buf();
+    let history = path.join("history.csv");
+    let request = path.join("request.json");
+    fs::write(&history, b"keep").unwrap();
+    fs::write(&request, b"{}").unwrap();
+    drop(fixture);
+    assert_eq!(fs::read(&history).unwrap(), b"keep");
+    assert_eq!(fs::read(&request).unwrap(), b"{}");
+    fs::remove_file(history).unwrap();
+    fs::remove_file(request).unwrap();
+    fs::remove_file(path.join(".owner")).unwrap();
+    fs::remove_dir(path).unwrap();
+}
+
 struct WorkerSession {
     directory: fixture::Fixture,
     child: Child,
