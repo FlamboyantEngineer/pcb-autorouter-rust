@@ -81,6 +81,7 @@ fn via(net: usize, x: f64, y: f64) -> Via {
         net: Some(net),
         mask: [ViaMask::Covered; 2],
         layer_diameters: Vec::new(),
+        protection: ViaProtection::default(),
     }
 }
 
