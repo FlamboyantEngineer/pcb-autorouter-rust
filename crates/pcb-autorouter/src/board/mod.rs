@@ -35,7 +35,7 @@ use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
-pub use select::{NetKind, NetSelect};
+pub use select::{NetKind, NetSelect, Unmatched, UnmatchedKind};
 use shapes::{Region, point};
 
 const MAX_GROUPS: usize = 1024;
@@ -180,6 +180,18 @@ impl Default for BoardOptions {
             optimize: true,
             fast_beside_ground: true,
             pours: PourRules::default(),
+        }
+    }
+}
+
+impl BoardOptions {
+    /// Gives the tracks of all nets this width, in nanometres, whatever their class or their own sizes say. Those with
+    /// an [`impedance`](Self::impedance) keep the width of that.
+    pub fn set_width(&mut self, width: i64) {
+        self.rules.width = width;
+        let own = self.class_rules.values_mut();
+        for rules in own.chain(self.net_rules.values_mut()) {
+            rules.width = width;
         }
     }
 }

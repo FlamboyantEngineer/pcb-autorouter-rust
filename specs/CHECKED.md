@@ -9,7 +9,8 @@
 - **AR-CHK-3** First, the blamed nets are routed again, up to three times. Steps near the cuts cost more each time, in a wider
   area. The result counts only when less is lost, or as much and fewer connections are open.
 - **AR-CHK-4** Then the nets that were cut are routed, so that tracks and vias join what the pour no longer does.
-  This is the only case in which a net gets copper that the caller did not choose. `Routed::mended` has them.
+  This is the only case in which a net gets copper that the caller did not choose. `Routed::mended` has them. A net that was
+  not chosen is joined only between pads that were connected before: its open connections stay open.
 - **AR-CHK-5** Then blamed nets are taken out, the one with the most blame first, until nothing is lost. Those that prove
   harmless come back. `Routed::withheld` has the rest. After 32 fills everything that is still in doubt stays out.
 - **AR-CHK-6** Nets of a pair or a length group are routed again and taken out together.

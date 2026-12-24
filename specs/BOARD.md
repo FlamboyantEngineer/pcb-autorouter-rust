@@ -60,6 +60,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
   classes and parts `*` stands for any text and `?` for one character, and upper and lower case differ. A name
   also fits by its part after the last `/`. The copper of all other nets stays as it is. The library has no
   sequence of its own: the caller makes one call after the other, each on the board that the last one left.
+- **AR-BRD-36** `NetSelect::unmatched` names each name, class and part of a choice that no net has, also in what the choice
+  leaves out.
+- **AR-BRD-37** A `NetSelect` and a `NetKind` can be read from JSON and written, with the names of the kinds in lower case.
+- **AR-BRD-38** `BoardOptions::set_width` gives all nets one track width, also those with sizes of their class or their own.
 - **AR-BRD-16** With `fast_beside_ground`, the nets of the fast pass stay on the track layers beside one ground plane, when
   the board has such a plane. A ground plane is a plane layer where all pours have the same ground net. With several,
   the one counts beside which the most islands of the net can be reached.
@@ -101,8 +105,12 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.
 - **AR-BRD-26** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
-  everything that fits. When the router fails it gives no changes, and `errors` has the reason.
+  everything that fits. Of a net that was not chosen, such as the one of a pour that was cut, it only joins pads again
+  that the copper of the chosen nets parted. When the router fails it gives no changes for the nets, and `errors` has the reason.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
 - **AR-BRD-29** `again` finds the pads and nets that the options name by index by their part, number and name, since the lists of
   the board can have another order by then. When a pad of `connection` is gone, that is an error.
+- **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
+  in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed
+  meanwhile is not.
