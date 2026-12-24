@@ -82,21 +82,10 @@ pub fn route_board_with(
     let mut base = board.clone();
     fill(&mut base)?;
     let start = base.clone();
-    let mut work = Work {
-        before: Joined::new(&base, options)?,
-        base,
-        options,
-        router,
-        cancel,
-        fill,
-        fills: 0,
-        shifted: false,
-        skipped: BTreeSet::new(),
-        bonds: Vec::new(),
-        reasons: BTreeMap::new(),
-    };
+    let before = Joined::new(&base, options)?;
+    let mut work = Work::new(base, before, options, router, cancel, fill);
     let (mut copper, mut reply) =
-        work.route(&Copper::new(), options.nets.clone(), Job::First, &[])?;
+        work.route(&Copper::new(), options.nets.clone(), Job::First, &[], None)?;
     let mut state = work.check(copper.clone())?;
 
     let mut detours = BTreeSet::new();
@@ -131,6 +120,7 @@ pub fn route_board_with(
             NetSelect::Nets(nets.iter().copied().collect()),
             Job::Detour,
             &risks,
+            None,
         )?;
         copper.extend(found);
         let next = work.check(copper)?;
@@ -140,22 +130,12 @@ pub fn route_board_with(
         }
     }
 
-    let mut mended = BTreeSet::new();
-    if state.cost.0 > 0 {
-        let nets = NetSelect::Nets(state.lost.iter().copied().collect());
-        let (found, _) = work.route(&state.copper, nets, Job::Mend, &[])?;
-        let mut copper = state.copper.clone();
-        for (net, (tracks, vias)) in found.clone() {
-            let own = copper.entry(net).or_default();
-            own.0.extend(tracks);
-            own.1.extend(vias);
-        }
-        let next = work.check(copper)?;
-        if next.cost.0 < state.cost.0 {
-            mended.extend(found.into_keys());
-            state = next;
-        }
-    }
+    let chosen = match options.connection {
+        Some(_) => BTreeSet::new(),
+        None => options.nets.nets(&work.base).into_iter().collect(),
+    };
+    let lost = state.lost.clone();
+    let mut mended = work.mend(&mut state, &lost, &chosen)?;
 
     let withheld = work.withhold(&mut state)?;
     for net in &withheld {
@@ -215,6 +195,37 @@ pub fn route_board_with(
     Ok(routed)
 }
 
+/// Joins pads again that are connected on `before`, and on `board` no longer. Both have the same pads and nets.
+/// Only these nets get tracks and vias, at the end of the lists of the board, and only when that joins something.
+///
+/// Gives the nets that got copper.
+///
+/// # Errors
+///
+/// Those of [`route_board_with`]. The board is then as it was.
+#[cfg(feature = "edit")]
+pub(super) fn mend(
+    board: &mut Board,
+    before: &Board,
+    nets: &BTreeSet<NetId>,
+    options: &BoardOptions,
+    router: &mut Router,
+    cancel: &CancelToken,
+) -> Result<BTreeSet<NetId>, Error> {
+    let mut fill = |board: &mut Board| fill_pours(board, options);
+    let (mut before, mut base) = (before.clone(), board.clone());
+    fill(&mut before)?;
+    fill(&mut base)?;
+    let before = Joined::new(&before, options)?;
+    let mut work = Work::new(base, before, options, router, cancel, &mut fill);
+    let mut state = work.check(Copper::new())?;
+    let mended = work.mend(&mut state, nets, &BTreeSet::new())?;
+    if !mended.is_empty() {
+        *board = state.board;
+    }
+    Ok(mended)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Job {
     First,
@@ -226,6 +237,8 @@ enum Job {
 type Copper = BTreeMap<NetId, (Vec<Track>, Vec<Via>)>;
 /// Layer and box.
 type Place = (String, [i64; 4]);
+/// The pads to join, by net.
+type Pads = BTreeMap<NetId, BTreeSet<usize>>;
 
 /// Which copper hangs together.
 struct Joined {
@@ -279,6 +292,8 @@ struct State {
     after: Joined,
     /// Nets with pads that are no longer connected.
     lost: BTreeSet<NetId>,
+    /// The pads of each island that fell apart, with its net.
+    split: Vec<(NetId, BTreeSet<usize>)>,
     /// Connections that are lost, and connections that are open.
     cost: (usize, usize),
 }
@@ -301,7 +316,30 @@ struct Work<'a> {
     reasons: BTreeMap<NetId, String>,
 }
 
-impl Work<'_> {
+impl<'a> Work<'a> {
+    fn new(
+        base: Board,
+        before: Joined,
+        options: &'a BoardOptions,
+        router: &'a mut Router,
+        cancel: &'a CancelToken,
+        fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
+    ) -> Self {
+        Self {
+            base,
+            before,
+            options,
+            router,
+            cancel,
+            fill,
+            fills: 0,
+            shifted: false,
+            skipped: BTreeSet::new(),
+            bonds: Vec::new(),
+            reasons: BTreeMap::new(),
+        }
+    }
+
     fn board(&mut self, copper: &Copper) -> Result<Board, Error> {
         let mut board = self.base.clone();
         for (tracks, vias) in copper.values() {
@@ -321,6 +359,7 @@ impl Work<'_> {
         nets: NetSelect,
         job: Job,
         risks: &[RefillRisk],
+        only: Option<&Pads>,
     ) -> Result<(Copper, Reply), Error> {
         let board = self.board(copper)?;
         let options = BoardOptions {
@@ -332,6 +371,32 @@ impl Work<'_> {
         };
         let mut plan = Plan::new(&board, &options)?;
         plan.request.refill_risks = risks.to_vec();
+        for net in &mut plan.request.nets {
+            let pads = only.and_then(|only| {
+                only.iter()
+                    .find(|(id, _)| board.nets[**id].name == net.name)
+            });
+            let Some((_, pads)) = pads else {
+                continue;
+            };
+            let ids: BTreeSet<String> = pads.iter().map(|pad| format!("pad:{pad}")).collect();
+            let has = |id: &Option<String>| id.as_ref().is_some_and(|id| ids.contains(id));
+            // A group without a pad is a plane to join by.
+            net.groups.retain(|group| {
+                group.iter().any(|end| has(&end.pad_id))
+                    || group.iter().all(|end| end.pad_id.is_none())
+            });
+            let ends: BTreeSet<&str> = net
+                .groups
+                .iter()
+                .flatten()
+                .filter_map(|end| end.pad_id.as_deref())
+                .collect();
+            net.decoupling.retain(|pair| {
+                ends.contains(pair.ic_pad_id.as_str())
+                    && ends.contains(pair.capacitor_pad_id.as_str())
+            });
+        }
         let reply = self
             .router
             .route_with(&plan.request, self.cancel, |_, _| {})?;
@@ -371,6 +436,54 @@ impl Work<'_> {
         Ok((found, reply))
     }
 
+    /// Joins what is lost of these nets with tracks and vias. A chosen net gets them for all its open connections,
+    /// another one only between pads that were connected before.
+    ///
+    /// Gives the nets that got copper. The state stays when that joins nothing.
+    fn mend(
+        &mut self,
+        state: &mut State,
+        nets: &BTreeSet<NetId>,
+        chosen: &BTreeSet<NetId>,
+    ) -> Result<BTreeSet<NetId>, Error> {
+        let mut copper = state.copper.clone();
+        let mut mended = BTreeSet::new();
+        // One job joins all pads that it has of a net, so each set of pads needs its own.
+        for turn in 0.. {
+            let mut free = BTreeSet::new();
+            let mut only = Pads::new();
+            for &net in state.lost.intersection(nets) {
+                if chosen.contains(&net) {
+                    free.extend((turn == 0).then_some(net));
+                } else {
+                    let mut sets = state.split.iter().filter(|(of, _)| *of == net);
+                    only.extend(sets.nth(turn).cloned());
+                }
+            }
+            if free.is_empty() && only.is_empty() {
+                break;
+            }
+            let nets = free.into_iter().chain(only.keys().copied()).collect();
+            let nets = NetSelect::Nets(nets);
+            let (found, _) = self.route(&copper, nets, Job::Mend, &[], Some(&only))?;
+            for (net, (tracks, vias)) in found {
+                let own = copper.entry(net).or_default();
+                own.0.extend(tracks);
+                own.1.extend(vias);
+                mended.insert(net);
+            }
+        }
+        if mended.is_empty() {
+            return Ok(mended);
+        }
+        let next = self.check(copper)?;
+        if next.cost.0 >= state.cost.0 {
+            return Ok(BTreeSet::new());
+        }
+        *state = next;
+        Ok(mended)
+    }
+
     fn check(&mut self, copper: Copper) -> Result<State, Error> {
         if self.cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -378,13 +491,17 @@ impl Work<'_> {
         let board = self.board(&copper)?;
         let after = Joined::new(&board, self.options)?;
         let mut parts: BTreeMap<usize, (NetId, BTreeSet<Option<usize>>)> = BTreeMap::new();
+        let mut pads: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for (pad, &piece) in &self.before.pads {
             // Pads do not change, but the function that fills the pours can do anything.
             let now = after.pads.get(pad).map(|&piece| after.islands[piece]);
             let net = self.before.pieces[piece].net;
             let entry = parts.entry(self.before.islands[piece]);
             entry.or_insert((net, BTreeSet::new())).1.insert(now);
+            let set = pads.entry(self.before.islands[piece]).or_default();
+            set.insert(*pad);
         }
+        pads.retain(|island, _| parts.get(island).is_some_and(|(_, parts)| parts.len() > 1));
         let split = || parts.values().filter(|(_, parts)| parts.len() > 1);
         let open = after
             .parts
@@ -393,6 +510,10 @@ impl Work<'_> {
             .sum();
         Ok(State {
             lost: split().map(|(net, _)| *net).collect(),
+            split: pads
+                .into_iter()
+                .filter_map(|(island, pads)| Some((parts.get(&island)?.0, pads)))
+                .collect(),
             cost: (split().map(|(_, parts)| parts.len() - 1).sum(), open),
             copper,
             board,
