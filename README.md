@@ -185,7 +185,7 @@ assert_eq!(reply.vias.len(), 2); // under the GND track, on the bottom
 From another language, write the same request as JSON to the program:
 
 ```sh
-python3 scripts/clean-build.py run --locked --release --bin pcb-autorouter < request.json
+python3 ../pcb-dev.py autorouter run --release --bin pcb-autorouter < request.json
 ```
 
 [specs/PROGRAM.md](specs/PROGRAM.md) describes it, with a mode for many jobs in one process.
@@ -194,7 +194,7 @@ python3 scripts/clean-build.py run --locked --release --bin pcb-autorouter < req
 
 - [Specification](specs/README.md): how a board is read, what a job holds, the rules that every result keeps, the order, the costs
   and the limits.
-- API: `python3 scripts/clean-build.py doc --locked --no-deps --open`.
+- API: `python3 ../pcb-dev.py autorouter doc --no-deps --open`.
 - [CI](.github/workflows/ci.yml) checks format, Clippy, tests (the GPU search too, on a software driver),
   documentation, the WebAssembly build and Rust 1.95.
 
@@ -206,8 +206,11 @@ Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
 the repositories, use the following commands (`python3` on Linux and WSL).
 
 ```sh
-python ../pcb-dev.py preview
+python ../pcb-dev.py autorouter --preview check
 python ../pcb-dev.py autorouter check ::: test --workspace
+python ../pcb-dev.py autorouter check --workspace --all-features
+python ../pcb-dev.py autorouter test -p pcb-autorouter --no-default-features ::: test -p autorouter-cli
+python ../pcb-dev.py autorouter bench --workspace --no-run
 ```
 
 The launcher checks disk space and locks the shared `../.pcb-cache` through the
@@ -218,15 +221,22 @@ when debugging. Release settings are unchanged. Only PCB Copilot maintains the
 shared cache. If the launcher is absent, explicitly choose the cold workflow
 below. Resolve safety errors before retrying.
 
-Check optional features with `check --workspace --all-features`. Compile the
-benchmark harnesses with `bench --workspace --no-run`. Keep PCBWorld data,
+Repeat the same check to measure warm reuse. Both the Cargo target and intermediate
+directory should stay under the shared cache. The standalone tests route made-up
+boards and exercise the JSON worker. The benchmark command compiles the Cargo test
+harnesses in the bench profile. Keep PCBWorld data,
 input boards, reference routes, measurement histories and exported replies outside
-`target`. The tests use synthetic routing jobs.
+`target`. The corpus test writes a report only if `CORPUS_OUT` names a destination.
+Choose a new path for each report.
 
 The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
 tests. Tests hold a shared file lock. The runner removes known outputs on
 success or failure and checks interrupted runs again on the next test.
-Busy, redirected, unmarked or unexpected files stay in place.
+Busy, redirected, unmarked or unexpected files stay in place. Only synthetic
+`request.json`, `result.json` and `result.json.part` belong in a job directory.
+On older runners, each test creates its own marked folder in the OS temporary
+directory and checks the files before removing them on exit. An interrupted
+legacy test can leave an unclaimed folder. Preserve it for inspection.
 
 ### Cold verification and CI
 
@@ -235,13 +245,16 @@ Use Rust 1.95 or newer and Python 3.11 or newer. Keep a checkout of
 `ecad-model` there, and the build script is a launcher for the one in it. In PowerShell, use `python` in place of `python3`.
 
 ```sh
+python3 -B scripts/test-clean-build.py
+python3 scripts/clean-build.py --preview check --locked --workspace
 python3 scripts/clean-build.py build --locked --release
 python3 scripts/clean-build.py clippy --locked --workspace --all-targets -- -D warnings ::: test --locked --workspace
 ```
 
 Every call starts with a clean local `target` and holds a lock until its last stage ends. `:::` separates
 stages that share one cleanup, and `--preview` shows what would be cleaned. Formatting alone can use
-`cargo fmt --check`.
+`cargo fmt --check`. Use a real sibling checkout for the delegated runner. A
+symlink or junction that redirects it stops the command before it runs.
 
 ## License
 

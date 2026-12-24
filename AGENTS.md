@@ -2,14 +2,16 @@
 
 - Use Python 3.11+ and Rust 1.95+ with `../pcb-viewer-rust` beside this checkout.
   See [README.md](README.md). Use `python3` on Linux and WSL.
-- Check `python ../pcb-dev.py --help` for v2 and the `autorouter` alias. For ordinary
+- Check `python ../pcb-dev.py --help` for v2 and the `autorouter` alias. Preview just
+  this workspace with `python ../pcb-dev.py autorouter --preview check`. For ordinary
   development use `python ../pcb-dev.py autorouter check ::: test --workspace`.
   Keep related stages together. Only PCB Copilot maintains the launcher and
   `../.pcb-cache`. Never run `cargo clean` against shared outputs.
 - For CI, a release gate or explicit fallback when the launcher is absent, use
   `python scripts/clean-build.py`. It passes `WORKSPACE` to the sibling viewer
   runner with `runpy` and cleans this checkout's private `target` once per call.
-  Use `--preview` before the first stage to inspect the plan. Never fall back
+  Use `--preview` before the first stage to inspect the plan. The delegate rejects
+  redirected checkouts and scripts. Never fall back
   after a failed safety check. Direct Cargo is for formatting and inspection only.
 - Before a commit, run
   `python scripts/clean-build.py clippy --locked --workspace --all-targets --all-features -- -D warnings ::: test --locked --workspace`.
@@ -17,7 +19,10 @@
 - Wait for conflicting builds to finish. Investigate unknown files, locked outputs and redirects before
   retrying. Never bypass a failed cleanup or clean a sibling target. Keep reports outside `target`.
 
-- Use the fixture helper for synthetic spool files. Never prune PCBWorld data, input boards, reference routes, benchmark histories or user outputs.
+- Test the delegate with `python -B scripts/test-clean-build.py`. Use the fixture helper
+  for synthetic spool files. Never prune PCBWorld data, input boards, reference routes,
+  benchmark histories or user outputs. Keep `CORPUS_OUT` unset unless explicitly
+  exporting a new comparison report.
 
 # Rules
 
