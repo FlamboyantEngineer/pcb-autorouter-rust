@@ -38,3 +38,11 @@
   design in files, commit messages or pull requests.
 - Material from elsewhere goes in [THIRD-PARTY.md](THIRD-PARTY.md) with its license. Do not copy or closely
   follow GPL source.
+
+## Local storage
+
+Local launcher v2.2 runs incremental dev and test builds without debugging symbols.
+Use `python ../pcb-dev.py autorouter --full-debug test` for breakpoints.
+Inspect `python ../pcb-dev.py storage` or `python ../pcb-dev.py doctor` for cache
+pressure. Keep the managed lease through all consumers. Use the normal launcher
+for linked checkouts. Reserve private cold builds for explicit verification or CI.
