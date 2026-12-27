@@ -28,8 +28,8 @@ pub use edit::Autoroute;
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry};
 use crate::protocol::{
-    Backend, Blocks, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point,
-    Polygon, Reply, Request, StraightTrack, Terminal,
+    Backend, Blocks, CornerGuard, Costs, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass,
+    Point, Polygon, Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
@@ -142,6 +142,8 @@ pub struct BoardOptions {
     pub ignore_length_rules: bool,
     /// Where the search runs.
     pub backend: Backend,
+    /// What vias, turns and layers cost. The names of layers are those of [`Layer::key`].
+    pub costs: Costs,
     /// How many times the job may take up its own copper. At most 64.
     pub max_ripups: usize,
     /// Lay the nets at once and let them give way to each other, before what is left is tried one by one.
@@ -184,6 +186,7 @@ impl Default for BoardOptions {
             impedance: BTreeMap::new(),
             ignore_length_rules: false,
             backend: Backend::Auto,
+            costs: Costs::default(),
             max_ripups: 3,
             negotiate: true,
             optimize: true,
@@ -355,6 +358,7 @@ impl<'a> Planner<'a> {
         request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
+        request.costs = options.costs.clone();
         request.time_limit_ms = options.time_limit_ms;
         request.negotiate = options.negotiate;
         let mut counts: HashMap<&str, usize> = HashMap::new();

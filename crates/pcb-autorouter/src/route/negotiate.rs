@@ -14,12 +14,15 @@ use super::{
 };
 use crate::geometry::{Bounds, drills_separate, trace_clearance_violated};
 use crate::grid::Grid;
+use crate::octilinear::ORTHO_COST;
 use crate::protocol::NegotiationMetrics;
 use crate::router::{Progress, Stop};
 use crate::search::{Scratch, Search, anchors, quick};
 
 /// Free space around the two groups of a link, in steps of the grid. The second is for links that found no way.
 const REACH: [i64; 2] = [40, 120];
+/// The same at most where vias are dear, so that a way without them is seen.
+const WIDEST_REACH: i64 = 400;
 /// The largest window, in nodes.
 const WINDOW_NODES: usize = 6_000_000;
 /// Nodes of all windows that are kept from round to round.
@@ -46,8 +49,6 @@ const BATCH: usize = 8;
 const CROSSING: f64 = 700.0;
 const GROWTH: f64 = 1.35;
 const MAX_CROSSING: f64 = 30_000.0;
-/// Extra cost of a via, which takes room on all layers. With it, boards got a third fewer.
-const VIA: u32 = 8_000;
 /// Extra cost of a step where nets crossed before, for each time.
 const MEMORY: u32 = 700;
 
@@ -79,6 +80,17 @@ struct Task<'a> {
     own: Vec<Bounds>,
     /// Whether a link is not laid and can still be tried.
     open: bool,
+}
+
+/// Extra cost of a via, which takes room on all layers. With it, boards got a third fewer.
+fn via_price(request: &Request) -> u32 {
+    request.costs.via / 3 * 4
+}
+
+/// [`REACH`], and more where a via is worth a longer detour.
+fn reach(request: &Request) -> [i64; 2] {
+    let detour = i64::from(request.costs.via / ORTHO_COST).min(WIDEST_REACH);
+    REACH.map(|reach| reach.max(detour))
 }
 
 /// Pairs of nets that cross, the lower one first.
@@ -324,7 +336,8 @@ fn places<'a>(net: &'a Net, geometry: &Geometry<'_>) -> Cow<'a, [Vec<Terminal>]>
 
 /// Everything that the largest windows of the nets can reach.
 fn area(request: &Request, bounds: Bounds, tasks: &[Task<'_>]) -> Bounds {
-    let more = request.grid_nm * (REACH[REACH.len() - 1] - REACH[0]);
+    let [first, last] = reach(request);
+    let more = request.grid_nm * (last - first);
     let all = tasks
         .iter()
         .map(|task| task.window)
@@ -496,7 +509,7 @@ fn task<'a>(request: &'a Request, index: usize, groups: &'a [Vec<Terminal>]) -> 
         if first != second {
             parents[second] = first;
             let (range, start, end) =
-                route_window(&groups[a], &groups[b], request.grid_nm * REACH[0]);
+                route_window(&groups[a], &groups[b], request.grid_nm * reach(request)[0]);
             links.push(Link {
                 groups: [a, b],
                 start,
@@ -572,13 +585,15 @@ fn free(
             request.grid_nm,
             &layers,
             request.grid_origin_nm,
+            &request.costs,
             room,
         ) else {
             continue;
         };
         room -= board.edges.len();
         let extent = board.extent();
-        let more = request.grid_nm * (REACH[REACH.len() - 1] - REACH[0]);
+        let [first, last] = reach(request);
+        let more = request.grid_nm * (last - first);
         let windows: Vec<Bounds> = (tasks.iter())
             .filter(|task| sizes(task.net) == key)
             .flat_map(|task| task.links.iter().map(|link| link.range.grow(more)))
@@ -671,6 +686,7 @@ fn build(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
         // The grid of the board is for all nets of these sizes.
         grid.block_vias(|_| true);
     }
+    grid.price_layers(field.request);
     grid.price_refill_risks(field.request, task.net);
     Some(grid)
 }
@@ -732,12 +748,13 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) 
 /// Gives the links without a way more room, or gives up those that have had all.
 fn widen(field: &Field<'_>, task: &mut Task<'_>, failed: &[usize]) {
     task.open = false;
+    let reaches = reach(field.request);
     let on_board = field.boards.contains_key(&sizes(task.net));
     for &index in failed {
         let link = &mut task.links[index];
-        if on_board && link.stage + 1 < REACH.len() {
+        if on_board && link.stage + 1 < reaches.len() {
             link.stage += 1;
-            let extra = field.request.grid_nm * (REACH[link.stage] - REACH[link.stage - 1]);
+            let extra = field.request.grid_nm * (reaches[link.stage] - reaches[link.stage - 1]);
             link.range = link.range.grow(extra);
             link.grid = None;
             link.changes = None;
@@ -844,7 +861,13 @@ fn lay(
     let targets = anchors(field.request, field.geometry, task.net, &grid, &link.end);
     let spare = || field.scratch.lock().unwrap_or_else(PoisonError::into_inner);
     let mut scratch = spare().pop().unwrap_or_default();
-    let (path, expanded) = quick(&grid, &sources, &targets, VIA, &mut scratch);
+    let (path, expanded) = quick(
+        &grid,
+        &sources,
+        &targets,
+        via_price(field.request),
+        &mut scratch,
+    );
     spare().push(scratch);
     found.expanded += expanded;
     let path = match path {
@@ -965,7 +988,7 @@ fn prices(
     let taken = |prices: &[u32]| prices.iter().map(|&price| price > 0).collect();
     let (crossed, crossed_by_via) = (taken(&entry), taken(&vias));
     for price in &mut vias {
-        *price += VIA;
+        *price += via_price(field.request);
     }
     // The links of a net only meet at its pads. Those of a supply may meet anywhere.
     let width = net.width_nm;
@@ -1268,7 +1291,15 @@ mod tests {
         let request = pair(500_000, 100_000, 0);
         let tasks = [0, 1].map(|i| task(&request, i, &request.nets[i].groups));
         let bounds = Bounds::between([0, 0], [1_000_000, 1_000_000]);
-        let grid = Grid::closed(bounds, request.grid_nm, &[0, 1], [0, 0], 25_000).unwrap();
+        let grid = Grid::closed(
+            bounds,
+            request.grid_nm,
+            &[0, 1],
+            [0, 0],
+            &request.costs,
+            25_000,
+        )
+        .unwrap();
         let field = Field {
             boards: BTreeMap::new(),
             request: &request,
@@ -1292,13 +1323,13 @@ mod tests {
         };
         let [(entry, taken), (vias, blocked)] = cost(None, &Copper::default());
         assert_eq!(entry[0], MEMORY);
-        assert_eq!(vias[0], VIA);
+        assert_eq!(vias[0], 8_000);
         assert!(!taken.contains(&true) && !blocked.contains(&true));
 
         let mut own = copper(tasks[0].net, false);
         own.vias = copper(tasks[0].net, true).vias;
         let [(entry, taken), (vias, blocked)] = cost(None, &own);
-        assert!(entry[0] > MEMORY && vias[1] > VIA);
+        assert!(entry[0] > MEMORY && vias[1] > 8_000);
         assert!(!taken.contains(&true) && !blocked.contains(&true));
 
         let other = copper(tasks[1].net, false);

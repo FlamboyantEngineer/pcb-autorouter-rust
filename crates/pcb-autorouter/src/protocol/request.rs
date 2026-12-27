@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::{Point, Polygon, VERSION};
+use crate::octilinear::{TURN_COST, VIA_COST};
 
 /// Where the search runs.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -84,9 +85,12 @@ pub struct Request {
     /// Ends of existing tracks that a new track must not meet at a sharp angle.
     #[serde(default)]
     pub corner_guards: Vec<CornerGuard>,
-    /// Places where copper would cut a pour, priced so that routes avoid them.
+    /// Areas that cost more, such as those where copper would cut a pour, so that routes avoid them.
     #[serde(default)]
     pub refill_risks: Vec<RefillRisk>,
+    /// What vias, turns and layers cost against the length of a track.
+    #[serde(default)]
+    pub costs: Costs,
     /// The nets to route.
     pub nets: Vec<Net>,
     /// Order of nets within a pass, by net name: lower first.
@@ -146,6 +150,7 @@ impl Request {
             via_in_pad_approved: Vec::new(),
             corner_guards: Vec::new(),
             refill_risks: Vec::new(),
+            costs: Costs::default(),
             nets: Vec::new(),
             netclass_order: HashMap::new(),
             protected_nets: HashSet::new(),
@@ -234,10 +239,45 @@ pub struct LengthMatch {
     pub max_skew_nm: Option<i64>,
 }
 
-/// A box in which new copper would cut a pour or leave a sliver.
+/// What a route costs. The router takes the cheapest one it finds. A straight step of the grid costs 1000, so each
+/// price is in thousandths of the pitch: at 0.1 mm, a via for 500,000 is worth a detour of 50 mm.
+///
+/// ```
+/// use pcb_autorouter::Costs;
+///
+/// // Each via is a wire that someone solders, and tracks shall run on the bottom.
+/// let mut costs = Costs::default();
+/// costs.via = 500_000;
+/// costs.layers.insert("F.Cu".to_owned(), 1_000);
+/// ```
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Costs {
+    /// A via, up to 1,000,000. By default 6000. In the step that lays [all nets at once](Request::negotiate) it costs
+    /// 4/3 of this more, since it takes room on all layers. A detour that saves vias is found up to 400 steps of the grid
+    /// to the side there, and up to 64 for a net on its own.
+    pub via: u32,
+    /// A turn of 45 degrees, up to 100,000. By default 500.
+    pub turn: u32,
+    /// What a step costs more on a layer, by its name, up to 16,000. By default nothing.
+    pub layers: BTreeMap<String, u32>,
+}
+
+impl Default for Costs {
+    fn default() -> Self {
+        Self {
+            via: VIA_COST,
+            turn: TURN_COST,
+            layers: BTreeMap::new(),
+        }
+    }
+}
+
+/// A box in which new copper costs more, for example since it would cut a pour or leave a sliver.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RefillRisk {
-    /// Layer of the pour.
+    /// Its layer.
     pub layer: String,
     /// `[x min, y min, x max, y max]`.
     #[serde(rename = "box")]

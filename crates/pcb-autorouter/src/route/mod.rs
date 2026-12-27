@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::geometry::{Bounds, Geometry, Prepared, cross, drills_separate, track_segment_legal};
 use crate::gpu::{Gpu, GpuOptions, WindowResult};
 use crate::grid::{Grid, grid_extent};
+use crate::octilinear::VIA_COST;
 use crate::protocol::{
     AttemptProfile, Backend, DecouplingResult, Metrics, MovementEdit, Net, NetOutcome, NetProfile,
     OptimizationMetrics, PadBreakout, Pass, Point, QualityRoute, Reply, Request, Ripup, Terminal,
@@ -725,6 +726,7 @@ impl Job {
     }
 
     fn price_fine_grid(&mut self, request: &Request, net: &Net, grid: &mut Grid) {
+        grid.price_layers(request);
         if self.gpu.is_none() && grid.price_refill_risks(request, net) {
             self.metrics.refill_risk_fine_windows += 1;
         }
@@ -1832,7 +1834,12 @@ impl Job {
                 // Clearance masks remain valid for this pad pair until a
                 // path is accepted and adds copper to the geometry.
                 let mut previous_grid = None;
-                for reach in SEARCH_REACH {
+                let mut reaches = SEARCH_REACH;
+                if request.costs.via > VIA_COST {
+                    // The smallest window has no room for a detour that saves a via.
+                    reaches.reverse();
+                }
+                for reach in reaches {
                     if self.spent(limits) {
                         self.evidence[index].budget_limited = true;
                         copper.incomplete = true;

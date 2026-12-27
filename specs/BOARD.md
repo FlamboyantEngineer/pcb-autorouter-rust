@@ -84,6 +84,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-21** `capacitors` names pairs of a supply pin and a capacitor. They come before those of AR-BRD-10. A pair whose pads
   are not both open on one net is ignored.
 - **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
+- **AR-BRD-31** `costs` go to the [request](ROUTING.md#search), with layers by their `Layer::key`.
 - **AR-BRD-23** `negotiate` is on: nets are [laid at once](ROUTING.md#all-nets-at-once) first. In a plain request it is off.
 - **AR-BRD-32** A net stays open when one of its pads should have copper but has a size of 0 or is more than 2 m from the
   origin. So does `connection` when one of its pads has no copper.

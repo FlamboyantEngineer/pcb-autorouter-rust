@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::octilinear::is_segment;
 use crate::protocol::{
-    Blocks, CornerGuard, Net, Point, Polygon, Request, StraightTrack, Track, Via,
+    Blocks, CornerGuard, Costs, Net, Point, Polygon, Request, StraightTrack, Track, Via,
 };
 
 #[derive(Clone, Copy)]
@@ -1166,6 +1166,10 @@ impl<'a> Geometry<'a> {
 
     pub fn routing_via_at(&self, net: &Net, at: Point) -> bool {
         (self.board.on_grid(at) && self.board.on_via_grid(at)) || self.reuses_drill(net, at)
+    }
+
+    pub(crate) fn costs(&self) -> &'a Costs {
+        &self.board.costs
     }
 
     /// A net with a length to keep has to be one path on one layer.

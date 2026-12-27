@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::protocol::{LengthMatch, Point, Request, VERSION};
+use crate::protocol::{Backend, Costs, LengthMatch, Point, Request, VERSION};
 use crate::shove;
 
 const MAX_COORD: i64 = 2_000_000_000;
@@ -85,6 +85,21 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
         })
     {
         return Err("invalid refill risk layer, box, or penalty".to_owned());
+    }
+    let costs = &request.costs;
+    if costs.via > 1_000_000 || costs.turn > 100_000 {
+        return Err("a via costs at most 1000000 and a turn at most 100000".to_owned());
+    }
+    let bad =
+        (costs.layers.iter()).find(|&(layer, &price)| !layer_set.contains(layer) || price > 16_000);
+    if let Some((layer, _)) = bad {
+        return Err(format!(
+            "invalid cost of layer {}: it has to be a layer of the board and cost at most 16000",
+            shown(layer)
+        ));
+    }
+    if request.backend == Backend::Gpu && *costs != Costs::default() {
+        return Err("a GPU has fixed costs: leave out `costs` or use the CPU".to_owned());
     }
     let bad = request.obstacles.iter().position(|obstacle| {
         !layer_set.contains(&obstacle.layer)

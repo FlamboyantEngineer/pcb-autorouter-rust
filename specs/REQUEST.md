@@ -18,6 +18,7 @@ The API documentation describes every field. This file has the rules between the
 - **AR-REQ-7** `reusable` drills join all layers and need no new via to change layer there.
 - **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
 - **AR-REQ-9** The message of a refusal names the obstacle, hole, pad, net or length group that is wrong.
+- **AR-REQ-11** `costs` names layers of the board only. What it leaves out has its [usual price](ROUTING.md#search).
 
 | What | Limit |
 | --- | --- |
@@ -34,6 +35,7 @@ The API documentation describes every field. This file has the rules between the
 | Differential pairs | 256 |
 | Length groups and `length_offset_nm` | 4,096 and 2 m |
 | `refill_risks` | 64, with 64 nets each |
+| Cost of a via, of a turn, and of a step on a layer | 1,000,000, 100,000 and 16,000 |
 | `max_ripups` | 64 |
 | Items that may move, and their travel | 512 and 5 mm |
 | Ids | 128 bytes |

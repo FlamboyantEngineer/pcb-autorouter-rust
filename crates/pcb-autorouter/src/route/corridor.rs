@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::octilinear::{HEADINGS, INF, NO_HEADING, VIA_COST};
+use crate::octilinear::{HEADINGS, INF, NO_HEADING};
 use crate::search::heading;
 
 use super::{
@@ -180,6 +180,7 @@ impl Job {
                 });
                 ((demand * 125 / capacity).min(5000) + if failed_join { 8000 } else { 0 }) as u32
             });
+            grid.price_layers(request);
             if grid.price_refill_risks(request, net) {
                 self.metrics.refill_risk_coarse_windows += 1;
             }
@@ -340,7 +341,7 @@ impl Job {
                 let via = if terminal.layers.contains(&request.layers[layer]) {
                     0
                 } else {
-                    i64::from(VIA_COST) * (pitch - request.grid_nm)
+                    i64::from(grid.via_price) * (pitch - request.grid_nm)
                 };
                 for dy in -reach..=reach {
                     for dx in -reach..=reach {

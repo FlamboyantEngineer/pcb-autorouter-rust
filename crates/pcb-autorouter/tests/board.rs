@@ -689,3 +689,15 @@ fn a_capacitor_can_be_named() {
     assert_eq!(reply.unresolved, []);
     assert_eq!(reply.decoupling.len(), 1);
 }
+
+/// AR-BRD-31
+#[test]
+fn a_board_can_make_a_layer_dearer() {
+    let mut options = BoardOptions::default();
+    let top = Layer::TOP_COPPER.key();
+    options.costs.layers.insert(top.clone(), 2_000);
+    options.costs.via = 100_000;
+    let plan = Plan::new(&bus(), &options).unwrap();
+    assert_eq!(plan.request.costs, options.costs);
+    assert!(plan.request.layers.contains(&top));
+}

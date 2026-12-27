@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::geometry::{
     Bounds, Geometry, covers, crosses_boundary, distance_squared, inside, track_segment_legal,
 };
-use crate::octilinear::{is_segment, step_cost};
+use crate::octilinear::{can_follow, is_segment};
 use crate::protocol::{
     CornerGuard, Drill, Net, Obstacle, Pass, Point, QualityMetrics, QualityRoute, Request, Track,
     Via,
@@ -422,7 +422,7 @@ fn shared_endpoint(a: &Track, b: &Track) -> Option<Point> {
 }
 
 fn valid_join(at: Point, a: &Track, b: &Track) -> bool {
-    step_cost(heading(other_end(a, at), at), heading(at, other_end(b, at))).is_some()
+    can_follow(heading(other_end(a, at), at), heading(at, other_end(b, at)))
 }
 
 fn touches_native(
@@ -481,6 +481,17 @@ fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit
         .map(|&index| track_length(&copper.tracks[index]))
         .sum();
     let length_after: f64 = edit.tracks.iter().map(track_length).sum();
+    // The price of the layers. Without prices all are 0.
+    let layers = &request.costs.layers;
+    let price = |track: &Track| {
+        track_length(track) * layers.get(&track.layer).map_or(0.0, |&price| price.into())
+    };
+    let price_before: f64 = (edit.remove_tracks.iter())
+        .map(|&index| price(&copper.tracks[index]))
+        .sum();
+    if edit.tracks.iter().map(price).sum::<f64>() > price_before + LENGTH_TOLERANCE_NM {
+        return false;
+    }
     let shorter = length_after < length_before - LENGTH_TOLERANCE_NM;
     if length_after > length_before + LENGTH_TOLERANCE_NM
         || edit.tracks.len() > edit.remove_tracks.len()

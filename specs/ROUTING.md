@@ -23,7 +23,9 @@
 ## Search
 
 - **AR-RT-6** A connection is the cheapest path between two groups. A straight step costs 1000, a diagonal one
-  1414, a turn of 45 degrees 500 and a via 6000. A step in a `refill_risks` box costs its penalty more, at
+  1414, a turn of 45 degrees 500 and a via 6000. `costs` can give a turn and a via other prices, and make each step on a layer
+  dearer. Where a via is dearer, the search looks further to the side for a way without one: up to 400 grid steps when all nets are
+  laid at once, and at the widest window first for a net on its own. The clean-up does not move a track to a dearer layer. A GPU only has the prices above. A step in a `refill_risks` box costs its penalty more, at
   most 16,000 for all boxes together.
 - **AR-RT-7** The search looks at a window around the two groups and widens it from 8 to 24 to 64 grid steps
   when it finds nothing.
