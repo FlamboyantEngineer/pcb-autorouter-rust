@@ -1125,11 +1125,26 @@ impl<'a> Geometry<'a> {
             && !self.blocked(layer, net, a, b, New::track(net))
     }
 
+    pub(crate) fn via_on_board(&self, net: &Net, at: Point) -> bool {
+        self.on_board(net, at, at, (net.via_diameter_nm + 1) / 2)
+    }
+
     pub fn via_clear(&self, net: &Net, at: Point) -> bool {
         self.grid_via_clear(net, at, false)
     }
 
     pub(crate) fn grid_via_clear(&self, net: &Net, at: Point, board_clear: bool) -> bool {
+        self.via_clear_by_layer(net, at, board_clear, |_| net)
+    }
+
+    /// The other member of a differential pair can require a different gap on each layer.
+    pub(crate) fn via_clear_by_layer<'b>(
+        &self,
+        net: &Net,
+        at: Point,
+        board_clear: bool,
+        on_layer: impl Fn(usize) -> &'b Net,
+    ) -> bool {
         if self.reuses_drill(net, at) {
             return true;
         }
@@ -1152,8 +1167,9 @@ impl<'a> Geometry<'a> {
         let radius = (net.via_diameter_nm + 1) / 2;
         (board_clear || self.on_board(net, at, at, radius))
             && !self.on_pad(&self.board.via_in_pad_approved, net, at, radius)
-            && (0..self.layers.len())
-                .all(|layer| !self.blocked(layer, net, at, at, New::via(self.board, net)))
+            && (0..self.layers.len()).all(|layer| {
+                !self.blocked(layer, net, at, at, New::via(self.board, on_layer(layer)))
+            })
     }
 
     pub fn reuses_drill(&self, net: &Net, at: Point) -> bool {
