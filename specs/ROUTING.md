@@ -95,7 +95,7 @@
 
 The router counts work, not seconds, so that a slow or busy machine gives the same result. The counts are for each try of a
 net. All its tries together may use 60 million grid points before the second round gives it no more. A cancelled job stops
-before its next window, in the second round too.
+before its next window, in the second round too, and a pair before the next place it tries.
 
 | What | Limit | When it is reached |
 | --- | --- | --- |

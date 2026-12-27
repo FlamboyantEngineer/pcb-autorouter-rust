@@ -8,7 +8,7 @@ use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::{
     BoardOptions, Plan, Pour, Routed, add_pours, fill_pours, route_board, route_board_with,
 };
-use pcb_autorouter::{CancelToken, Error, Router};
+use pcb_autorouter::{CancelToken, Error, Progress, Router};
 
 fn pad(net: usize, x: f64, y: f64) -> Pad {
     Pad {
@@ -155,16 +155,94 @@ fn another_tool_can_fill_the_pours_and_an_error_changes_nothing() {
     };
     let cancel = CancelToken::new();
     let mut router = Router::new();
-    route_board_with(&mut board, &options, &mut router, &cancel, &mut fill).unwrap();
+    route_board_with(
+        &mut board,
+        &options,
+        &mut router,
+        &cancel,
+        &mut fill,
+        &mut |_| {},
+    )
+    .unwrap();
     assert!(count > 1);
 
     let mut board = start.clone();
     let mut fail = |_: &mut Board| Err(Error::Invalid("no".to_owned()));
-    let result = route_board_with(&mut board, &options, &mut router, &cancel, &mut fail);
+    let result = route_board_with(
+        &mut board,
+        &options,
+        &mut router,
+        &cancel,
+        &mut fail,
+        &mut |_| {},
+    );
     assert!(matches!(result, Err(Error::Invalid(_))));
     cancel.cancel();
     let mut fill = |board: &mut Board| fill_pours(board, &options);
-    let result = route_board_with(&mut board, &options, &mut router, &cancel, &mut fill);
+    let result = route_board_with(
+        &mut board,
+        &options,
+        &mut router,
+        &cancel,
+        &mut fill,
+        &mut |_| {},
+    );
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(board, start);
+}
+
+/// AR-CHK-12
+#[test]
+fn a_host_sees_each_step_and_can_end_the_work() {
+    let run = |time_limit_ms: Option<u32>, end: bool| {
+        let mut board = board();
+        let options = BoardOptions {
+            time_limit_ms,
+            ..top_only()
+        };
+        let cancel = CancelToken::new();
+        let mut steps = Vec::new();
+        let mut fill = |board: &mut Board| fill_pours(board, &options);
+        let routed = route_board_with(
+            &mut board,
+            &options,
+            &mut Router::new(),
+            &cancel,
+            &mut fill,
+            &mut |event| {
+                steps.push(match event {
+                    Progress::FillingPours => "fill",
+                    Progress::Negotiating { .. } => "negotiate",
+                    Progress::Net { done, total, .. } if done == total => "last net",
+                    Progress::Net { .. } => "net",
+                    Progress::Detour { .. } => "detour",
+                    Progress::Mending => "mend",
+                    _ => "other",
+                });
+                if end && steps.ends_with(&["last net"]) {
+                    cancel.finish();
+                }
+            },
+        );
+        steps.dedup();
+        (routed.unwrap(), steps)
+    };
+    let (_, steps) = run(None, false);
+    assert_eq!(steps[..5], ["fill", "negotiate", "net", "last net", "fill"]);
+    assert!(steps.contains(&"detour"), "{steps:?}");
+
+    let (routed, steps) = run(Some(0), false);
+    assert_eq!(steps, ["fill"]);
+    let open = routed.open.iter().map(|row| (row.net, row.reason.as_str()));
+    let reason = "the job ended before this net was done";
+    assert_eq!(open.collect::<Vec<_>>(), [(1, reason), (2, reason)]);
+
+    // The first job is done. What it cut is taken back instead of laid again.
+    let (routed, steps) = run(None, true);
+    assert!(
+        !steps.contains(&"detour") && !steps.contains(&"mend"),
+        "{steps:?}"
+    );
+    assert_eq!(routed.withheld, [1]);
+    assert_eq!(routed.open.len(), 1);
 }

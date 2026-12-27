@@ -1165,7 +1165,7 @@ mod tests {
         let route = |request: &Request| {
             crate::route::Job::new(crate::protocol::Backend::Cpu)
                 .unwrap()
-                .route(request, &mut |_, _| {})
+                .route(request, &mut |_| {})
                 .unwrap()
         };
         let blocked = route(&fixed);

@@ -148,6 +148,9 @@ pub struct BoardOptions {
     pub negotiate: bool,
     /// Look for simpler routes afterwards.
     pub optimize: bool,
+    /// Time for the routing, in milliseconds: see [`Request::time_limit_ms`]. [`route_board`] shares it between its
+    /// jobs, and when it is over it only makes sure that the pours stay whole. `None`: no limit.
+    pub time_limit_ms: Option<u32>,
     /// Keep fast nets on layers beside a ground plane, when the board has one. All tracks of a net use the same
     /// plane, so a via does not change it.
     pub fast_beside_ground: bool,
@@ -184,6 +187,7 @@ impl Default for BoardOptions {
             max_ripups: 3,
             negotiate: true,
             optimize: true,
+            time_limit_ms: None,
             fast_beside_ground: true,
             pours: PourRules::default(),
         }
@@ -351,6 +355,7 @@ impl<'a> Planner<'a> {
         request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
+        request.time_limit_ms = options.time_limit_ms;
         request.negotiate = options.negotiate;
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for net in &board.nets {

@@ -31,7 +31,7 @@ impl Evidence {
         if self.enclosed_anchors > 0 || (self.empty_anchors > 0 && self.frontier == 0) {
             "pad_exit"
         } else if self.budget_limited || (self.oversized > 0 && self.searched == 0) {
-            "search_budget"
+            super::SEARCH_BUDGET
         } else if self.frontier > 0 {
             "blocked_frontier"
         } else {

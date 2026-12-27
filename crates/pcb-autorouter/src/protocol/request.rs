@@ -114,6 +114,11 @@ pub struct Request {
     /// Look for shorter routes with fewer vias and corners afterwards, in [`Reply::quality_routes`](super::Reply::quality_routes).
     #[serde(default)]
     pub optimize: bool,
+    /// Time for the whole job. When it is over, no new search starts and the reply has the copper that is laid. The
+    /// other nets are in [`Reply::unresolved`](super::Reply::unresolved), with the failure `search_budget`. `None`: no
+    /// limit. With one, the result depends on how fast the machine is.
+    #[serde(default)]
+    pub time_limit_ms: Option<u32>,
     /// Time for that clean-up, beside its limit on the work. With one, the result depends on how fast the machine is.
     #[serde(default)]
     pub optimization_budget_ms: Option<u32>,
@@ -150,6 +155,7 @@ impl Request {
             max_ripups: default_ripups(),
             movement: None,
             optimize: false,
+            time_limit_ms: None,
             optimization_budget_ms: None,
         }
     }

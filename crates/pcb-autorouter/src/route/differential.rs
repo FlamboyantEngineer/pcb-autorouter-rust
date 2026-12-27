@@ -1,10 +1,13 @@
+use std::cell::OnceCell;
+
 use crate::geometry::{covers, distance_squared, track_segment_legal};
 use crate::protocol::{DifferentialPair, DifferentialPairResult};
+use crate::router::Stop;
 
 use super::length::clear_of_own_copper;
 use super::{
-    Copper, Geometry, HashSet, Net, Point, Prepared, Request, Terminal, Track, accepted_geometry,
-    copper_clear, routing_layers,
+    Copper, Geometry, HashSet, Net, Point, Prepared, Request, SEARCH_BUDGET, Terminal, Track,
+    accepted_geometry, copper_clear, routing_layers,
 };
 
 /// How far the common part looks for room to the side, in steps. The first one counts steps of the track grid, the others
@@ -277,6 +280,12 @@ fn snap_ceil(value: i64, origin: i64, pitch: i64) -> i64 {
     if off == 0 { value } else { value + pitch - off }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`past_pads`] read the obstacles.
+    pub(crate) static PAST_PADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where both nets are past all four pads with the clearance, at the start and at the end.
 fn past_pads(
     request: &Request,
@@ -286,6 +295,8 @@ fn past_pads(
     axis: usize,
     clearance: i64,
 ) -> Option<[i64; 2]> {
+    #[cfg(test)]
+    PAST_PADS.set(PAST_PADS.get() + 1);
     let space = clearance + (nets[0].width_nm.max(nets[1].width_nm) + 1) / 2;
     let extent = |end: usize| {
         let copper = request.obstacles.iter().filter(move |item| {
@@ -519,24 +530,31 @@ impl Route<'_> {
     }
 }
 
+/// The result for a pair without copper.
+pub(super) fn unresolved(pair: &DifferentialPair, reason: &'static str) -> DifferentialPairResult {
+    DifferentialPairResult {
+        id: pair.id.clone(),
+        positive_net: pair.positive_net.clone(),
+        negative_net: pair.negative_net.clone(),
+        status: "unresolved",
+        reason: Some(reason),
+        layer: None,
+        positive_length_nm: None,
+        negative_length_nm: None,
+        skew_nm: None,
+    }
+}
+
+/// Lays a pair. When `stop` ends the search, it gives the best way so far.
 pub(super) fn route(
     board: &Prepared<'_>,
     pair: &DifferentialPair,
     indices: [usize; 2],
     routes: &[Option<Copper>],
+    stop: &Stop,
 ) -> (DifferentialPairResult, Option<[Copper; 2]>) {
     let request = board.request;
-    let mut result = DifferentialPairResult {
-        id: pair.id.clone(),
-        positive_net: pair.positive_net.clone(),
-        negative_net: pair.negative_net.clone(),
-        status: "unresolved",
-        reason: Some("unsupported_pair_topology"),
-        layer: None,
-        positive_length_nm: None,
-        negative_length_nm: None,
-        skew_nm: None,
-    };
+    let mut result = unresolved(pair, "unsupported_pair_topology");
     let nets = indices.map(|index| &request.nets[index]);
     let [Some(a), Some(b)] = nets.map(terminals) else {
         return (result, None);
@@ -606,7 +624,8 @@ pub(super) fn route(
     let geometry = accepted_geometry(board, routes);
     let origin = request.grid_origin_nm;
     let mut can_leave = false;
-    for (round, reach) in REACH.into_iter().enumerate() {
+    let mut stopped = false;
+    'search: for (round, reach) in REACH.into_iter().enumerate() {
         if untuned_fit || round > 0 && !can_leave {
             break;
         }
@@ -625,6 +644,7 @@ pub(super) fn route(
             // Side by side, two slanted segments are nearer to each other than the pads. One of them begins later.
             // Each contact can be up to half a step beside its best place.
             let later = snap_ceil(stagger(center_spacing), 0, along_grid) + along_grid;
+            let turns: Vec<OnceCell<Option<[i64; 2]>>> = vec![OnceCell::new(); layers.len()];
             let waits = [0, later];
             let places: Vec<[Places; 2]> = layers
                 .iter()
@@ -695,7 +715,11 @@ pub(super) fn route(
                         })
                         .filter(|level| tested.insert(*level))
                     {
-                        for (&layer, ends) in layers.iter().zip(&ends) {
+                        if stop.ended() {
+                            stopped = true;
+                            break 'search;
+                        }
+                        for ((&layer, ends), turns) in layers.iter().zip(&ends).zip(&turns) {
                             let Some(ends) = *ends else { continue };
                             let mut route = Route {
                                 request,
@@ -711,8 +735,9 @@ pub(super) fn route(
                             };
                             let mut fit = route.at([level, level + delta], axis, &mut best);
                             if round > 0 && matches!(fit, Fit::None) {
-                                route.turns =
-                                    past_pads(request, nets, pads, route.layer, axis, clearance);
+                                route.turns = *turns.get_or_init(|| {
+                                    past_pads(request, nets, pads, route.layer, axis, clearance)
+                                });
                                 fit = route.at([level, level + delta], axis, &mut best);
                             }
                             untuned_fit |= !matches!(fit, Fit::None);
@@ -725,7 +750,7 @@ pub(super) fn route(
             }
         }
     }
-    if !can_leave {
+    if !can_leave && !stopped {
         result.reason = Some("pair_pad_off_grid");
     }
     if let Some(Best {
@@ -740,7 +765,9 @@ pub(super) fn route(
         result.skew_nm = Some((lengths[0] - lengths[1]).abs());
         (result, Some(copper))
     } else {
-        if untuned_fit {
+        if stopped {
+            result.reason = Some(SEARCH_BUDGET);
+        } else if untuned_fit {
             result.reason = Some("pair_length_or_skew_unmet");
         }
         (result, None)

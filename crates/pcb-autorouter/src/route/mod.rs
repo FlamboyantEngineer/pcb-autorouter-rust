@@ -19,7 +19,7 @@ use crate::protocol::{
     OptimizationMetrics, PadBreakout, Pass, Point, QualityRoute, Reply, Request, Ripup, Terminal,
     Track, Unresolved, VERSION, Via, WindowProfile,
 };
-use crate::router::Stop;
+use crate::router::{Progress, Stop};
 use crate::search::{Anchor, Frontier, Path, Search, anchors};
 
 const BATCH_NETS: usize = 32;
@@ -50,9 +50,14 @@ const NET_NODES: usize = 60_000_000;
 /// Ideas that the clean-up checks in one job. One takes some microseconds.
 const CLEANUP_PROBES: usize = 20_000;
 const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
+/// The [failure](Unresolved::failure) of a net that no more work was allowed for.
+const SEARCH_BUDGET: &str = "search_budget";
+const NOT_REACHED: &str = "the job ended before this net was done";
 mod circuit;
 mod corridor;
 mod differential;
+#[cfg(test)]
+pub(crate) use differential::PAST_PADS;
 mod length;
 mod negotiate;
 mod planner;
@@ -149,6 +154,7 @@ pub(crate) struct Job {
     /// The nets for which a second round has more to try.
     postponed: Vec<bool>,
     stop: Stop,
+    threads: usize,
     #[cfg(test)]
     simulate_batches: bool,
 }
@@ -165,7 +171,7 @@ impl Job {
     #[cfg(test)]
     pub(crate) fn new(backend: Backend) -> Result<Self, Error> {
         let options = crate::gpu::test_options(|key| std::env::var(key).ok());
-        Self::start(backend, None, &options, Stop::default())
+        Self::start(backend, None, &options, Stop::default(), 4)
     }
 
     pub(crate) fn start(
@@ -173,6 +179,7 @@ impl Job {
         cached: Option<Arc<Gpu>>,
         options: &GpuOptions,
         stop: Stop,
+        threads: usize,
     ) -> Result<Self, Error> {
         let selection_reason = match backend {
             Backend::Auto => {
@@ -218,6 +225,7 @@ impl Job {
             second_round: false,
             postponed: Vec::new(),
             stop,
+            threads,
             #[cfg(test)]
             simulate_batches: false,
         })
@@ -362,10 +370,7 @@ impl Job {
             return Ok(Vec::new());
         }
         let geometry = accepted_geometry(board, routes);
-        let worker_count = thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(4)
-            .min(windows.len());
+        let worker_count = self.threads.min(4).min(windows.len());
         let prepare = |window: &BatchWindow<'_>| {
             let started = Instant::now();
             let grid = Grid::build(
@@ -535,6 +540,7 @@ impl Job {
         routes: &mut [Option<Copper>],
         unresolved: &mut [Option<String>],
         boards: Option<negotiate::Boards>,
+        progress: &mut dyn FnMut(Progress<'_>),
     ) {
         let request = board.request;
         let moves = |index: usize| {
@@ -564,6 +570,8 @@ impl Job {
             Some(routes),
             &mut boards.filter(|_| fixed.iter().all(Option::is_none)),
             &self.stop,
+            self.threads,
+            progress,
         );
         self.metrics.rescue = Some(metrics);
         for (index, copper) in laid.into_iter().flatten() {
@@ -791,7 +799,7 @@ impl Job {
     pub(crate) fn route(
         mut self,
         request: &Request,
-        progress: &mut dyn FnMut(&str, Pass),
+        progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<Reply, Error> {
         let started = Instant::now();
         let bounds = Bounds::polygon(&request.outline);
@@ -854,8 +862,18 @@ impl Job {
         let mut negotiated = false;
         // What the copper of the board alone leaves free.
         let mut boards = None;
+        let mut done = 0;
+        let mut start = |net: &Net, progress: &mut dyn FnMut(Progress<'_>)| {
+            done += 1;
+            progress(Progress::Net {
+                name: &net.name,
+                pass: net.pass,
+                done,
+                total: request.nets.len(),
+            });
+        };
         while let Some(&next) = remaining.first() {
-            if !negotiated && shared[next] {
+            if !negotiated && shared[next] && !self.stop.finished() {
                 negotiated = true;
                 // A net before these can have shifted copper of the board.
                 let geometry = accepted_geometry(&active, &routes);
@@ -868,6 +886,8 @@ impl Job {
                     None,
                     &mut boards,
                     &self.stop,
+                    self.threads,
+                    progress,
                 );
                 drop(geometry);
                 if has_shifted() || routes.iter().any(Option::is_some) {
@@ -888,8 +908,14 @@ impl Job {
             {
                 remaining = &remaining[1..];
                 self.metrics.passes.record(request.nets[next].pass);
-                progress(&request.nets[next].name, request.nets[next].pass);
+                start(&request.nets[next], progress);
                 continue;
+            }
+            if self.stop.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if self.stop.finished() {
+                break;
             }
             if let Some(pair_index) = pair_for_net[next] {
                 remaining = &remaining[1..];
@@ -899,20 +925,21 @@ impl Job {
                 pair_attempted[pair_index] = true;
                 let pair = &request.differential_pairs[pair_index];
                 let members = pair_members[pair_index];
+                for member in members {
+                    start(&request.nets[member], progress);
+                }
+                let (result, copper) =
+                    differential::route(&active, pair, members, &routes, &self.stop);
                 if self.stop.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                for member in members {
-                    let net = &request.nets[member];
-                    progress(&net.name, net.pass);
-                }
-                let (result, copper) = differential::route(&active, pair, members, &routes);
                 for member in members {
                     self.metrics.passes.record(request.nets[member].pass);
                     self.metrics.net_attempts += 1;
                     self.metrics.connection_attempts += 1;
                     unresolved[member] =
                         result.reason.map(|reason| format!("{}: {reason}", pair.id));
+                    self.evidence[member].budget_limited = result.reason == Some(SEARCH_BUDGET);
                 }
                 if let Some([positive, negative]) = copper {
                     routes[members[0]] = Some(positive);
@@ -935,7 +962,7 @@ impl Job {
             for (offset, &index) in remaining[..count].iter().enumerate() {
                 let net = &request.nets[index];
                 self.metrics.passes.record(net.pass);
-                progress(&net.name, net.pass);
+                start(net, progress);
                 if let Some(candidate) = candidates.next() {
                     // No grid is shared across accepted candidates. Each candidate
                     // was solved against the same starting copper, then verified
@@ -982,6 +1009,32 @@ impl Job {
             }
             remaining = &remaining[count..];
         }
+        // The job ended early. What is left has no copper, or only what was laid together with others.
+        for &index in remaining {
+            let net = &request.nets[index];
+            if let Some(pair_index) = pair_for_net[index] {
+                if !std::mem::replace(&mut pair_attempted[pair_index], true) {
+                    let pair = &request.differential_pairs[pair_index];
+                    let members = pair_members[pair_index];
+                    for member in members {
+                        self.evidence[member].budget_limited = true;
+                        unresolved[member] = Some(format!("{}: {SEARCH_BUDGET}", pair.id));
+                    }
+                    pair_results.push(differential::unresolved(pair, SEARCH_BUDGET));
+                    pair_order.push(members);
+                }
+                continue;
+            }
+            let copper = routes[index].as_ref();
+            let nothing_to_lay = net.groups.len() == 1 && net.decoupling.is_empty();
+            if copper.is_some_and(|copper| !copper.incomplete) || nothing_to_lay {
+                continue;
+            }
+            self.evidence[index].budget_limited = true;
+            let linked = copper.map_or(0, |copper| copper.branches.len());
+            let links = net.groups.len().saturating_sub(1);
+            unresolved[index] = Some(with_links(NOT_REACHED, linked, links));
+        }
         // A later accepted reroute can free a corridor an earlier failed net needed.
         if self.metrics.ripups > 0 || !moves.is_empty() {
             for &index in &order {
@@ -998,6 +1051,9 @@ impl Job {
         self.second_round = true;
         self.failed_repairs.clear();
         for &index in &order {
+            if self.stop.finished() {
+                break;
+            }
             let net = &request.nets[index];
             let ripup = net.decoupling.is_empty() && request.max_ripups > 0;
             if pair_for_net[index].is_some()
@@ -1014,7 +1070,7 @@ impl Job {
                 unresolved[index] = None;
             }
         }
-        if request.max_ripups > 0 {
+        if request.max_ripups > 0 && !self.stop.finished() {
             let together: Vec<usize> = order.iter().copied().filter(|&n| shared[n]).collect();
             self.rescue(
                 &active,
@@ -1023,6 +1079,7 @@ impl Job {
                 &mut routes,
                 &mut unresolved,
                 boards.filter(|_| !has_shifted()),
+                progress,
             );
         }
         if self.stop.cancelled() {
@@ -1121,7 +1178,9 @@ impl Job {
                 reply.unresolved.push(Unresolved {
                     net: net.name.clone(),
                     reason,
-                    failure: if pair_for_net[index].is_some() {
+                    failure: if pair_for_net[index].is_some()
+                        && !self.evidence[index].budget_limited
+                    {
                         "differential_pair"
                     } else if routed[index] {
                         "length_match"
@@ -1178,7 +1237,7 @@ impl Job {
             .collect();
         let net = &request.nets[index];
         for candidate in crate::shove::candidates(request, net, moves, &items).take(12) {
-            if self.metrics.movement_attempts >= MOVEMENT_JOB_LIMIT {
+            if self.metrics.movement_attempts >= MOVEMENT_JOB_LIMIT || self.stop.finished() {
                 break;
             }
             if !movement_clear(&candidate.request, routes, moves, &candidate.moves) {
@@ -1249,7 +1308,7 @@ impl Job {
         );
         let mut trials = VecDeque::from(trials);
         while let Some(mut blockers) = trials.pop_front() {
-            if self.metrics.ripup_attempts >= request.max_ripups {
+            if self.metrics.ripup_attempts >= request.max_ripups || self.stop.finished() {
                 break;
             }
             // By name, so that the order of the nets in the request does not matter.

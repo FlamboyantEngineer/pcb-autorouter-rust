@@ -180,7 +180,8 @@ assert_eq!(reply.vias.len(), 2); // under the GND track, on the bottom
 # Ok::<(), pcb_autorouter::Error>(())
 ```
 
-`Router` keeps a GPU open between jobs, reports each net it starts and can be cancelled.
+`Router` keeps a GPU open between jobs and tells how far a job is. `Request::time_limit_ms` or `CancelToken::finish` end a job
+with the copper that is laid; `CancelToken::cancel` ends it without a reply. `Router::set_threads` limits the threads.
 
 From another language, write the same request as JSON to the program:
 

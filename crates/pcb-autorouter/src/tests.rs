@@ -148,7 +148,7 @@ fn run(value: Value) -> Reply {
     crate::validate::validate(&request).unwrap();
     Job::new(request.backend)
         .unwrap()
-        .route(&request, &mut |_, _| {})
+        .route(&request, &mut |_| {})
         .unwrap()
 }
 
@@ -158,7 +158,7 @@ fn simulate_batches(value: Value) -> Reply {
     Job::new(request.backend)
         .unwrap()
         .with_simulated_batches()
-        .route(&request, &mut |_, _| {})
+        .route(&request, &mut |_| {})
         .unwrap()
 }
 
@@ -239,6 +239,31 @@ fn differential_pair_skew_rule_extends_only_the_shorter_member() {
             .filter(|track| track.net == "TX-")
             .count(),
         1
+    );
+}
+
+/// The obstacles are read once for each layer and direction, not for each place that is tried.
+#[test]
+fn a_pair_that_does_not_fit_looks_for_the_end_of_its_pads_once() {
+    let mut input = differential_fixture();
+    input["obstacles"] = ["F.Cu", "B.Cu"]
+        .map(|layer| {
+            json!({"layer": layer, "polygon": [
+                [3_900_000, 0], [4_100_000, 0], [4_100_000, 8_000_000], [3_900_000, 8_000_000]
+            ]})
+        })
+        .into();
+    let before = crate::route::PAST_PADS.get();
+    let reply = run(input);
+    assert_eq!(
+        reply.differential_pairs[0].reason,
+        Some("no_clear_coupled_corridor")
+    );
+    let [layers, directions, rounds] = [2, 2, 2];
+    let count = crate::route::PAST_PADS.get() - before;
+    assert!(
+        (1..=layers * directions * rounds).contains(&count),
+        "{count}"
     );
 }
 
@@ -2312,12 +2337,17 @@ fn a_cancelled_job_stops_before_its_first_search() {
     let request: Request = serde_json::from_value(input).unwrap();
     let cancel = crate::CancelToken::new();
     let mut started = Vec::new();
-    let result = crate::Router::new().route_with(&request, &cancel, |net, pass| {
-        started.push((net.to_owned(), pass));
-        cancel.cancel();
+    let result = crate::Router::new().route_with(&request, &cancel, |event| {
+        if let crate::Progress::Net {
+            name, done, total, ..
+        } = event
+        {
+            started.push((name.to_owned(), done, total));
+            cancel.cancel();
+        }
     });
     assert_eq!(result.unwrap_err(), crate::Error::Cancelled);
-    assert_eq!(started, [("A".to_owned(), crate::Pass::Other)]);
+    assert_eq!(started, [("A".to_owned(), 1, 1)]);
 }
 
 #[test]

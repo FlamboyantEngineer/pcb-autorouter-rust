@@ -201,8 +201,8 @@ pub struct DifferentialPairResult {
     /// `routed` or `unresolved`.
     pub status: &'static str,
     /// Why it failed: `unsupported_pair_topology`, `existing_pair_copper`, `no_common_pair_layer`,
-    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor` or
-    /// `pair_length_or_skew_unmet`.
+    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor`,
+    /// `pair_length_or_skew_unmet` or `search_budget` (the job ended).
     pub reason: Option<&'static str>,
     /// Layer of both nets.
     pub layer: Option<String>,
