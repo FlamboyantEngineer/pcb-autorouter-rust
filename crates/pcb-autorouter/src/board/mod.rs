@@ -89,7 +89,7 @@ pub enum Pairs {
 #[serde(default, deny_unknown_fields)]
 pub struct BoardOptions {
     /// Sizes for nets without their own. The board model has none, so they come from you or from the
-    /// [`Rules`](ecad_model::rules::Rules) of a reader.
+    /// [`Rules`] of a reader.
     pub rules: NetRule,
     /// Sizes for net classes, by name. The first of [`Net::all_classes`](ecad_model::board::Net::all_classes) that has
     /// some counts. The names of nets and classes here and below can have `*` and `?` as in [`NetSelect::Name`], and
