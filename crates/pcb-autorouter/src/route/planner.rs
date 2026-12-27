@@ -14,6 +14,9 @@ const TERMINALS_PER_GROUP: usize = 12;
 const GROUPS_PER_NET: usize = 48;
 const CROSSING_NET_LIMIT: usize = 256;
 
+/// The net and the id of a thing in the way, the layer, the rule, and whether this job laid it.
+type Met = (String, Option<String>, usize, &'static str, bool);
+
 #[derive(Clone, Default)]
 pub(super) struct Evidence {
     pub(super) oversized: usize,
@@ -23,7 +26,7 @@ pub(super) struct Evidence {
     pub(super) budget_limited: bool,
     pub(super) searched: usize,
     /// How often each thing was met, and where first.
-    observed: BTreeMap<(String, Option<String>, usize, &'static str, bool), (usize, Point)>,
+    observed: BTreeMap<Met, (usize, Point)>,
     segments: BTreeMap<(String, usize, [Point; 2]), usize>,
 }
 

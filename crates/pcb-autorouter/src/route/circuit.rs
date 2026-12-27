@@ -35,10 +35,6 @@ struct CircuitSearch<'a, 'b> {
 }
 
 impl Job {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the job, the net and the copper it grows"
-    )]
     pub(super) fn prepare_circuit<'a>(
         &mut self,
         request: &'a Request,

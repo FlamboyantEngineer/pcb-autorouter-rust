@@ -130,9 +130,8 @@ pub fn validate(
                 if !(1..=20_000_000).contains(diameter_nm) || drill_nm >= diameter_nm {
                     return refuse("invalid diameter or drill size");
                 }
-                let drill = match drills.get(item.id.as_str()).map(Vec::as_slice) {
-                    Some([drill]) => drill,
-                    _ => return refuse("a via has one drill with its id as item_id"),
+                let Some([drill]) = drills.get(item.id.as_str()).map(Vec::as_slice) else {
+                    return refuse("a via has one drill with its id as item_id");
                 };
                 if drill.net != item.net || drill.at != *at || drill.diameter_nm != *drill_nm {
                     return refuse("its drill has another net, place or diameter");

@@ -34,6 +34,9 @@ impl From<&ecad_edit::Rules> for BoardOptions {
     }
 }
 
+/// What a host does with [`Progress`].
+pub type OnProgress = Box<dyn FnMut(Progress<'_>) + Send>;
+
 /// Routes a board for [`ecad_edit::run`], and routes again what did not fit in the end.
 ///
 /// It works as [`route_board`](super::route_board): pads that a pour connects stay connected.
@@ -76,7 +79,7 @@ pub struct Autoroute {
     /// [`Options::bonded`](ecad_edit::Options::bonded).
     pub bonded: Vec<Vec<String>>,
     /// Gets told how far [`route`](Self::route) and [`again`](Self::again) are. It is called on their thread.
-    pub progress: Option<Box<dyn FnMut(Progress<'_>) + Send>>,
+    pub progress: Option<OnProgress>,
     /// Runs the jobs. Give it a clock or a number of threads before the first call.
     pub router: Router,
     named: Option<Named>,
@@ -357,7 +360,7 @@ impl Autoroute {
     }
 }
 
-fn tell(progress: &mut Option<Box<dyn FnMut(Progress<'_>) + Send>>, event: Progress<'_>) {
+fn tell(progress: &mut Option<OnProgress>, event: Progress<'_>) {
     if let Some(progress) = progress {
         progress(event);
     }

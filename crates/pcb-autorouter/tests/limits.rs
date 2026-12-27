@@ -13,7 +13,7 @@ use pcb_autorouter::{
 };
 use round8_router_search_support::{F, MM, board, net, terminal, violations};
 
-/// Nets that a wall of nothing parts: each goes from the left to the right and a bit up.
+/// Nets with nothing in their way: each goes from the left to the right and a bit up.
 fn rows(count: usize) -> Request {
     let mut request = board(40 * MM, (count as i64 + 6) * MM, 2);
     for index in 0..count {

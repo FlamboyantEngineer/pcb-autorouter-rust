@@ -23,7 +23,7 @@ use ecad_model::length::infer_diff_pairs;
 use ecad_model::outline::board_regions;
 
 #[cfg(feature = "edit")]
-pub use edit::Autoroute;
+pub use edit::{Autoroute, OnProgress};
 
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry};

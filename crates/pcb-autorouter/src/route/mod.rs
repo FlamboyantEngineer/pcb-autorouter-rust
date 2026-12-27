@@ -533,6 +533,10 @@ impl Job {
 
     /// Lays the nets that are open across the others once more and lets those give way. It stays only when fewer
     /// links are open afterwards.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the board, what is laid on it, and who watches"
+    )]
     fn rescue(
         &mut self,
         board: &Prepared<'_>,
