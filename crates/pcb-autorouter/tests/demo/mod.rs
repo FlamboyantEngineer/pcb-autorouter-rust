@@ -24,7 +24,9 @@ pub fn options() -> BoardOptions {
             .map(|name| (name.to_owned(), rules(0.25, 0.5, 0.25)))
             .into(),
         grid: mm(0.1),
-        pairs: Pairs::Coupled { gap: mm(0.18) },
+        pairs: Pairs::Coupled {
+            gap: Some(mm(0.18)),
+        },
         max_ripups: 16,
         // The pad under the controller.
         vias_in_pads: vec![32],

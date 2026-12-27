@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
-use ecad_model::board::{Board, NetId};
+use ecad_model::board::{Board, Component, NetId};
 
 use super::{
-    BoardError, BoardOptions, NetKind, NetSelect, OpenReason, Pass, checked, fill_pours,
-    route_board_with,
+    BoardError, BoardOptions, NetKind, NetSelect, OpenReason, PackageKind, Pass, checked,
+    fill_pours, route_board_with,
 };
 use crate::{CancelToken, Error, Router};
 
@@ -91,6 +91,30 @@ impl PadName {
     }
 }
 
+/// A part in every version of a board: its designator and its place.
+struct PartName {
+    designator: String,
+    at: Point,
+}
+
+impl PartName {
+    fn of(board: &Board, part: usize) -> Option<Self> {
+        let part = board.components.get(part)?;
+        Some(Self {
+            designator: part.designator.clone(),
+            at: part.position,
+        })
+    }
+
+    fn find(&self, board: &Board) -> Option<usize> {
+        let parts = board.components.iter().enumerate();
+        let same = parts.filter(|(_, part)| part.designator == self.designator);
+        let far = |part: &Component| part.position.distance(self.at);
+        let nearest = same.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+        nearest.map(|(index, _)| index)
+    }
+}
+
 /// What the options say by index, for a board where the pads and nets have other places in their lists.
 struct Named {
     /// The chosen nets.
@@ -98,6 +122,7 @@ struct Named {
     connection: Option<[Option<PadName>; 2]>,
     vias_in_pads: Vec<PadName>,
     capacitors: Vec<[PadName; 2]>,
+    packages: Vec<(PartName, PackageKind)>,
     kinds: Vec<(String, NetKind)>,
     passes: Vec<(String, Pass)>,
 }
@@ -121,6 +146,9 @@ impl Named {
             vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([pad(a)?, pad(b)?]))
+                .collect(),
+            packages: (options.packages.iter())
+                .filter_map(|(part, kind)| Some((PartName::of(board, *part)?, *kind)))
                 .collect(),
             kinds: (options.kinds.iter())
                 .filter_map(|(net, kind)| Some((board.nets.get(*net)?.name.clone(), *kind)))
@@ -149,6 +177,9 @@ impl Named {
             vias_in_pads: self.vias_in_pads.iter().filter_map(find).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([find(a)?, find(b)?]))
+                .collect(),
+            packages: (self.packages.iter())
+                .filter_map(|(part, kind)| Some((part.find(board)?, *kind)))
                 .collect(),
             kinds: (self.kinds.iter())
                 .filter_map(|(net, kind)| Some((board.net_by_name(net)?, *kind)))
@@ -514,7 +545,7 @@ mod tests {
             pad.size.height = 300_000;
         }
         let mut router = Autoroute::new(BoardOptions {
-            pairs: super::super::Pairs::Coupled { gap: 200_000 },
+            pairs: super::super::Pairs::Coupled { gap: Some(200_000) },
             ..BoardOptions::from(&start.rules)
         });
         let changes = router.route(&start).unwrap();

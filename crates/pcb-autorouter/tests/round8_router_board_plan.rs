@@ -489,7 +489,7 @@ fn a_net_that_the_board_does_not_have_is_no_net() {
     };
     board.length_rules = vec![length];
     let pairs = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     assert_routed(&board, &pairs, "net 9 of 2");
@@ -660,7 +660,7 @@ fn pair_board() -> Board {
 #[test]
 fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     let mut board = pair_board();
@@ -696,7 +696,7 @@ fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
 #[test]
 fn a_matched_group_can_have_half_of_a_pair() {
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     let mut board = pair_board();

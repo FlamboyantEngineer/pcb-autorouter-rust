@@ -297,7 +297,7 @@ impl Planner<'_> {
             .collect()
     }
 
-    fn skip_name(&mut self, name: &str, reason: &OpenReason) {
+    pub(super) fn skip_name(&mut self, name: &str, reason: &OpenReason) {
         if let Some(id) = self.names.iter().position(|net| *net == Some(name)) {
             self.skip(id, reason);
         }

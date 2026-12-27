@@ -315,7 +315,7 @@ fn a_plan_names_the_nets_that_belong_together() {
         ..LengthRule::default()
     }];
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     let plan = Plan::new(&board, &options).unwrap();

@@ -232,6 +232,8 @@ pub enum UnmatchedIn {
     NetRules,
     /// [`BoardOptions::class_rules`]. The design rules of a board can have classes without nets.
     ClassRules,
+    /// [`BoardOptions::class_gaps`].
+    ClassGaps,
     /// [`BoardOptions::class_order`].
     ClassOrder,
     /// [`BoardOptions::impedance`].
@@ -291,6 +293,7 @@ impl BoardOptions {
             .chain(movable.map(|choice| (UnmatchedIn::Movable, choice.clone())))
             .chain((self.net_rules.keys()).map(|name| (UnmatchedIn::NetRules, net(name))))
             .chain((self.class_rules.keys()).map(|name| (UnmatchedIn::ClassRules, class(name))))
+            .chain((self.class_gaps.keys()).map(|name| (UnmatchedIn::ClassGaps, class(name))))
             .chain((self.class_order.iter()).map(|name| (UnmatchedIn::ClassOrder, class(name))))
             .chain((self.impedance.keys()).map(|name| (UnmatchedIn::Impedance, net(name))));
         let found = choices.map(|(within, choice)| {

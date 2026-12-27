@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use ecad_model::board::{Board, Component, NetId, PadKind};
+use ecad_model::board::{Board, Component, ComponentId, NetId, PadKind};
 use ecad_model::layer::Layer;
+use serde::{Deserialize, Serialize};
 
 use super::shapes::{long_axis, point, squared};
 use crate::protocol::{Fanout, Point};
@@ -17,6 +18,26 @@ const EDGE_RATIO: f64 = 0.8;
 /// Greatest distance between a supply pin and its capacitor.
 const CAPACITOR_REACH: i64 = 4_000_000;
 
+/// Letters of parts that have no supply pins, though they can be on a rail.
+const PASSIVE: [&str; 24] = [
+    "BT", "C", "CN", "CON", "D", "F", "FB", "H", "J", "K", "L", "LED", "MH", "MP", "P", "Q", "R",
+    "RN", "RV", "S", "SW", "T", "TP", "X",
+];
+
+/// What the pads of a part look like, which says how tracks leave them.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PackageKind {
+    /// Balls or pads on a grid: those at the edge leave outward, the others by a via between them. The pads have to be
+    /// on a regular grid.
+    BallGrid,
+    /// Pads around the edge under the body, without leads. They leave outward.
+    Leadless,
+    /// Anything else. A track leaves a pad along its long side.
+    Other,
+}
+
 /// The one layer of a surface pad.
 pub(super) fn surface_layer(board: &Board, pad: usize) -> Option<Layer> {
     let pad = &board.pads[pad];
@@ -24,8 +45,8 @@ pub(super) fn surface_layer(board: &Board, pad: usize) -> Option<Layer> {
     (pad.kind == PadKind::Smd && pad.drill.is_none() && span.from == span.to).then_some(span.from)
 }
 
-fn pads_by_component(board: &Board) -> BTreeMap<usize, Vec<usize>> {
-    let mut pads: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+fn pads_by_component(board: &Board) -> BTreeMap<ComponentId, Vec<usize>> {
+    let mut pads: BTreeMap<ComponentId, Vec<usize>> = BTreeMap::new();
     for (index, pad) in board.pads.iter().enumerate() {
         if let Some(component) = pad.component {
             pads.entry(component).or_default().push(index);
@@ -35,17 +56,21 @@ fn pads_by_component(board: &Board) -> BTreeMap<usize, Vec<usize>> {
 }
 
 /// Ways out of the pads of grid arrays and of packages without leads.
-pub(super) fn fanouts(board: &Board) -> BTreeMap<usize, Fanout> {
+pub(super) fn fanouts(
+    board: &Board,
+    given: &BTreeMap<ComponentId, PackageKind>,
+) -> BTreeMap<usize, Fanout> {
     let mut result = BTreeMap::new();
-    for (component, mut pads) in pads_by_component(board) {
-        let Some(component) = board.components.get(component) else {
+    for (id, mut pads) in pads_by_component(board) {
+        let Some(component) = board.components.get(id) else {
             continue;
         };
         pads.retain(|&pad| surface_layer(board, pad).is_some());
-        let Some(array) = package(&component.footprint) else {
-            continue;
-        };
-        if pads.len() < 4 {
+        let named = given
+            .get(&id)
+            .copied()
+            .or_else(|| package(&component.footprint));
+        if pads.len() < 4 || named == Some(PackageKind::Other) {
             continue;
         }
         let local: Vec<Point> = pads
@@ -67,25 +92,44 @@ pub(super) fn fanouts(board: &Board) -> BTreeMap<usize, Fanout> {
         if rows.iter().any(|row| row.len() < 2) {
             continue;
         }
+        let array = match named {
+            Some(PackageKind::Leadless) => {
+                leadless(board, component, &pads, &local, &rows, &mut result);
+                continue;
+            }
+            Some(PackageKind::BallGrid) => true,
+            Some(PackageKind::Other) | None => looks_like_balls(board, &pads, &local, &rows),
+        };
         if array {
             grid_array(component, &pads, &local, &rows, &mut result);
-        } else {
-            leadless(board, component, &pads, &local, &rows, &mut result);
         }
     }
     result
 }
 
-/// Whether a footprint name is that of a grid array (`true`) or a package without leads.
-fn package(name: &str) -> Option<bool> {
+/// Whether pads of one size fill at least half of a grid, with some that others surround.
+fn looks_like_balls(board: &Board, pads: &[usize], local: &[Point], rows: &[Vec<i64>; 2]) -> bool {
+    let size = |pad: usize| {
+        let size = board.pads[pad].size;
+        [size.width, size.height]
+    };
+    let [first, last] = [0, 1].map(|end| rows.each_ref().map(|row| row[end * (row.len() - 1)]));
+    let inside = |at: &&Point| (0..2).all(|axis| first[axis] < at[axis] && at[axis] < last[axis]);
+    pads.iter().all(|&pad| size(pad) == size(pads[0]))
+        && 2 * pads.len() >= rows[0].len() * rows[1].len()
+        && local.iter().any(|at| inside(&at))
+}
+
+/// What the name of a footprint says about it.
+fn package(name: &str) -> Option<PackageKind> {
     let lower = name.to_ascii_lowercase();
     lower
         .split(|c: char| !c.is_ascii_alphabetic())
         .find_map(|word| {
             if word.ends_with("bga") {
-                Some(true)
+                Some(PackageKind::BallGrid)
             } else if word.ends_with("qfn") || word.ends_with("dfn") || word == "son" {
-                Some(false)
+                Some(PackageKind::Leadless)
             } else {
                 None
             }
@@ -188,12 +232,20 @@ fn leadless(
     }
 }
 
-fn designated(component: Option<&Component>, letter: char) -> bool {
-    component.is_some_and(|component| {
-        component
-            .designator
-            .strip_prefix(letter)
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+/// The letters of a designator before its number: `C` of `C12` and `C$12`.
+fn letters(component: &Component) -> Option<&str> {
+    let name = &component.designator;
+    let letters = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let letters = letters.strip_suffix('$').unwrap_or(letters);
+    let plain = letters.bytes().all(|b| b.is_ascii_alphabetic());
+    (plain && !letters.is_empty() && name.ends_with(|c: char| c.is_ascii_digit()))
+        .then_some(letters)
+}
+
+/// Whether a part with so many pads can have supply pins. The model does not say what a pin is for.
+fn is_chip(component: &Component, pads: usize) -> bool {
+    letters(component).is_some_and(|letters| {
+        matches!(letters, "U" | "IC") || pads >= 4 && !PASSIVE.contains(&letters)
     })
 }
 
@@ -214,7 +266,10 @@ pub(super) fn capacitors(
     for pads in by_component.values() {
         let &[a, b] = pads.as_slice() else { continue };
         let layer = surface_layer(board, a);
-        if layer.is_none() || layer != surface_layer(board, b) || !designated(part(a), 'C') {
+        if layer.is_none()
+            || layer != surface_layer(board, b)
+            || part(a).and_then(letters) != Some("C")
+        {
             continue;
         }
         for (supply, back) in [(a, b), (b, a)] {
@@ -228,7 +283,10 @@ pub(super) fn capacitors(
         let Some(net) = pad.net.filter(|&net| rail(net)) else {
             continue;
         };
-        if ground(pad.net) || !designated(part(pin), 'U') {
+        let pads = (pad.component.as_ref())
+            .and_then(|part| by_component.get(part))
+            .map_or(0, Vec::len);
+        if ground(pad.net) || !part(pin).is_some_and(|part| is_chip(part, pads)) {
             continue;
         }
         let Some(layer) = surface_layer(board, pin) else {
@@ -276,11 +334,30 @@ mod tests {
 
     #[test]
     fn package_names() {
-        assert_eq!(package("BGA-64_8x8_0.8mm"), Some(true));
-        assert_eq!(package("Texas_VQFN-16"), Some(false));
-        assert_eq!(package("SON50P200X200"), Some(false));
+        assert_eq!(package("BGA-64_8x8_0.8mm"), Some(PackageKind::BallGrid));
+        assert_eq!(package("Texas_VQFN-16"), Some(PackageKind::Leadless));
+        assert_eq!(package("SON50P200X200"), Some(PackageKind::Leadless));
         assert_eq!(package("SOIC-8"), None);
         assert_eq!(package("Sonar"), None);
         assert_eq!(direction(90.0), [0, 1000]);
+    }
+
+    #[test]
+    fn letters_of_designators() {
+        for (name, expected) in [
+            ("U1", Some("U")),
+            ("IC$12", Some("IC")),
+            ("C3", Some("C")),
+            ("REF*", None),
+            ("12", None),
+            ("U", None),
+            ("U1A", None),
+        ] {
+            let part = Component {
+                designator: name.into(),
+                ..Component::default()
+            };
+            assert_eq!(letters(&part), expected, "{name}");
+        }
     }
 }

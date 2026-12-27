@@ -338,7 +338,7 @@ fn a_pair_that_the_router_cannot_lay_says_why() {
         });
     }
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.1) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.1)) },
         ..BoardOptions::default()
     };
     let routed = route_board(&mut pair, &options).unwrap();
@@ -370,6 +370,12 @@ fn a_reason_can_be_written_and_read() {
             },
         },
         OpenReason::PairsNotAsked,
+        OpenReason::NoPairGap,
+        OpenReason::PairGap {
+            gap: 1,
+            grid: 2,
+            nearest: vec![3, 5],
+        },
         OpenReason::PairPartlyRouted,
         OpenReason::OtherHalfMissing { net: net() },
         OpenReason::PairLengthRules,
@@ -411,7 +417,7 @@ fn a_reason_can_be_written_and_read() {
         texts.insert(reason.to_string());
         assert_eq!(serde_json::from_value::<OpenReason>(json).unwrap(), reason);
     }
-    assert_eq!((kinds.len(), texts.len()), (20, 20));
+    assert_eq!((kinds.len(), texts.len()), (22, 22));
     assert!(kinds.contains("would_cut_pour"));
     assert_eq!(
         BlockReason::DrillSpacing.to_string(),

@@ -334,7 +334,7 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
     assert!(skipped[0].reason.to_string().contains("differential pair"));
 
     let coupled = plan(BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     });
     let pair = &coupled.request.differential_pairs[0];

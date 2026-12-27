@@ -2,6 +2,7 @@
 
 mod areas;
 mod checked;
+mod connect;
 #[cfg(feature = "edit")]
 mod edit;
 mod islands;
@@ -16,7 +17,7 @@ mod shapes;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ecad_model::board::{
-    Board, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask, ViaProtection,
+    Board, ComponentId, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask, ViaProtection,
 };
 use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
@@ -38,9 +39,11 @@ use crate::protocol::{
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
+pub use connect::NoConnection;
 use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
+pub use packages::PackageKind;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
 pub use reason::{BoardError, LengthRuleProblem, OpenReason, PathProblem, SizeProblem};
 pub use select::{NetKind, NetSelect, Unmatched, UnmatchedIn, UnmatchedKind};
@@ -65,11 +68,12 @@ pub enum Pairs {
     /// Leave them open. [`Plan::skipped`] names them.
     #[default]
     Skip,
-    /// Side by side, with this space between the tracks. The space and a track width together must be
-    /// a multiple of the grid.
+    /// Side by side, with a space between the tracks. The space and a track width together must be
+    /// a multiple of the grid for track corners, see [`BoardOptions::track_grid`].
     Coupled {
-        /// Edge to edge, in nanometres.
-        gap: i64,
+        /// The space of all pairs, edge to edge, in nanometres. `None`: that of the class of each pair in
+        /// [`BoardOptions::class_gaps`].
+        gap: Option<i64>,
     },
     /// As two nets that have nothing to do with each other.
     Single,
@@ -88,6 +92,8 @@ pub struct BoardOptions {
     pub class_rules: BTreeMap<String, NetRule>,
     /// Sizes for nets, by name. They win over those of the class.
     pub net_rules: BTreeMap<String, NetRule>,
+    /// The space between the two tracks of a pair, by net class, in nanometres.
+    pub class_gaps: BTreeMap<String, i64>,
     /// Net classes to route first within a pass, in this order.
     pub class_order: Vec<String>,
     /// The nets to route. The copper of all others stays and is in the way.
@@ -106,6 +112,9 @@ pub struct BoardOptions {
     pub routing_layers: Option<Vec<Layer>>,
     /// Pitch of the grid for tracks and vias.
     pub grid: i64,
+    /// Pitch for the corners of tracks, for X and Y. Each must divide `grid`. A pair whose gap does not fit the grid
+    /// needs a finer one here. `None`: a tenth of `grid`, when that is a whole number.
+    pub track_grid: Option<[i64; 2]>,
     /// A point of the grid.
     pub grid_origin: ecad_model::Point,
     /// Least distance to the board edge.
@@ -122,6 +131,9 @@ pub struct BoardOptions {
     /// A supply pin and its capacitor, as indices into [`Board::pads`], to connect with each other first. They are in
     /// addition to those that `capacitors_first` finds.
     pub capacitors: Vec<[usize; 2]>,
+    /// What parts are, as indices into [`Board::components`], where the names of their footprints and the places of
+    /// their pads do not say it. The way out of their pads depends on it.
+    pub packages: BTreeMap<ComponentId, PackageKind>,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
     /// Tracks with a set impedance, by net name.
@@ -155,6 +167,7 @@ impl Default for BoardOptions {
             rules: NetRule::default(),
             class_rules: BTreeMap::new(),
             net_rules: BTreeMap::new(),
+            class_gaps: BTreeMap::new(),
             class_order: Vec::new(),
             nets: NetSelect::All,
             connection: None,
@@ -163,6 +176,7 @@ impl Default for BoardOptions {
             passes: BTreeMap::new(),
             routing_layers: None,
             grid: 100_000,
+            track_grid: None,
             grid_origin: ecad_model::Point::ZERO,
             edge_clearance: 300_000,
             hole_to_hole: 250_000,
@@ -170,6 +184,7 @@ impl Default for BoardOptions {
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
             capacitors: Vec::new(),
+            packages: BTreeMap::new(),
             capacitors_first: true,
             impedance: BTreeMap::new(),
             ignore_length_rules: false,
@@ -350,10 +365,9 @@ impl<'a> Planner<'a> {
         request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
         request.backend = options.backend;
         request.grid_nm = options.grid;
-        if options.grid % 10 == 0 {
-            // For pads beside each other that have their middle off the grid.
-            request.track_grid_nm = Some([options.grid / 10; 2]);
-        }
+        // For pads beside each other that have their middle off the grid.
+        let finer = (options.grid % 10 == 0).then_some([options.grid / 10; 2]);
+        request.track_grid_nm = options.track_grid.or(finer);
         request.grid_origin_nm = point(options.grid_origin);
         request.edge_clearance_nm = options.edge_clearance;
         if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
@@ -890,6 +904,7 @@ impl<'a> Planner<'a> {
         self.nets()?;
         self.pairs();
         self.impedances();
+        self.pair_grid();
         self.length_rules();
         self.pours();
         self.capacitors();
@@ -924,7 +939,7 @@ impl<'a> Planner<'a> {
 
     /// The open nets, each with its islands.
     fn nets(&mut self) -> Result<(), Error> {
-        let fanouts = packages::fanouts(self.board);
+        let fanouts = packages::fanouts(self.board, &self.options.packages);
         let islands = islands::islands(&self.pieces, &self.claims);
         // Pads that should have copper, but whose shape is nothing or far away.
         let known: BTreeSet<usize> = self.pieces.iter().filter_map(|piece| piece.pad).collect();
@@ -1151,11 +1166,9 @@ impl<'a> Planner<'a> {
     }
 
     fn pairs(&mut self) {
-        let gap = match self.options.pairs {
-            Pairs::Single => return,
-            Pairs::Skip => None,
-            Pairs::Coupled { gap } => Some(gap),
-        };
+        if self.options.pairs == Pairs::Single {
+            return;
+        }
         let pairs = if self.board.diff_pairs.is_empty() {
             infer_diff_pairs(self.board)
         } else {
@@ -1171,9 +1184,14 @@ impl<'a> Planner<'a> {
                     .iter()
                     .position(|net| net.name == name && !name.is_empty())
             });
+            let gap = match self.options.pairs {
+                Pairs::Coupled { gap } => gap.or_else(|| self.gap(members)),
+                Pairs::Skip | Pairs::Single => None,
+            };
             let reason = match (gap, nets) {
                 (_, [None, None]) => continue,
-                (None, _) => OpenReason::PairsNotAsked,
+                (None, _) if self.options.pairs == Pairs::Skip => OpenReason::PairsNotAsked,
+                (None, _) => OpenReason::NoPairGap,
                 (Some(gap), [Some(positive), Some(negative)])
                     if members.iter().all(|&member| used.insert(member)) =>
                 {
@@ -1204,6 +1222,52 @@ impl<'a> Planner<'a> {
             for member in members {
                 self.skip(member, &reason);
             }
+        }
+    }
+
+    /// The space between two nets that the first of their classes has.
+    fn gap(&self, members: [NetId; 2]) -> Option<i64> {
+        let nets = members.iter().filter_map(|&net| self.board.nets.get(net));
+        let mut classes = nets.flat_map(ecad_model::board::Net::all_classes);
+        classes
+            .find_map(|class| select::find(&self.options.class_gaps, &[class]))
+            .copied()
+    }
+
+    /// Leaves out pairs whose two tracks cannot both have their corners on the grid.
+    fn pair_grid(&mut self) {
+        let mut wrong = Vec::new();
+        for pair in &self.request.differential_pairs {
+            let nets = [&pair.positive_net, &pair.negative_net];
+            let own = self
+                .request
+                .nets
+                .iter()
+                .filter(|net| nets.contains(&&net.name));
+            let sizes: Vec<_> = own.map(|net| (net.width_nm, net.clearance_nm)).collect();
+            let widths: i64 = sizes.iter().map(|(width, _)| (width + 1) / 2).sum();
+            let clearance = sizes.iter().map(|size| size.1).max().unwrap_or_default();
+            let pitch = self.request.track_pitch();
+            let spacing = pair.gap_nm + widths;
+            if !(1..=MAX_TRACK).contains(&pair.gap_nm)
+                || pitch.iter().any(|step| spacing % step == 0)
+            {
+                continue;
+            }
+            let step = pitch[0].min(pitch[1]);
+            let below = spacing - spacing % step - widths;
+            let nearest = [below, below + step].into_iter();
+            let reason = OpenReason::PairGap {
+                gap: pair.gap_nm,
+                grid: step,
+                nearest: nearest
+                    .filter(|gap| (clearance.max(1)..=MAX_TRACK).contains(gap))
+                    .collect(),
+            };
+            wrong.extend(nets.map(|net| (net.clone(), reason.clone())));
+        }
+        for (net, reason) in wrong {
+            self.skip_name(&net, &reason);
         }
     }
 

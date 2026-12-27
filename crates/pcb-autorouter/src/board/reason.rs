@@ -40,6 +40,17 @@ pub enum OpenReason {
     },
     /// The options say to leave pairs open.
     PairsNotAsked,
+    /// The options have no gap for its pair: neither one for all pairs nor one for its class.
+    NoPairGap,
+    /// The gap of its pair and a track width together are no multiple of the grid for track corners.
+    PairGap {
+        /// The gap, in nanometres.
+        gap: i64,
+        /// The pitch of the grid.
+        grid: i64,
+        /// The nearest gaps that fit, one below and one above.
+        nearest: Vec<i64>,
+    },
     /// A pair with tracks or vias on the board.
     PairPartlyRouted,
     /// The other half of its pair is not chosen, has nothing to connect or is left out.
@@ -125,6 +136,20 @@ impl fmt::Display for OpenReason {
             Self::Sizes { problem } => write!(f, "Its sizes are not possible: {problem}"),
             Self::PairsNotAsked => {
                 f.write_str("Half of a differential pair, and the options have no gap for pairs")
+            }
+            Self::NoPairGap => f.write_str(
+                "Half of a differential pair, and the options have no gap for its class",
+            ),
+            Self::PairGap { gap, grid, nearest } => {
+                let mm = |n: i64| format!("{} mm", n as f64 / 1e6);
+                let (gap, grid) = (mm(*gap), mm(*grid));
+                write!(
+                    f,
+                    "The gap of its pair, {gap}, and a track width together are no multiple of {grid}, the grid for \
+                     tracks. The nearest that fit: "
+                )?;
+                let nearest: Vec<_> = nearest.iter().copied().map(mm).collect();
+                f.write_str(&nearest.join(" and "))
             }
             Self::PairPartlyRouted => {
                 f.write_str("Half of a differential pair that is partly routed")
