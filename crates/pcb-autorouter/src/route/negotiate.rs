@@ -725,7 +725,7 @@ fn search(
     for own_price in OWN_PRICES {
         last = search_apart(field, task, tasks, routes, own, kept, own_price);
         expanded += last.expanded;
-        if own_branches_clear(field.request, task.net, &last.copper)
+        if own_branches_clear(field.request, field.geometry, task.net, &last.copper)
             && new_drills_clear(field.request, &last.copper.vias)
         {
             break;
@@ -1041,26 +1041,17 @@ fn exact(
     routes: Vec<Option<Copper>>,
 ) -> Vec<Option<Copper>> {
     let mut accepted: Vec<Option<Copper>> = Vec::with_capacity(tasks.len());
+    let mut peers = fixed.emptied();
     for (task, copper) in tasks.iter().zip(routes) {
         let Some(copper) = copper else {
             accepted.push(None);
             continue;
         };
-        let mut peers = Geometry::without_obstacles(request);
-        for (other, laid) in tasks.iter().zip(&accepted) {
-            let Some(laid) = laid else { continue };
-            for track in &laid.tracks {
-                peers.add_track(track, other.net.clearance_nm);
-            }
-            for via in &laid.vias {
-                peers.add_via(via, other.net.clearance_nm);
-            }
-        }
         let passes = |copper: &Copper| {
             copper_clear(request, task.net, fixed, copper)
                 && copper_clear(request, task.net, &peers, copper)
                 && new_drills_clear(request, &copper.vias)
-                && own_branches_clear(request, task.net, copper)
+                && own_branches_clear(request, fixed, task.net, copper)
         };
         let kept = if passes(&copper) {
             copper
@@ -1077,7 +1068,7 @@ fn exact(
                 ..copper.with_branches(|index| good.contains(&index))
             }
         };
-        drop(peers);
+        peers.add_net(task.net, &kept.tracks, &kept.vias);
         let empty = kept.tracks.is_empty() && kept.vias.is_empty();
         accepted.push((!kept.incomplete || !empty).then_some(kept));
     }
@@ -1085,11 +1076,11 @@ fn exact(
 }
 
 /// Whether the links of a net meet each other as the rules want.
-fn own_branches_clear(request: &Request, net: &Net, copper: &Copper) -> bool {
+fn own_branches_clear(request: &Request, fixed: &Geometry<'_>, net: &Net, copper: &Copper) -> bool {
     if copper.branches.len() < 2 || net.pass == Pass::Power {
         return true;
     }
-    let mut geometry = Geometry::without_obstacles(request);
+    let mut geometry = fixed.emptied();
     copper.branches.iter().all(|branch| {
         let tracks = &copper.tracks[branch.tracks.clone()];
         let clear = tracks.iter().all(|track| {

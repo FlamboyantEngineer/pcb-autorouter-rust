@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use crate::protocol::{Reply, Request};
+use crate::protocol::{Net, Obstacle, Reply, Request, Terminal};
 use crate::route::Job;
 
 fn terminal(x: i64, y: i64, layer: &str) -> Value {
@@ -489,8 +489,13 @@ fn native_foreign_track_allows_exact_positive_clearance() {
         start: [1_000_000, 4_000_000],
         end: [6_000_000, 4_000_000],
     };
-    let mut geometry = Geometry::without_obstacles(&request);
-    geometry.add_track(&provisional, 150_000);
+    let mut geometry = Geometry::new(&request).emptied();
+    let foreign = Net {
+        name: "foreign".to_owned(),
+        clearance_nm: 150_000,
+        ..Net::default()
+    };
+    geometry.add_net(&foreign, &[provisional], &[]);
     assert!(geometry.track_clear(net, 0, [2_000_000, 4_350_000], [2_100_000, 4_350_000]));
     assert!(!geometry.track_clear(net, 0, [2_000_000, 4_349_999], [2_100_000, 4_349_999]));
 }
@@ -2587,7 +2592,7 @@ fn a_part_of_the_grid_of_the_board_is_the_same_as_one_made_for_its_window() {
         max: [8_500_000, 5_000_000],
     };
     let net = &request.nets[1];
-    let nobody = crate::protocol::Net {
+    let nobody = Net {
         name: "\0".to_owned(),
         ..net.clone()
     };
@@ -2610,4 +2615,61 @@ fn a_part_of_the_grid_of_the_board_is_the_same_as_one_made_for_its_window() {
     again.apply(&part.changes(&again));
     assert_eq!(again.edges, part.edges);
     assert!(Grid::cut(&whole, window, &layers, 100).is_none());
+}
+
+/// `count` nets from left to right on a board of two layers, 1 mm apart, with a wall on the top across the way of all.
+fn rows(count: i64) -> Request {
+    let mm = 1_000_000;
+    let (width, height) = (30 * mm, (count + 2) * mm);
+    let layers = vec!["F".to_owned(), "B".to_owned()];
+    let mut request = Request::new(
+        vec![[0, 0], [width, 0], [width, height], [0, height]],
+        layers,
+    );
+    request.obstacles.push(Obstacle {
+        layer: "F".to_owned(),
+        net: "wall".to_owned(),
+        polygon: vec![
+            [14 * mm, 0],
+            [15 * mm, 0],
+            [15 * mm, height],
+            [14 * mm, height],
+        ],
+        ..Obstacle::default()
+    });
+    let end = |x, y| {
+        vec![Terminal {
+            x_nm: x * mm,
+            y_nm: y * mm,
+            layers: vec!["F".to_owned()],
+            ..Terminal::default()
+        }]
+    };
+    request.nets = (0..count)
+        .map(|row| Net {
+            name: format!("N{row}"),
+            width_nm: 200_000,
+            clearance_nm: 200_000,
+            via_diameter_nm: 600_000,
+            via_drill_nm: 300_000,
+            groups: vec![end(3, row + 1), end(27, row + 1)],
+            ..Net::default()
+        })
+        .collect();
+    request
+}
+
+#[test]
+fn a_job_indexes_the_copper_of_the_board_once() {
+    for negotiate in [false, true] {
+        let mut request = rows(20);
+        request.negotiate = negotiate;
+        request.optimize = true;
+        // One net has no way at all, so everything is tried.
+        request.nets[7].allowed_layers = Some(vec!["F".to_owned()]);
+        let before = crate::geometry::INDEXED.get();
+        let reply = crate::route(&request).unwrap();
+        assert_eq!(reply.unresolved.len(), 1);
+        assert_eq!(crate::geometry::INDEXED.get() - before, 1);
+    }
 }

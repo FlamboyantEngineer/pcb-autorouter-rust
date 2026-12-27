@@ -6,8 +6,8 @@ use crate::protocol::{Blocker, Fanout};
 use crate::search::Frontier;
 
 use super::{
-    Copper, Geometry, Grid, Instant, Metrics, Net, Pass, Point, Request, Reverse, Terminal,
-    routing_layers,
+    Copper, Geometry, Grid, Instant, Metrics, Net, Pass, Point, Prepared, Request, Reverse,
+    Terminal, routing_layers,
 };
 
 const TERMINALS_PER_GROUP: usize = 12;
@@ -258,9 +258,10 @@ fn crossing([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
     opposite(cross(a, b, c), cross(a, b, d)) && opposite(cross(c, d, a), cross(c, d, b))
 }
 
-pub(super) fn order(request: &Request, metrics: &mut Metrics) -> Vec<usize> {
+pub(super) fn order(board: &Prepared<'_>, metrics: &mut Metrics) -> Vec<usize> {
     let started = Instant::now();
-    let geometry = Geometry::new(request);
+    let request = board.request;
+    let geometry = board.geometry();
     let mut multiway_pass = [false; 3];
     for net in &request.nets {
         multiway_pass[net.pass as usize] |= net.groups.len() > 2;

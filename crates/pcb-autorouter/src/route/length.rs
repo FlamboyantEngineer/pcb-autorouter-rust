@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::SQRT_2;
 
-use super::{Copper, Geometry, Net, Point, Request, Track, add_accepted};
+use super::{Copper, Geometry, Net, Point, Prepared, Request, Track, add_accepted};
 use crate::geometry::{covers, distance_squared, edges};
 use crate::protocol::{LengthMatchResult, LengthTuning, Terminal};
 
@@ -20,11 +20,12 @@ const TOLERANCE_NM: f64 = 1e-3;
 /// Makes the nets of each group as long as they have to be. The nets of a group that cannot meet its
 /// limits, and of the pairs in it, lose their copper; `unresolved` says why.
 pub(super) fn match_lengths(
-    request: &Request,
+    board: &Prepared<'_>,
     pairs: &[[usize; 2]],
     routes: &mut [Option<Copper>],
     unresolved: &mut [Option<String>],
 ) -> (Vec<LengthMatchResult>, Vec<LengthTuning>) {
+    let request = board.request;
     let groups: Vec<Vec<usize>> = request
         .length_matches
         .iter()
@@ -90,7 +91,7 @@ pub(super) fn match_lengths(
                 let first = changed.iter().find(|(other, ..)| *other == net);
                 let first = first.map(|(_, copper, _)| copper).or(routes[net].as_ref());
                 let first = first.expect("a measured route").clone();
-                let Some(tracks) = lengthen(request, routes, net, &first, limits) else {
+                let Some(tracks) = lengthen(board, routes, net, &first, limits) else {
                     break;
                 };
                 if changed.iter().all(|(other, ..)| *other != net) {
@@ -286,17 +287,18 @@ fn path_length(request: &Request, net: &Net, copper: &Copper) -> Option<f64> {
 
 /// The tracks of a net with bumps, so that its length is within the limits.
 fn lengthen(
-    request: &Request,
+    board: &Prepared<'_>,
     routes: &[Option<Copper>],
     index: usize,
     copper: &Copper,
     limits: [f64; 2],
 ) -> Option<Vec<Track>> {
+    let request = board.request;
     let net = &request.nets[index];
     let fixed = path_length(request, net, copper)? - copper.tracks.iter().map(length).sum::<f64>()
         + net.length_offset_nm as f64;
     let [lower, upper] = limits.map(|limit| limit - fixed);
-    let mut geometry = Geometry::new(request);
+    let mut geometry = board.geometry();
     let others = routes
         .iter()
         .enumerate()

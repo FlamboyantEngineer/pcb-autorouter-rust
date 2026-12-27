@@ -3,7 +3,7 @@ use crate::protocol::{DifferentialPair, DifferentialPairResult};
 
 use super::length::clear_of_own_copper;
 use super::{
-    Copper, Geometry, HashSet, Net, Point, Request, Terminal, Track, accepted_geometry,
+    Copper, Geometry, HashSet, Net, Point, Prepared, Request, Terminal, Track, accepted_geometry,
     copper_clear, routing_layers,
 };
 
@@ -520,11 +520,12 @@ impl Route<'_> {
 }
 
 pub(super) fn route(
-    request: &Request,
+    board: &Prepared<'_>,
     pair: &DifferentialPair,
     indices: [usize; 2],
     routes: &[Option<Copper>],
 ) -> (DifferentialPairResult, Option<[Copper; 2]>) {
+    let request = board.request;
     let mut result = DifferentialPairResult {
         id: pair.id.clone(),
         positive_net: pair.positive_net.clone(),
@@ -602,7 +603,7 @@ pub(super) fn route(
     result.reason = Some("no_clear_coupled_corridor");
     let mut best = None::<Best>;
     let mut untuned_fit = false;
-    let geometry = accepted_geometry(request, routes);
+    let geometry = accepted_geometry(board, routes);
     let origin = request.grid_origin_nm;
     let mut can_leave = false;
     for (round, reach) in REACH.into_iter().enumerate() {
