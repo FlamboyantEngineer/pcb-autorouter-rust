@@ -28,8 +28,10 @@ pub fn validate(
         return Ok(());
     };
     let [left, top, right, bottom] = scope.region;
-    if scope.version != 1
-        || !valid_point(&[left, top])
+    if scope.version != 1 {
+        return Err("invalid movement version: it is 1".to_owned());
+    }
+    if !valid_point(&[left, top])
         || !valid_point(&[right, bottom])
         || left >= right
         || top >= bottom
@@ -52,25 +54,34 @@ pub fn validate(
         }
     }
     for item in &scope.items {
-        let invalid = || format!("invalid movement item or projections for {}", item.id);
-        if !valid_id(&item.id)
-            || !valid_id(&item.fingerprint)
-            || !ids.insert(&item.id)
-            || item.net.is_empty()
-            || request.nets.iter().any(|net| net.name == item.net)
-        {
-            return Err(invalid());
+        let refuse = |problem: &str| Err(format!("invalid movement item {}: {problem}", item.id));
+        if !valid_id(&item.id) {
+            return refuse("its id is empty or longer than 128 bytes");
         }
-        let projections = obstacles.remove(item.id.as_str()).ok_or_else(invalid)?;
+        if !ids.insert(&item.id) {
+            return refuse("another item has this id");
+        }
+        if item.net.is_empty() {
+            return refuse("it has no net");
+        }
+        if request.nets.iter().any(|net| net.name == item.net) {
+            return refuse("its net is routed in this job");
+        }
+        let Some(projections) = obstacles.remove(item.id.as_str()) else {
+            return refuse("no obstacle has it as its item_id");
+        };
+        if projections.iter().any(|obstacle| obstacle.net != item.net) {
+            return refuse("its obstacle has another net");
+        }
         if projections
             .iter()
-            .any(|obstacle| obstacle.net != item.net || obstacle.zone || obstacle.pad_id.is_some())
+            .any(|obstacle| obstacle.zone || obstacle.pad_id.is_some())
         {
-            return Err(invalid());
+            return refuse("its obstacle is a zone or a pad");
         }
         let position = item.position();
         if !position.points().iter().all(&valid_point) || !inside_scope(item, position, scope) {
-            return Err(invalid());
+            return refuse("it is not in the region");
         }
         match &item.geometry {
             MovementGeometry::Track {
@@ -79,14 +90,19 @@ pub fn validate(
                 end,
                 width_nm,
             } => {
-                if projections.len() != 1
-                    || projections[0].layer != *layer
-                    || !projections[0].straight_track.as_ref().is_some_and(|track| {
-                        track.start == *start && track.end == *end && track.width_nm == *width_nm
-                    })
-                    || drills.contains_key(item.id.as_str())
-                {
-                    return Err(invalid());
+                let [obstacle] = projections[..] else {
+                    return refuse("a track has one obstacle");
+                };
+                if obstacle.layer != *layer {
+                    return refuse("its obstacle has another layer");
+                }
+                if !obstacle.straight_track.as_ref().is_some_and(|track| {
+                    track.start == *start && track.end == *end && track.width_nm == *width_nm
+                }) {
+                    return refuse("the straight_track of its obstacle is missing or another one");
+                }
+                if drills.contains_key(item.id.as_str()) {
+                    return refuse("a track has no drill");
                 }
             }
             MovementGeometry::Via {
@@ -95,29 +111,31 @@ pub fn validate(
                 diameter_nm,
                 drill_nm,
             } => {
+                if request.layers.len() < 2 || *layers != request.layers {
+                    return refuse("a via has all layers of the board, in their order");
+                }
                 let projected_layers: HashSet<_> = projections
                     .iter()
                     .map(|projection| &projection.layer)
                     .collect();
-                let via_layers: HashSet<_> = layers.iter().collect();
-                let drilled = drills.remove(item.id.as_str()).ok_or_else(invalid)?;
-                if request.layers.len() < 2
-                    || *layers != request.layers
-                    || via_layers != request.layers.iter().collect()
-                    || via_layers.len() != layers.len()
-                    || projected_layers != via_layers
-                    || projections.len() != layers.len()
-                    || projections
-                        .iter()
-                        .any(|projection| projection.straight_track.is_some())
-                    || drilled.len() != 1
-                    || drilled[0].net != item.net
-                    || drilled[0].at != *at
-                    || drilled[0].diameter_nm != *drill_nm
-                    || !(1..=20_000_000).contains(diameter_nm)
-                    || drill_nm >= diameter_nm
+                if projections.len() != layers.len() || projected_layers.len() != layers.len() {
+                    return refuse("a via has one obstacle on each layer");
+                }
+                if projections
+                    .iter()
+                    .any(|projection| projection.straight_track.is_some())
                 {
-                    return Err(invalid());
+                    return refuse("the obstacle of a via has no straight_track");
+                }
+                if !(1..=20_000_000).contains(diameter_nm) || drill_nm >= diameter_nm {
+                    return refuse("invalid diameter or drill size");
+                }
+                let drill = match drills.get(item.id.as_str()).map(Vec::as_slice) {
+                    Some([drill]) => drill,
+                    _ => return refuse("a via has one drill with its id as item_id"),
+                };
+                if drill.net != item.net || drill.at != *at || drill.diameter_nm != *drill_nm {
+                    return refuse("its drill has another net, place or diameter");
                 }
             }
         }

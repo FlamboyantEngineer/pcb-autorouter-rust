@@ -294,10 +294,15 @@ fn default_refill_penalty() -> u32 {
     4000
 }
 
+fn movement_version() -> u32 {
+    1
+}
+
 /// Existing copper that the router may push aside.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct MovementScope {
-    /// Must be 1.
+    /// Must be 1, or left out.
+    #[serde(default = "movement_version")]
     pub version: u32,
     /// `[x min, y min, x max, y max]`. Nothing moves outside it.
     pub region: [i64; 4],
@@ -313,7 +318,8 @@ pub struct MovementItem {
     /// The [`Obstacle::item_id`] of its copper.
     pub id: String,
     /// Any text. It comes back in [`MovementEdit::fingerprint`](super::MovementEdit::fingerprint), to check that
-    /// the item is still the one that was planned.
+    /// the item is still the one that was planned. It may be empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     /// Net name.
     pub net: String,

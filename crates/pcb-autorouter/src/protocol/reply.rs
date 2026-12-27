@@ -94,7 +94,8 @@ pub struct Via {
 pub struct MovementEdit {
     /// Id of the item.
     pub id: String,
-    /// The fingerprint from the request.
+    /// The fingerprint from the request. An empty one is left out of the JSON.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     /// Why it moves.
     pub reason: &'static str,

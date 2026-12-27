@@ -17,8 +17,9 @@ The API documentation describes every field. This file has the rules between the
   the terminal itself, and only when that is on the grid.
 - **AR-REQ-7** `reusable` drills join all layers and need no new via to change layer there.
 - **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
-- **AR-REQ-9** The message of a refusal names the obstacle, hole, pad, net or length group that is wrong.
+- **AR-REQ-9** The message of a refusal names the obstacle, hole, pad, net, length group or item to move that is wrong.
 - **AR-REQ-11** `costs` names layers of the board only. What it leaves out has its [usual price](ROUTING.md#search).
+- **AR-REQ-12** The items of `movement` need no `fingerprint`, and the scope no `version`. A `fingerprint` comes back as it was.
 
 | What | Limit |
 | --- | --- |
