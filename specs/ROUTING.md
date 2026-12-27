@@ -41,7 +41,9 @@
   before the first of them is tried alone. A net may cross another at a price. Each round, nets that cross are
   laid again. The price of a crossing goes up by 35% per round, and places where nets crossed cost more from then on,
   so a net with another way takes it and leaves the place to one that has none. Of a net with eight links or more only
-  the links that cross are laid again.
+  the links that cross are laid again. A crossing includes touching copper at zero clearance and all violations of
+  copper or hole spacing, even beyond 2 mm. Only places occupied by other nets add to crossing history. Placing a via,
+  avoiding a branch of the same net or visiting a previous crossing alone does not add to it.
 - **AR-RT-18** It ends when no nets cross, after 40 rounds, or after 10 rounds without a better result. Then links between
   two groups are left out, the one with the most crossings first, until none cross. The other links of the net stay. What
   remains is checked with exact distances and laid. The links left out are routed one by one, and can take up what was laid.
