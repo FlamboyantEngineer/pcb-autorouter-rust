@@ -31,6 +31,9 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Nets
 
+- **AR-BRD-48** An arc of a track or a drawing is one obstacle on its layer: a ring that is nowhere inside the true copper
+  and not more than 1.5 µm outside it, for tracks up to 0.25 mm. An arc whose radius is not larger than half its width, or whose
+  ends meet, is a row of lines.
 - **AR-BRD-6** Copper of a net is connected when it touches on a layer, or through a plated hole. A net is in
   the job when its pads are in more than one connected part. New tracks can start at a pad, and at vias and
   track ends on the grid.

@@ -1,6 +1,7 @@
 //! Shapes of the board model as the polygons that the router measures.
 
 use std::cmp::Ordering;
+use std::f64::consts::{PI, TAU};
 
 use ecad_model::board::{Drill, Graphic, Pad, PadCopper, PadShape, Track};
 use ecad_model::geometry::{self as model, Contour, PathSegment, Shape};
@@ -15,6 +16,8 @@ pub(super) const TOLERANCE: i64 = 500;
 /// How far the part of a pad where tracks may end stays inside its copper.
 const CONTACT_INSET: i64 = 2;
 const CIRCLE_STEPS: usize = 32;
+/// The most corners on one side of an arc.
+const MAX_ARC_STEPS: f64 = 720.0;
 /// Coordinates and sizes beyond this are cut to it, so that nothing overflows. A request holds far less.
 const FAR: i64 = 1_000_000_000_000;
 
@@ -380,7 +383,7 @@ pub(super) fn squared(a: Point, b: Point) -> i128 {
 
 /// A polygon around a line with round ends. It is nowhere inside the true shape.
 pub(super) fn capsule(start: Point, end: Point, radius: f64) -> Polygon {
-    let step = std::f64::consts::TAU / CIRCLE_STEPS as f64;
+    let step = TAU / CIRCLE_STEPS as f64;
     let reach = radius / (step / 2.0).cos() + 1.0;
     let along = f64::atan2((end[1] - start[1]) as f64, (end[0] - start[0]) as f64);
     let half = CIRCLE_STEPS / 2;
@@ -397,6 +400,57 @@ pub(super) fn capsule(start: Point, end: Point, radius: f64) -> Polygon {
     around(end, along - quarter)
         .chain(around(start, along + quarter))
         .collect()
+}
+
+/// The outline of an arc that is as wide as twice `half`, with round ends. `None` when it is another shape, has no
+/// inner side, or its ends meet.
+fn thick_arc(shape: &Shape, half: i64) -> Option<Polygon> {
+    let &Shape::Arc {
+        center,
+        radius,
+        start_angle,
+        sweep,
+    } = shape
+    else {
+        return None;
+    };
+    let center = point(center).map(|n| n as f64);
+    let (middle, half) = (radius.min(FAR) as f64, half as f64);
+    let (first, sweep) = (start_angle.to_radians(), sweep.to_radians());
+    let (turn, slack) = (sweep.abs(), TOLERANCE as f64);
+    let part = TAU.copysign(sweep) / CIRCLE_STEPS as f64;
+    let end_reach = half / (part / 2.0).cos() + 1.0;
+    let apart = || 2.0 * middle * (turn / 2.0).sin() > 2.0 * end_reach + slack;
+    let open = turn > 0.0 && turn <= PI || turn < TAU && apart();
+    if !first.is_finite() || !open || half <= 0.0 || middle <= half + slack {
+        return None;
+    }
+    let (inner, outer) = (middle - half, middle + half);
+    // The outer corners are outside the arc, and the sides between them touch it. The inner corners are on it.
+    let widest = 2.0 * (outer / (outer + slack)).acos();
+    let steps = (turn / widest).ceil().clamp(1.0, MAX_ARC_STEPS);
+    let step = sweep / steps;
+    let steps = steps as usize;
+    let at = |center: [f64; 2], angle: f64, reach: f64| {
+        [
+            center[0] + reach * angle.cos(),
+            center[1] + reach * angle.sin(),
+        ]
+    };
+    // Half a circle around an end, in the direction of the arc.
+    let around = |end: f64, from: f64| {
+        let end = at(center, end, middle);
+        let angles = (0..CIRCLE_STEPS / 2).map(move |index| from + (index as f64 + 0.5) * part);
+        angles.map(move |angle| at(end, angle, end_reach))
+    };
+    let last = first + sweep;
+    let reach = outer / (step / 2.0).cos() + 1.0;
+    let outside = (0..steps).map(|index| at(center, first + (index as f64 + 0.5) * step, reach));
+    let inside = (0..=steps).map(|index| at(center, last - index as f64 * step, inner - 1.0));
+    let ring = (outside.chain(around(last, last)))
+        .chain(inside)
+        .chain(around(first, first + PI));
+    Some(ring.map(|at| at.map(|n| n.round() as i64)).collect())
 }
 
 /// The points along an open or closed shape without its inside.
@@ -439,7 +493,7 @@ fn area(shape: &Shape) -> Option<model::Polygon> {
             let (sin, cos) = rotation.to_radians().sin_cos();
             let points: Vec<_> = (0..64)
                 .map(|index| {
-                    let angle = f64::from(index) * std::f64::consts::TAU / 64.0;
+                    let angle = f64::from(index) * TAU / 64.0;
                     let (x, y) = (
                         *radius_x as f64 * angle.cos(),
                         *radius_y as f64 * angle.sin(),
@@ -464,16 +518,20 @@ fn area(shape: &Shape) -> Option<model::Polygon> {
 /// The centre line of a track, and its copper.
 pub(super) fn track(track: &Track) -> (Vec<Point>, Vec<Polygon>) {
     let line = path(&track.shape);
-    let slack = match track.shape {
-        Shape::Line { .. } => 0,
-        _ => TOLERANCE,
-    };
     let width = track.width.clamp(-FAR, FAR);
-    let copper = stroke(&line, width / 2 + width % 2 + slack);
+    let copper = stroke(&track.shape, &line, width / 2 + width % 2);
     (line, copper)
 }
 
-fn stroke(line: &[Point], radius: i64) -> Vec<Polygon> {
+/// The copper of a pen that goes along a shape, whose points are `line`. It is nowhere inside the true one.
+fn stroke(shape: &Shape, line: &[Point], half: i64) -> Vec<Polygon> {
+    if let Some(ring) = thick_arc(shape, half) {
+        return vec![ring];
+    }
+    let radius = match shape {
+        Shape::Line { .. } => half,
+        _ => half + TOLERANCE,
+    };
     if let [only] = line {
         return vec![capsule(*only, *only, radius as f64)];
     }
@@ -490,8 +548,9 @@ pub(super) fn graphic(graphic: &Graphic) -> Vec<Polygon> {
         None
     };
     if graphic.stroke.width > 0 || inside.is_none() {
-        let radius = graphic.stroke.width.clamp(0, FAR) / 2 + TOLERANCE;
-        copper.extend(stroke(&path(&graphic.shape), radius));
+        let width = graphic.stroke.width.clamp(0, FAR);
+        let half = width / 2 + width % 2;
+        copper.extend(stroke(&graphic.shape, &path(&graphic.shape), half));
     }
     copper.extend(inside.map(|area| slit(&area)));
     copper
@@ -681,6 +740,104 @@ mod tests {
                     "{at:?}"
                 );
             }
+        }
+    }
+
+    /// How far a point is from a pen of this width along an arc.
+    fn to_arc(shape: &Shape, half: f64, at: Point) -> f64 {
+        let Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } = *shape
+        else {
+            return f64::NAN;
+        };
+        let (radius, first) = (radius as f64, start_angle.to_radians());
+        let [x, y] = [at[0] - center.x, at[1] - center.y].map(|n| n as f64);
+        let along = (y.atan2(x) - first) * sweep.signum();
+        let beside = if along.rem_euclid(TAU) <= sweep.abs().to_radians() {
+            (x.hypot(y) - radius).abs()
+        } else {
+            let ends = [first, first + sweep.to_radians()];
+            let ends = ends.map(|end| (x - radius * end.cos()).hypot(y - radius * end.sin()));
+            ends[0].min(ends[1])
+        };
+        (beside - half).max(0.0)
+    }
+
+    /// AR-BRD-48
+    #[test]
+    fn an_arc_is_one_ring_that_is_never_inside_the_true_one() {
+        for (radius, start_angle, sweep, width) in [
+            (1_000_000, 0.0, 90.0, 250_000),
+            (1_000_000, 200.0, -90.0, 250_001),
+            (400_000, 33.0, 180.0, 250_000),
+            (3_000_000, -70.0, -300.0, 200_000),
+            (50_000_000, 10.0, 7.0, 150_000),
+            (1_000_000, 45.0, 0.01, 200_000),
+        ] {
+            let shape = Shape::Arc {
+                center: model::Point::new(5_000_000, -2_000_000),
+                radius,
+                start_angle,
+                sweep,
+            };
+            let track = Track::new(Layer::TOP_COPPER, width, shape.clone());
+            let (_, copper) = self::track(&track);
+            let [ring] = copper.as_slice() else {
+                panic!("{} rings for {shape:?}", copper.len());
+            };
+            let half = width as f64 / 2.0;
+            let mut seed = 7_u64;
+            let mut random = |range: i64| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (seed >> 33) as i64 % (2 * range) - range
+            };
+            let (mut near, mut wide) = (0, 0.0_f64);
+            for _ in 0..4_000 {
+                let along = start_angle + sweep * (random(700_000) as f64 / 1_000_000.0 + 0.5);
+                let (sin, cos) = along.to_radians().sin_cos();
+                let reach = (radius + random(2 * width)) as f64;
+                let at = [
+                    5_000_000 + (reach * cos).round() as i64,
+                    -2_000_000 + (reach * sin).round() as i64,
+                ];
+                let expected = to_arc(&shape, half, at);
+                let found = if inside(at, ring) {
+                    0.0
+                } else {
+                    let sides = edges(ring).map(|(a, b)| distance_squared(at, at, a, b));
+                    sides.fold(f64::INFINITY, f64::min).sqrt()
+                };
+                near += usize::from(found == 0.0);
+                assert!(found <= expected + 0.01, "{at:?}: {found} {expected}");
+                wide = wide.max(expected - found);
+            }
+            assert!(near > 500, "{near} points are in {shape:?}");
+            assert!(wide <= 1_500.0, "{wide} nm too wide: {shape:?}");
+        }
+    }
+
+    /// AR-BRD-48
+    #[test]
+    fn an_arc_without_an_inside_or_with_ends_that_meet_keeps_its_lines() {
+        for (radius, sweep, width) in [
+            (100_000, 90.0, 250_000),
+            (1_000_000, 360.0, 200_000),
+            (1_000_000, 350.0, 200_000),
+        ] {
+            let shape = Shape::Arc {
+                center: model::Point::ZERO,
+                radius,
+                start_angle: 0.0,
+                sweep,
+            };
+            let track = Track::new(Layer::TOP_COPPER, width, shape);
+            let (line, copper) = self::track(&track);
+            assert!(copper.len() > 1);
+            assert_eq!(copper.len(), line.len() - 1);
         }
     }
 

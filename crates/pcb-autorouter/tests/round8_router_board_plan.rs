@@ -754,3 +754,25 @@ fn a_fill_with_holes_of_its_own_is_a_pour() {
     let plan = Plan::new(&board, &top_only()).unwrap();
     assert_eq!(route(&plan.request).unwrap().unresolved.len(), 1);
 }
+
+/// AR-BRD-48
+#[test]
+fn a_board_with_rounded_corners_has_one_obstacle_for_each() {
+    let mut board = Board {
+        copper_layer_count: 2,
+        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(200.0, 200.0))],
+        ..Board::default()
+    };
+    board.tracks.extend((0..5_000).map(|index| {
+        let [x, y] = [index % 80, index / 80].map(|n| 2.0 + f64::from(n) * 2.4);
+        let shape = Shape::Arc {
+            center: Point::from_mm(x, y),
+            radius: mm(1.0),
+            start_angle: 0.0,
+            sweep: 90.0,
+        };
+        Track::new(Layer::TOP_COPPER, mm(0.2), shape)
+    }));
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    assert_eq!(plan.request.obstacles.len(), 5_000);
+}
