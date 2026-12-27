@@ -13,6 +13,9 @@
   not chosen is joined only between pads that were connected before: its open connections stay open.
 - **AR-CHK-5** Then blamed nets are taken out, the one with the most blame first, until nothing is lost. Those that prove
   harmless come back. `Routed::withheld` has the rest. After 32 fills everything that is still in doubt stays out.
+- **AR-CHK-11** Of a net that was taken out and belongs with no other, the connections between its pads that do no harm come
+  back: a supply does not go for one track. Finding them takes at most 32 more fills for all such nets. The net is in
+  `Routed::withheld`, and `Routed::open` says that only some of its tracks would cut a pour.
 - **AR-CHK-6** Nets of a pair or a length group are routed again and taken out together.
 - **AR-CHK-10** Only the first job shifts copper that may move. The pours are filled around it. When all new copper is taken
   back, the shifted copper goes back too, and `Routed::reply` has no moves.
