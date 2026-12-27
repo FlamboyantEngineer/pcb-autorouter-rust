@@ -7,6 +7,8 @@
   in a pad, the rest of the way inside it counts too, and so does the `length_offset_nm` of
   the net, for the way inside the parts. The net has to be one path between two groups, without a branch. It can change layer: with
   `layer_heights_nm` the way through its vias counts too. With only `min_length_nm` 0, a group asks for nothing else than that.
+- **AR-LEN-9** Nets of a group that end elsewhere in a pad get a track from there to the terminal, where it is clear.
+  KiCad counts only the tracks, so its length is the same as ours then.
 - **AR-LEN-3** After all nets are routed, nets that are too short get rows of teeth of one height: out, along, and back, with
   corners cut at 45 degrees. They are made on the longest tracks first, on either side, where they keep all clearances.
   Between two teeth there is as much space as three track widths, or the clearance. What is left goes into one small bump.

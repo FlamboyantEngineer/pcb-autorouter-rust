@@ -173,12 +173,39 @@ fn a_bump_adds_length_between_the_pads() {
     }];
     let reply = route(&request).unwrap();
     assert!(matched(&reply), "{:?}", reply.length_matches);
+    let middles = [[5 * MM, 6 * MM], [15 * MM, 6 * MM]];
     for track in &reply.tracks {
-        if track.start[1] != track.end[1] {
+        let at_a_middle = middles
+            .iter()
+            .any(|at| [track.start, track.end].contains(at));
+        if track.start[1] != track.end[1] && !at_a_middle {
             for x in [track.start[0], track.end[0]] {
                 assert!((7_300_000..=12_700_000).contains(&x), "{track:?}");
             }
         }
+    }
+}
+
+#[test]
+fn ar_len_9_the_tracks_alone_have_the_length() {
+    for (long, half) in [(10 * MM, 2 * MM), (10_030_000, MM), (9_970_000, 700_000)] {
+        let mut request = between_pads(long, [half, half]);
+        request.length_matches = vec![LengthMatch {
+            min_length_nm: Some(13 * MM),
+            ..group(&["S"])
+        }];
+        let reply = route(&request).unwrap();
+        assert!(matched(&reply), "{:?}", reply.length_matches);
+        for at in [[5 * MM, 6 * MM], [5 * MM + long, 6 * MM]] {
+            let ends = (reply.tracks.iter()).filter(|t| [t.start, t.end].contains(&at));
+            assert_eq!(ends.count(), 1, "{at:?}: {:?}", reply.tracks);
+        }
+        let copper: f64 = (reply.tracks.iter())
+            .map(|t| ((t.start[0] - t.end[0]) as f64).hypot((t.start[1] - t.end[1]) as f64))
+            .sum();
+        assert!(copper >= 13e6, "{copper}");
+        let told = reply.length_matches[0].lengths_nm[0].unwrap();
+        assert!((copper - told).abs() < 1.0, "{copper}, not {told}");
     }
 }
 
