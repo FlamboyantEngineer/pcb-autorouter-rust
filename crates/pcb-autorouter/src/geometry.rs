@@ -619,6 +619,7 @@ struct Hole<'a> {
     at: Point,
     diameter: i64,
     reusable_on: Option<&'a str>,
+    item_id: Option<&'a str>,
 }
 
 #[derive(Clone, Default)]
@@ -731,6 +732,7 @@ impl<'a> Fixed<'a> {
                 at: drill.at,
                 diameter: drill.diameter_nm,
                 reusable_on: drill.reusable.then_some(&drill.net),
+                item_id: drill.item_id.as_deref(),
             });
         }
         for guard in &board.corner_guards {
@@ -957,6 +959,7 @@ impl<'a> Geometry<'a> {
             at,
             diameter,
             reusable_on,
+            item_id: None,
         });
     }
 
@@ -1098,7 +1101,7 @@ impl<'a> Geometry<'a> {
         }) {
             keys.push(BlockerKey {
                 net: hole.reusable_on.unwrap_or(""),
-                item_id: None,
+                item_id: hole.item_id,
                 layer,
                 reason: "drill_spacing",
                 provisional: false,

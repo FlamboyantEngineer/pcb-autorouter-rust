@@ -26,7 +26,8 @@ its requirement and its tests in the same pull request.
   network. Without the feature `gpu` it builds for `wasm32-unknown-unknown`. There is no clock there:
   time limits end a job only when `Router::set_clock` got one, and all times in the metrics are zero.
 - **AR-CORE-4** A net that cannot be routed is not an error. It is in `Reply::unresolved`, with what
-  was in its way, and the copper it did get stays in the reply.
+  was in its way and where the search first met that, and with the groups that are joined. The copper it did get stays in
+  the reply.
 - **AR-CORE-5** A `CancelToken` ends a job before its next search window. No partial reply is given.
   It can be made from a flag that the host has already.
 - **AR-CORE-7** With `time_limit_ms`, and after `CancelToken::finish`, a job comes to an end with what it has. No new search

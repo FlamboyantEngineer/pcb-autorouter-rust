@@ -22,7 +22,8 @@ pub(super) struct Evidence {
     pub(super) frontier: usize,
     pub(super) budget_limited: bool,
     pub(super) searched: usize,
-    observed: BTreeMap<(String, Option<String>, usize, &'static str, bool), usize>,
+    /// How often each thing was met, and where first.
+    observed: BTreeMap<(String, Option<String>, usize, &'static str, bool), (usize, Point)>,
     segments: BTreeMap<(String, usize, [Point; 2]), usize>,
 }
 
@@ -41,7 +42,7 @@ impl Evidence {
 
     pub(super) fn ranked_provisional(&self) -> Vec<(&str, usize)> {
         let mut by_net: BTreeMap<&str, usize> = BTreeMap::new();
-        for ((net, _, _, _, provisional), &hits) in &self.observed {
+        for ((net, _, _, _, provisional), &(hits, _)) in &self.observed {
             if *provisional && !net.is_empty() {
                 *by_net.entry(net).or_default() += hits;
             }
@@ -53,16 +54,17 @@ impl Evidence {
 
     pub(super) fn blockers(&self, request: &Request) -> Vec<Blocker> {
         let mut ranked: Vec<_> = self.observed.iter().collect();
-        ranked.sort_by_key(|(key, hits)| (Reverse(**hits), *key));
+        ranked.sort_by_key(|(key, (hits, _))| (Reverse(*hits), *key));
         ranked
             .into_iter()
             .take(24)
-            .map(|((net, item_id, layer, reason, _), &hits)| Blocker {
+            .map(|((net, item_id, layer, reason, _), &(hits, at))| Blocker {
                 net: net.clone(),
                 item_id: item_id.clone(),
                 layer: request.layers[*layer].clone(),
                 reason,
                 hits,
+                at,
             })
             .collect()
     }
@@ -101,7 +103,8 @@ impl Evidence {
         tracks + vias
     }
 
-    fn add<'a>(&mut self, keys: impl IntoIterator<Item = BlockerKey<'a>>) {
+    /// Adds what was met at a place.
+    fn add<'a>(&mut self, at: Point, keys: impl IntoIterator<Item = BlockerKey<'a>>) {
         for key in keys.into_iter().collect::<BTreeSet<_>>() {
             let item = (
                 key.net.to_owned(),
@@ -111,7 +114,7 @@ impl Evidence {
                 key.provisional,
             );
             if self.observed.len() < 512 || self.observed.contains_key(&item) {
-                *self.observed.entry(item).or_default() += 1;
+                self.observed.entry(item).or_insert((0, at)).0 += 1;
             }
             if let Some(segment) = key.segment {
                 let item = (key.net.to_owned(), key.layer, segment);
@@ -138,11 +141,12 @@ impl Evidence {
                     let next = grid
                         .transition(sample.node, direction)
                         .expect("in-grid frontier edge");
-                    self.add(geometry.trace_blockers(net, layer, at, grid.point(next)));
+                    let to = grid.point(next);
+                    self.add(to, geometry.trace_blockers(net, layer, at, to));
                 }
             }
             if sample.rejected & (1 << 8) != 0 {
-                self.add(geometry.via_blockers(net, layer, at));
+                self.add(at, geometry.via_blockers(net, layer, at));
             }
         }
     }
@@ -167,9 +171,9 @@ impl Evidence {
                             at[0] + i64::from(dx) * distance,
                             at[1] + i64::from(dy) * distance,
                         ];
-                        self.add(geometry.trace_blockers(net, layer, at, to));
+                        self.add(to, geometry.trace_blockers(net, layer, at, to));
                         if layers.len() > 1 || terminal.via_only {
-                            self.add(geometry.via_blockers(net, layer, to));
+                            self.add(to, geometry.via_blockers(net, layer, to));
                         }
                     }
                 }

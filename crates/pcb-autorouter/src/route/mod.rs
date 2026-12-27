@@ -1167,6 +1167,11 @@ impl Job {
                 proposed_group_links: proposed,
                 complete,
             });
+            let islands = if complete {
+                Vec::new()
+            } else {
+                joined_groups(net, routes[index].as_ref())
+            };
             if let Some(mut copper) = routes[index].take() {
                 reply.metrics.routed_nets += usize::from(!copper.incomplete);
                 reply.tracks.append(&mut copper.tracks);
@@ -1188,6 +1193,7 @@ impl Job {
                         self.evidence[index].kind()
                     },
                     blockers: self.evidence[index].blockers(request),
+                    islands,
                 });
             }
         }
@@ -2281,6 +2287,24 @@ fn with_links(reason: &str, linked: usize, total: usize) -> String {
     } else {
         format!("{reason}; linked {linked} of {total} required group connections")
     }
+}
+
+/// The groups that the branches of a net join. The branches of one with capacitor pairs are not known.
+fn joined_groups(net: &Net, copper: Option<&Copper>) -> Vec<Vec<usize>> {
+    if !net.decoupling.is_empty() {
+        return Vec::new();
+    }
+    let mut parents: Vec<usize> = (0..net.groups.len()).collect();
+    for branch in copper.into_iter().flat_map(|copper| &copper.branches) {
+        let [a, b] = branch.groups.map(|group| component(&mut parents, group));
+        parents[b.max(a)] = a.min(b);
+    }
+    let mut islands: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for group in 0..net.groups.len() {
+        let island = component(&mut parents, group);
+        islands.entry(island).or_default().push(group);
+    }
+    islands.into_values().collect()
 }
 
 fn power_forest(net: &Net) -> bool {

@@ -336,7 +336,7 @@ pub struct Drill {
     /// The hole is plated and joins all copper layers, so a route may change layer there.
     #[serde(default)]
     pub reusable: bool,
-    /// The [`Obstacle::item_id`] of its copper, when that can move.
+    /// The [`Obstacle::item_id`] of its copper, or another id to find it by in [`Blocker::item_id`](super::Blocker::item_id).
     #[serde(default)]
     pub item_id: Option<String>,
 }

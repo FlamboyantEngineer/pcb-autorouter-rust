@@ -134,6 +134,11 @@ pub struct Unresolved {
     /// What stopped the search, most frequent first. At most 24.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<Blocker>,
+    /// Which groups are joined: each list has the indices of groups in [`Net::groups`](super::Net::groups) that hang
+    /// together with the copper of the reply, and a group that nothing joins is alone in its list. Empty for a net with
+    /// supply pin and capacitor pairs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub islands: Vec<Vec<usize>>,
 }
 
 /// Something in the way of a net.
@@ -141,7 +146,8 @@ pub struct Unresolved {
 pub struct Blocker {
     /// Its net, empty for none.
     pub net: String,
-    /// The [`Obstacle::item_id`](super::Obstacle::item_id).
+    /// The [`Obstacle::item_id`](super::Obstacle::item_id) or [`Obstacle::pad_id`](super::Obstacle::pad_id), or the
+    /// [`Drill::item_id`](super::Drill::item_id) of a hole that is too near.
     pub item_id: Option<String>,
     /// Layer name.
     pub layer: String,
@@ -149,6 +155,8 @@ pub struct Blocker {
     pub reason: &'static str,
     /// How often the search met it.
     pub hits: usize,
+    /// The end of the step, or the place of the via, where the search met it first.
+    pub at: Point,
 }
 
 /// What happened to a supply pin and its capacitor.
