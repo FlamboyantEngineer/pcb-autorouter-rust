@@ -14,10 +14,7 @@ const TOP: LayerSpan = LayerSpan {
 };
 
 fn blank(nets: &[&str], width: f64, layers: u8) -> Board {
-    let net = |name: &&str| Net {
-        name: (*name).to_owned(),
-        class: None,
-    };
+    let net = |name: &&str| Net::new(*name);
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(width, 10.0))],
@@ -47,11 +44,13 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
         },
         net: Some(net),
         component: None,
+        id: None,
     }
 }
 
 fn zone(net: Option<usize>, layer: Layer, x: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(Point::from_mm(x[0], 0.3), Point::from_mm(x[1], 9.7)),
@@ -61,6 +60,7 @@ fn zone(net: Option<usize>, layer: Layer, x: [f64; 2]) -> Zone {
         keepout: None,
         component: None,
         name: None,
+        id: None,
     }
 }
 
@@ -145,6 +145,8 @@ fn ar_brd_39_a_pad_and_a_via_with_a_narrow_ring_ask_for_more_room() {
         mask: [ViaMask::Covered; 2],
         layer_diameters: Vec::new(),
         protection: ViaProtection::default(),
+        component: None,
+        id: None,
     }];
     let clearance = |least: i64| {
         let options = BoardOptions {
@@ -283,7 +285,7 @@ fn ar_brd_41_pads_of_a_narrow_row_leave_it_when_they_are_off_the_grid() {
         board.pads.push(pad(net, 3.0 + 4.0 * net as f64, 8.0));
     }
     let mut options = BoardOptions::default();
-    options.rules.width = mm(0.15);
+    options.rules.track_width = mm(0.15);
     assert_eq!(finish_with(&mut board, &options), 0);
 }
 

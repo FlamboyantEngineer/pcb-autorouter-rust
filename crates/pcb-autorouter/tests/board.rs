@@ -5,25 +5,20 @@ mod demo;
 
 use ecad_model::Point;
 use ecad_model::board::{
-    Board, Graphic, KeepOut, LengthRule, LengthRuleKind, Net, Pad, PadShape, Track, Zone,
+    Board, Drill, Graphic, KeepOut, LengthRule, LengthRuleKind, Net, Pad, PadShape, Track, Via,
+    Zone,
 };
 use ecad_model::geometry::{Contour, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
-use pcb_autorouter::board::{BoardOptions, Movable, Pairs, Plan, Rules};
-use pcb_autorouter::{Error, Fanout, Pass, route};
+use pcb_autorouter::board::{BoardError, BoardOptions, Movable, NetRule, Pairs, Plan};
+use pcb_autorouter::{Error, Fanout, LengthStatus, PairStatus, Pass, route};
 
 /// A 20 by 10 mm board with two layers and nets by these names.
 fn blank(nets: &[&str]) -> Board {
     Board {
         copper_layer_count: 2,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -52,11 +47,13 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
         },
         net: Some(net),
         component: None,
+        id: None,
     }
 }
 
 fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(
@@ -69,6 +66,7 @@ fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone 
         keepout: None,
         component: None,
         name: None,
+        id: None,
     }
 }
 
@@ -149,7 +147,11 @@ fn the_demo_board_is_routed_completely() {
     assert_eq!(supply.unwrap().decoupling.len(), 3, "AR-BRD-10");
 
     let reply = route(&plan.request).unwrap();
-    assert_eq!(reply.differential_pairs[0].status, "routed", "AR-BRD-11");
+    assert_eq!(
+        reply.differential_pairs[0].status,
+        PairStatus::Routed,
+        "AR-BRD-11"
+    );
     assert!(
         reply
             .decoupling
@@ -251,6 +253,7 @@ fn drawings_in_copper_and_cut_outs_are_in_the_way() {
         net: None,
         clear: false,
         keepout: None,
+        id: None,
     }];
     assert_eq!(finish(&mut board, &BoardOptions::default()), [""; 0]);
     for track in &board.tracks {
@@ -280,9 +283,9 @@ fn sizes_come_from_the_net_then_its_class_then_the_board() {
         let y = 2.0 + net as f64 * 3.0;
         board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
     }
-    let wide = |width| Rules {
-        width: mm(width),
-        ..Rules::default()
+    let wide = |width| NetRule {
+        track_width: mm(width),
+        ..NetRule::default()
     };
     let options = BoardOptions {
         class_rules: [("Wide".to_owned(), wide(0.4))].into(),
@@ -322,7 +325,9 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
         priority: None,
     }];
     let plan = |options: BoardOptions| Plan::new(&board, &options).unwrap();
-    let Plan { request, skipped } = plan(BoardOptions::default());
+    let Plan {
+        request, skipped, ..
+    } = plan(BoardOptions::default());
     let limits = &request.length_matches;
     assert_eq!(limits.len(), 1);
     assert_eq!(
@@ -331,10 +336,10 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
     );
     let ids: Vec<usize> = skipped.iter().map(|skipped| skipped.net).collect();
     assert_eq!(ids, [0, 1]);
-    assert!(skipped[0].reason.contains("differential pair"));
+    assert!(skipped[0].reason.to_string().contains("differential pair"));
 
     let coupled = plan(BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     });
     let pair = &coupled.request.differential_pairs[0];
@@ -425,12 +430,12 @@ fn a_board_without_one_edge_is_an_error() {
     ));
     assert!(matches!(
         Plan::new(&board, &options),
-        Err(Error::Invalid(_))
+        Err(Error::Board(BoardError::Outlines { count: 2 }))
     ));
     board.outlines.clear();
     assert!(matches!(
         Plan::new(&board, &options),
-        Err(Error::Invalid(_))
+        Err(Error::Board(BoardError::Outlines { count: 0 }))
     ));
 }
 
@@ -475,6 +480,41 @@ fn a_bus_gets_equal_lengths() {
     assert!(spread <= mm(0.2), "{lengths:?}");
 }
 
+/// AR-LEN-2: the top is closed between the pads, but they are plated through.
+#[test]
+fn a_bus_with_a_wall_on_the_top_is_laid_on_the_bottom() {
+    let mut board = bus();
+    for pad in &mut board.pads {
+        pad.drill = Some(Drill {
+            diameter: mm(0.3),
+            slot_length: None,
+            slot_rotation: 0.0,
+            offset: Point::ZERO,
+            plated: true,
+        });
+        pad.copper = Some(LayerSpan::THROUGH);
+    }
+    board.tracks.push(Track {
+        layer: Layer::TOP_COPPER,
+        width: mm(0.2),
+        shape: Shape::Line {
+            start: Point::from_mm(8.0, 0.3),
+            end: Point::from_mm(8.0, 9.7),
+        },
+        net: None,
+        component: None,
+        id: None,
+    });
+    board.length_rules = vec![matched(vec![0, 1, 2])];
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.vias, []);
+    assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
+    let bottom = board.copper_layers()[1].key();
+    assert!(reply.tracks.iter().all(|track| track.layer == bottom));
+}
+
 #[test]
 fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
     let mut board = bus();
@@ -501,7 +541,12 @@ fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
     board.length_rules = vec![matched(vec![1, 2])];
     board.tracks.clear();
     let (plan, _) = step(&mut board, vec![1]);
-    assert!(plan.skipped[0].reason.contains("D2 has to be routed"));
+    assert!(
+        plan.skipped[0]
+            .reason
+            .to_string()
+            .contains("D2 has to be routed")
+    );
 }
 
 #[test]
@@ -529,6 +574,7 @@ fn nets_that_cannot_be_one_path_stay_open_with_their_group() {
     assert!(
         plan.skipped[0]
             .reason
+            .to_string()
             .contains("D1: it does not join two pads")
     );
     assert_eq!(plan.request.length_matches, []);
@@ -574,7 +620,7 @@ fn only_two_pads_are_connected() {
     for wrong in [[0, 3], [0, 0], [0, 99]] {
         assert!(matches!(
             Plan::new(&board, &options(wrong)),
-            Err(Error::Invalid(_))
+            Err(Error::Board(BoardError::Connection { .. }))
         ));
     }
 }
@@ -603,6 +649,7 @@ fn copper_that_may_shift_makes_room() {
             },
             net: Some(1),
             component: None,
+            id: None,
         })
         .collect();
     board.zones.push(Zone {
@@ -642,6 +689,34 @@ fn copper_that_may_shift_makes_room() {
     assert_eq!(after.request.nets, []);
 }
 
+/// AR-BRD-20
+#[test]
+fn a_via_of_a_part_does_not_shift() {
+    let mut board = blank(&["A", "B"]);
+    board.pads = vec![pad(0, 2.0, 5.0), pad(0, 18.0, 5.0)];
+    let via = |x| Via {
+        net: Some(1),
+        ..Via::new(Point::from_mm(x, 5.0), mm(0.6), mm(0.3))
+    };
+    let of_a_part = Via {
+        component: Some(0),
+        ..via(12.0)
+    };
+    board.vias = vec![via(8.0), of_a_part];
+    let options = BoardOptions {
+        movable: Some(Movable {
+            nets: vec![1].into(),
+            region: None,
+            distance: mm(1.0),
+        }),
+        ..BoardOptions::default()
+    };
+    let plan = Plan::new(&board, &options).unwrap();
+    let items = plan.request.movement.unwrap().items;
+    let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["via:0"]);
+}
+
 #[test]
 fn a_capacitor_can_be_named() {
     let mut board = blank(&["VCC"]);
@@ -660,4 +735,16 @@ fn a_capacitor_can_be_named() {
     let reply = route(&plan.request).unwrap();
     assert_eq!(reply.unresolved, []);
     assert_eq!(reply.decoupling.len(), 1);
+}
+
+/// AR-BRD-50
+#[test]
+fn a_board_can_make_a_layer_dearer() {
+    let mut options = BoardOptions::default();
+    let top = Layer::TOP_COPPER.key();
+    options.costs.layers.insert(top.clone(), 2_000);
+    options.costs.via = 100_000;
+    let plan = Plan::new(&bus(), &options).unwrap();
+    assert_eq!(plan.request.costs, options.costs);
+    assert!(plan.request.layers.contains(&top));
 }

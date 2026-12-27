@@ -1,8 +1,8 @@
 //! Differential pairs between the pads of real parts.
 
 use pcb_autorouter::{
-    Backend, DifferentialPair, DifferentialPairResult, Drill, Net, Obstacle, Pass, Point, Polygon,
-    Reply, Request, Terminal, route,
+    Backend, DifferentialPair, DifferentialPairResult, Drill, Net, Obstacle, PairFailure,
+    PairStatus, Pass, Point, Polygon, Reply, Request, Terminal, route,
 };
 
 const MM: i64 = 1_000_000;
@@ -119,7 +119,7 @@ fn a_pair_leaves_pads_that_are_off_the_grid() {
                     let result = result(&reply);
                     let case =
                         format!("{track_grid:?} {dx} {dy} {half} {pitch} {upright}: {result:?}");
-                    assert_eq!(result.status, "routed", "{case}");
+                    assert_eq!(result.status, PairStatus::Routed, "{case}");
                     assert_eq!(reply.unresolved, [], "{case}");
                     let lengths = [result.positive_length_nm, result.negative_length_nm];
                     for ((net, pads), reported) in ["P", "N"].into_iter().zip(ends).zip(lengths) {
@@ -161,9 +161,12 @@ fn a_plated_pad_hole_is_not_copper_of_the_pair() {
         }
         let reply = route(&request).unwrap();
         let expected = if loose {
-            ("unresolved", Some("existing_pair_copper"))
+            (
+                PairStatus::Unresolved,
+                Some(PairFailure::ExistingPairCopper),
+            )
         } else {
-            ("routed", None)
+            (PairStatus::Routed, None)
         };
         assert_eq!((result(&reply).status, result(&reply).reason), expected);
     }
@@ -178,7 +181,7 @@ fn the_length_inside_the_parts_counts_for_a_pair() {
     request.nets[0].length_offset_nm = MM;
     let reply = route(&request).unwrap();
     let result = result(&reply);
-    assert_eq!(result.status, "routed", "{result:?}");
+    assert_eq!(result.status, PairStatus::Routed, "{result:?}");
     assert!(result.skew_nm.unwrap() <= 100_000.0, "{result:?}");
     // The net without a way inside a part has the bump.
     let [positive, negative] =
@@ -198,7 +201,12 @@ fn a_bump_of_a_pair_stays_off_its_own_pads() {
     request.differential_pairs[0].gap_nm = 1_800_000;
     request.differential_pairs[0].min_length_nm = Some(10_500_000);
     let reply = route(&request).unwrap();
-    assert_eq!(result(&reply).status, "routed", "{:?}", result(&reply));
+    assert_eq!(
+        result(&reply).status,
+        PairStatus::Routed,
+        "{:?}",
+        result(&reply)
+    );
     let slanted: Vec<_> = reply
         .tracks
         .iter()
@@ -230,7 +238,7 @@ fn a_pair_goes_around_a_wide_obstacle() {
         let reply = route(&request).unwrap();
         assert_eq!(
             result(&reply).status,
-            "routed",
+            PairStatus::Routed,
             "{half} {:?}",
             result(&reply)
         );
@@ -246,7 +254,7 @@ fn a_pair_joins_pads_that_are_a_little_aside() {
         let reply = route(&request).unwrap();
         assert_eq!(
             result(&reply).status,
-            "routed",
+            PairStatus::Routed,
             "{aside} {:?}",
             result(&reply)
         );

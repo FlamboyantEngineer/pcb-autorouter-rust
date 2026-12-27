@@ -3,15 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::board::{Board, NetId, Track, Via};
+use serde::{Deserialize, Serialize};
 
 use super::islands::islands;
 use super::movable;
 use super::shapes::{self, Region};
-use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
+use super::{
+    BoardOptions, NetSelect, OpenReason, Piece, Plan, Planner, Skipped, Unmatched, fill_pours,
+};
 use crate::error::Error;
 use crate::geometry::distance_squared;
-use crate::protocol::{Point, RefillRisk, Reply};
-use crate::router::{CancelToken, Router};
+use crate::protocol::{Failure, LengthFailure, Point, RefillRisk, Reply, Unresolved};
+use crate::router::{CancelToken, Progress, Router, Stop};
 
 /// Attempts to find other ways for tracks that cut a pour.
 const DETOURS: u32 = 3;
@@ -25,7 +28,7 @@ const PAD_REACH: f64 = 1_250_000.0;
 const SLACK: f64 = 50_000.0;
 
 /// What [`route_board`] did.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Routed {
     /// The reply of the first job. Later jobs replaced part of its copper: what counts is on the board. Its
     /// `moves` are the tracks and vias that were shifted. There are none when all new copper was taken back.
@@ -45,6 +48,8 @@ pub struct Routed {
     pub withheld: Vec<NetId>,
     /// Nets that are laid together or not at all: pairs, and groups with matched lengths.
     pub bonds: Vec<BTreeSet<NetId>>,
+    /// Names in the options that no net of the board has, see [`BoardOptions::unmatched`].
+    pub unmatched: Vec<Unmatched>,
 }
 
 /// Routes the chosen nets, fills the pours again, and makes sure that no pads are parted that were connected
@@ -64,11 +69,12 @@ pub fn route_board(board: &mut Board, options: &BoardOptions) -> Result<Routed, 
         &mut Router::new(),
         &CancelToken::new(),
         &mut fill,
+        &mut |_| {},
     )
 }
 
-/// [`route_board`] with a router to keep, a way to stop, and another way to fill the pours, such as the design
-/// tool itself.
+/// [`route_board`] with a router to keep, a way to stop, another way to fill the pours, such as the design
+/// tool itself, and a function that gets told how far the work is.
 ///
 /// # Errors
 ///
@@ -79,12 +85,15 @@ pub fn route_board_with(
     router: &mut Router,
     cancel: &CancelToken,
     fill: &mut dyn FnMut(&mut Board) -> Result<(), Error>,
+    progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<Routed, Error> {
+    let stop = router.stop(cancel, options.time_limit_ms);
     let mut base = board.clone();
+    progress(Progress::FillingPours);
     fill(&mut base)?;
     let start = base.clone();
-    let before = Joined::new(&base, options)?;
-    let mut work = Work::new(base, before, options, router, cancel, fill);
+    let before = Joined::new(&base, options);
+    let mut work = Work::new(base, before, options, router, cancel, stop, fill, progress);
     let (mut copper, mut reply) =
         work.route(&Copper::new(), options.nets.clone(), Job::First, &[], None)?;
     let mut state = work.check(copper.clone())?;
@@ -92,7 +101,7 @@ pub fn route_board_with(
     let mut detours = BTreeSet::new();
     let mut risks: Vec<RefillRisk> = Vec::new();
     for round in 1..=DETOURS {
-        if state.cost.0 == 0 {
+        if state.cost.0 == 0 || work.stop.finished() {
             break;
         }
         // Wider each time, so that the way right beside the last one is not the next try.
@@ -116,6 +125,7 @@ pub fn route_board_with(
         let nets = work.with_bonds(blamed.keys().copied());
         copper = state.copper.clone();
         copper.retain(|net, _| !nets.contains(net));
+        (work.progress)(Progress::Detour { round });
         let (found, _) = work.route(
             &copper,
             NetSelect::Nets(nets.iter().copied().collect()),
@@ -133,7 +143,7 @@ pub fn route_board_with(
 
     let chosen = match options.connection {
         Some(_) => BTreeSet::new(),
-        None => options.nets.nets(&work.base).into_iter().collect(),
+        None => options.chosen(&work.base).into_iter().collect(),
     };
     let lost = state.lost.clone();
     let mut mended = work.mend(&mut state, &lost, &chosen)?;
@@ -142,12 +152,8 @@ pub fn route_board_with(
     for net in &withheld {
         detours.remove(net);
         mended.remove(net);
-        let reason = if state.copper.contains_key(net) {
-            "Some of its tracks would cut a pour that connects other pads"
-        } else {
-            "Its tracks would cut a pour that connects other pads"
-        };
-        work.reasons.insert(*net, reason.to_owned());
+        let partly = state.copper.contains_key(net);
+        (work.reasons).insert(*net, OpenReason::WouldCutPour { partly });
     }
     if work.shifted && state.copper.is_empty() {
         // Nothing new is left that needs the room.
@@ -167,7 +173,7 @@ pub fn route_board_with(
                 .into_iter()
                 .collect()
         }
-        None => options.nets.nets(&state.board),
+        None => options.chosen(&state.board),
     };
     if options.connection.is_none() {
         let parted = |net: &NetId| state.after.parts.get(net).is_some_and(|parts| *parts > 1);
@@ -181,7 +187,7 @@ pub fn route_board_with(
                 .reasons
                 .get(&net)
                 .cloned()
-                .unwrap_or_else(|| "Its pour does not reach all of its pads".to_owned()),
+                .unwrap_or(OpenReason::PourTooSmall),
         })
         .collect();
     work.bonds.sort();
@@ -195,6 +201,7 @@ pub fn route_board_with(
         mended: mended.into_iter().collect(),
         withheld: withheld.into_iter().collect(),
         bonds: std::mem::take(&mut work.bonds),
+        unmatched: options.unmatched(&state.board),
     };
     *board = state.board;
     Ok(routed)
@@ -216,13 +223,17 @@ pub(super) fn mend(
     options: &BoardOptions,
     router: &mut Router,
     cancel: &CancelToken,
+    progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<BTreeSet<NetId>, Error> {
+    let stop = router.stop(cancel, options.time_limit_ms);
     let mut fill = |board: &mut Board| fill_pours(board, options);
     let (mut before, mut base) = (before.clone(), board.clone());
     fill(&mut before)?;
     fill(&mut base)?;
-    let before = Joined::new(&before, options)?;
-    let mut work = Work::new(base, before, options, router, cancel, &mut fill);
+    let before = Joined::new(&before, options);
+    let mut work = Work::new(
+        base, before, options, router, cancel, stop, &mut fill, progress,
+    );
     let mut state = work.check(Copper::new())?;
     let mended = work.mend(&mut state, nets, &BTreeSet::new())?;
     if !mended.is_empty() {
@@ -259,13 +270,10 @@ struct Joined {
 }
 
 impl Joined {
-    fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
-        let mut planner = Planner::new(board, options)?;
-        planner.pads();
-        planner.tracks();
-        planner.vias();
+    fn new(board: &Board, options: &BoardOptions) -> Self {
+        let mut planner = Planner::new(board, options);
+        planner.copper();
         planner.zones();
-        planner.drawings();
         let pieces = std::mem::take(&mut planner.pieces);
         let mut joined = Self {
             islands: vec![0; pieces.len()],
@@ -288,7 +296,7 @@ impl Joined {
             }
             *joined.parts.entry(net).or_default() += usize::from(has_pad);
         }
-        Ok(joined)
+        joined
     }
 }
 
@@ -311,7 +319,10 @@ struct Work<'a> {
     options: &'a BoardOptions,
     router: &'a mut Router,
     cancel: &'a CancelToken,
+    /// The end of the whole work.
+    stop: Stop,
     fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
+    progress: &'a mut dyn FnMut(Progress<'_>),
     fills: usize,
     /// Copper of the base is not where it was when the pours were filled.
     shifted: bool,
@@ -320,17 +331,23 @@ struct Work<'a> {
     /// Nets that are routed together or not at all.
     bonds: Vec<BTreeSet<NetId>>,
     /// Why nets stay open.
-    reasons: BTreeMap<NetId, String>,
+    reasons: BTreeMap<NetId, OpenReason>,
 }
 
 impl<'a> Work<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the board, how to route it, and what limits and watches the work"
+    )]
     fn new(
         base: Board,
         before: Joined,
         options: &'a BoardOptions,
         router: &'a mut Router,
         cancel: &'a CancelToken,
+        stop: Stop,
         fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
+        progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> Self {
         Self {
             base,
@@ -338,7 +355,9 @@ impl<'a> Work<'a> {
             options,
             router,
             cancel,
+            stop,
             fill,
+            progress,
             fills: 0,
             shifted: false,
             skipped: BTreeSet::new(),
@@ -355,6 +374,7 @@ impl<'a> Work<'a> {
         }
         if self.shifted || !copper.is_empty() {
             self.fills += 1;
+            (self.progress)(Progress::FillingPours);
             (self.fill)(&mut board)?;
         }
         Ok(board)
@@ -378,6 +398,8 @@ impl<'a> Work<'a> {
         };
         let mut plan = Plan::new(&board, &options)?;
         plan.request.refill_risks = risks.to_vec();
+        // Later jobs share what the first one leaves.
+        plan.request.time_limit_ms = self.stop.left_ms();
         for net in &mut plan.request.nets {
             let pads = only.and_then(|only| {
                 only.iter()
@@ -404,9 +426,8 @@ impl<'a> Work<'a> {
                     && ends.contains(pair.capacitor_pad_id.as_str())
             });
         }
-        let reply = self
-            .router
-            .route_with(&plan.request, self.cancel, |_, _| {})?;
+        let reply =
+            (self.router).route_with(&plan.request, self.cancel, |event| (self.progress)(event))?;
         let id = |name: &String| board.nets.iter().position(|net| net.name == *name);
         let bonds = plan.bonds().into_iter();
         self.bonds
@@ -419,7 +440,7 @@ impl<'a> Work<'a> {
         }
         for open in &reply.unresolved {
             if let Some(net) = id(&open.net) {
-                self.reasons.insert(net, open.reason.clone());
+                self.reasons.insert(net, reason(&reply, open));
             }
         }
         movable::apply(&mut self.base, &reply.moves);
@@ -467,9 +488,10 @@ impl<'a> Work<'a> {
                     only.extend(sets.nth(turn).cloned());
                 }
             }
-            if free.is_empty() && only.is_empty() {
+            if free.is_empty() && only.is_empty() || self.stop.finished() {
                 break;
             }
+            (self.progress)(Progress::Mending);
             let nets = free.into_iter().chain(only.keys().copied()).collect();
             let nets = NetSelect::Nets(nets);
             let (found, _) = self.route(&copper, nets, Job::Mend, &[], Some(&only))?;
@@ -496,7 +518,7 @@ impl<'a> Work<'a> {
             return Err(Error::Cancelled);
         }
         let board = self.board(&copper)?;
-        let after = Joined::new(&board, self.options)?;
+        let after = Joined::new(&board, self.options);
         let mut parts: BTreeMap<usize, (NetId, BTreeSet<Option<usize>>)> = BTreeMap::new();
         let mut pads: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for (pad, &piece) in &self.before.pads {
@@ -565,6 +587,14 @@ impl<'a> Work<'a> {
                     piece.net == lost && (piece.pour.is_some() || piece.pad.is_some())
                 })
                 .collect();
+            let own = self.options.zone_pours.iter();
+            let own = own.filter(|(zone, _)| {
+                let zone = self.base.zones.get(**zone);
+                zone.is_some_and(|zone| zone.net == Some(lost))
+            });
+            let own = own.flat_map(|(_, own)| [own.clearance, own.min_width]);
+            let least = (self.options.pours.min_width).max(self.options.rules.clearance);
+            let clearance = own.flatten().fold(least, i64::max);
             let mut near = Vec::new();
             let mut inside = Vec::new();
             for (&net, copper) in state.copper.iter().filter(|(net, _)| **net != lost) {
@@ -575,11 +605,6 @@ impl<'a> Work<'a> {
                     {
                         continue;
                     }
-                    let clearance = self
-                        .options
-                        .pours
-                        .min_width
-                        .max(self.options.rules.clearance);
                     let reach = width / 2.0 + clearance as f64 + SLACK;
                     let parts: BTreeSet<usize> = now
                         .iter()
@@ -748,6 +773,32 @@ impl<'a> Work<'a> {
             })
             .collect()
     }
+}
+
+/// Why the router left a net open. The results of its pair or group say more than the net itself.
+fn reason(reply: &Reply, open: &Unresolved) -> OpenReason {
+    let pair = || {
+        let mut pairs = reply.differential_pairs.iter();
+        let pair = pairs.find(|pair| [&pair.positive_net, &pair.negative_net].contains(&&open.net));
+        let problem = pair?.reason?;
+        Some(OpenReason::Pair { problem })
+    };
+    let length = || {
+        let groups = reply.length_matches.iter();
+        let groups = groups.filter(|group| group.nets.contains(&open.net));
+        let problems = groups.filter_map(|group| group.reason);
+        // The group that failed by itself says more than those that went with it.
+        let problem = problems.min_by_key(|why| *why == LengthFailure::RelatedNetFailed)?;
+        Some(OpenReason::Length { problem })
+    };
+    let more = match open.failure {
+        Failure::DifferentialPair => pair().or_else(length),
+        Failure::LengthMatch => length(),
+        Failure::PadExit | Failure::BlockedFrontier | Failure::SearchBudget | Failure::NoPath => {
+            None
+        }
+    };
+    more.unwrap_or_else(|| OpenReason::Router(open.clone()))
 }
 
 /// Two halves, without those that are empty.

@@ -1,8 +1,9 @@
 //! Existing copper that makes room.
 
 use pcb_autorouter::{
-    Backend, LengthMatch, MovementGeometry, MovementItem, MovementPosition, MovementScope, Net,
-    Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
+    Backend, Error, Failure, LengthMatch, MovementGeometry, MovementItem, MovementPosition,
+    MovementScope, Net, Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal,
+    route,
 };
 
 const MM: i64 = 1_000_000;
@@ -161,7 +162,7 @@ fn copper_goes_back_when_the_net_that_needed_room_is_taken_out() {
         ..LengthMatch::default()
     }];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.unresolved[0].failure, "length_match");
+    assert_eq!(reply.unresolved[0].failure, Failure::LengthMatch);
     assert_eq!(reply.tracks, []);
     assert_eq!(reply.moves, []);
 }
@@ -327,4 +328,54 @@ fn nets_laid_at_once_keep_away_from_copper_that_was_shifted_before() {
         }
         assert!(reply.tracks.iter().any(|track| track.net == "B"));
     }
+}
+
+#[test]
+fn ar_req_12_a_movement_needs_no_fingerprint_and_no_version() {
+    let request = board(MM, 400_000, 1_500_000);
+    let mut value = serde_json::to_value(&request).unwrap();
+    let scope = value["movement"].as_object_mut().unwrap();
+    scope.remove("version");
+    for item in scope["items"].as_array_mut().unwrap() {
+        item.as_object_mut().unwrap().remove("fingerprint");
+    }
+    let reply = route(&serde_json::from_value(value).unwrap()).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_ne!(reply.moves, []);
+    let json = serde_json::to_value(&reply).unwrap();
+    assert!(json["moves"][0].get("fingerprint").is_none());
+}
+
+#[test]
+fn ar_req_9_a_wrong_movement_item_says_what_is_wrong() {
+    let message = |change: fn(&mut Request)| {
+        let mut request = board(MM, 400_000, 1_500_000);
+        change(&mut request);
+        let Err(Error::Invalid(invalid)) = route(&request) else {
+            panic!("not refused");
+        };
+        invalid.message
+    };
+    let straight = message(|request| {
+        for item in &mut request.obstacles {
+            item.straight_track = None;
+        }
+    });
+    assert!(straight.contains("track0") && straight.contains("straight_track"));
+    let net = message(|request| {
+        for item in &mut request.obstacles {
+            item.net = "ELSE".into();
+        }
+    });
+    assert!(net.contains("another net"), "{net}");
+    let missing = message(|request| {
+        for item in &mut request.obstacles {
+            item.item_id = None;
+        }
+    });
+    assert!(missing.contains("item_id"), "{missing}");
+    let region = message(|request| {
+        request.movement.as_mut().unwrap().region = [0, 0, 1, 1];
+    });
+    assert!(region.contains("region"), "{region}");
 }

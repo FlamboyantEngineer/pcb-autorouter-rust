@@ -1,9 +1,8 @@
 //! Tracks and vias of the board that may shift.
 
-use std::collections::BTreeSet;
-
 use ecad_model::board::{Board, NetId};
 use ecad_model::geometry::Shape;
+use serde::{Deserialize, Serialize};
 
 use super::{NetSelect, Planner, shapes};
 use crate::octilinear::is_segment;
@@ -16,7 +15,8 @@ const MAX_ITEMS: usize = 512;
 
 /// Which tracks and vias may shift to make room, and how far. They keep their joints. Copper of the nets that
 /// are routed, of parts, and with another shape than a straight track or a plain through via stays.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Movable {
     /// Nets of the copper that may shift.
     pub nets: NetSelect,
@@ -42,7 +42,7 @@ impl Planner<'_> {
             let radius = width / 2 + width % 2;
             (0..2).all(|axis| (min[axis] + radius..=max[axis] - radius).contains(&at[axis]))
         };
-        let nets: BTreeSet<NetId> = movable.nets.nets(board).into_iter().collect();
+        let nets = movable.nets.find(board, &self.kinds);
         let own = |net: Option<NetId>| {
             let id = net.filter(|net| nets.contains(net))?;
             let name = self.name(Some(id));
@@ -85,6 +85,7 @@ impl Planner<'_> {
                     via.span.contains(layer) && via.land_on(layer) == Some(via.diameter)
                 });
             if let Some(net) = own(via.net)
+                && via.component.is_none()
                 && plain
                 && fits(at, via.diameter)
             {

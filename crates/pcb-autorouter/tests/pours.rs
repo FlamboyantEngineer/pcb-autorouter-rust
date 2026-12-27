@@ -9,25 +9,19 @@ use ecad_model::board::{
     Zone,
 };
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
-use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::outline::point_in_polygon;
 use pcb_autorouter::board::{
-    BoardOptions, Impedance, NetKind, NetSelect, Plan, Pour, PourRules, Rules, add_pours,
-    fill_pours, suggest_pours,
+    BoardError, BoardOptions, Impedance, NetKind, NetRule, NetSelect, PadJoin, Plan, Pour,
+    PourRules, PourSettings, add_pours, fill_pours, route_board, suggest_pours,
 };
-use pcb_autorouter::{Error, route};
+use pcb_autorouter::{Error, LengthStatus, route};
 
 fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -56,6 +50,7 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
         },
         net: Some(net),
         component: None,
+        id: None,
     }
 }
 
@@ -247,6 +242,8 @@ fn a_pour_keeps_its_distance_and_joins_its_pads() {
         mask: [ViaMask::Covered; 2],
         layer_diameters: Vec::new(),
         protection: ViaProtection::default(),
+        component: None,
+        id: None,
     }];
     let options = BoardOptions::default();
     let top = Pour::plane(Layer::TOP_COPPER, 0);
@@ -324,6 +321,7 @@ fn keep_outs_for_pours_count_and_those_for_tracks_do_not() {
     let options = BoardOptions::default();
     add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
     let area = |x: f64, keepout| Zone {
+        settings: None,
         layer: Layer::KeepOut,
         net: None,
         outline: Contour::rect(Point::from_mm(x, 2.0), Point::from_mm(x + 2.0, 8.0)),
@@ -333,6 +331,7 @@ fn keep_outs_for_pours_count_and_those_for_tracks_do_not() {
         keepout: Some(keepout),
         component: None,
         name: None,
+        id: None,
     };
     board.zones.push(area(
         8.0,
@@ -366,7 +365,7 @@ fn nets_share_a_plane_by_the_place_of_their_pads() {
         pad(2, 18.0, 8.0),
     ];
     let options = BoardOptions::default();
-    let pours = suggest_pours(&board);
+    let pours = suggest_pours(&board, &options);
     assert_eq!(pours[0], Pour::plane(Layer::Copper(1), 2));
     assert_eq!(
         (pours[1].layer, &*pours[1].nets),
@@ -374,7 +373,11 @@ fn nets_share_a_plane_by_the_place_of_their_pads() {
     );
     add_pours(&mut board, &pours, &options).unwrap();
     assert_eq!(board.zones.len(), 3);
-    assert_eq!(suggest_pours(&board), [], "nothing more to suggest");
+    assert_eq!(
+        suggest_pours(&board, &options),
+        [],
+        "nothing more to suggest"
+    );
     fill_pours(&mut board, &options).unwrap();
     assert!(filled(&board.zones[1], 4.0, 2.0) && !filled(&board.zones[1], 12.0, 2.0));
     assert!(filled(&board.zones[2], 12.0, 2.0) && !filled(&board.zones[2], 4.0, 2.0));
@@ -404,7 +407,7 @@ fn a_higher_priority_and_then_the_first_wins() {
     add_pours(&mut board, &[ground, area(1, 1, 8.0, 14.0)], &options).unwrap();
     // It gets what the one before it leaves.
     let error = add_pours(&mut board, &[area(2, 1, 9.0, 12.0)], &options).unwrap_err();
-    assert!(matches!(error, Error::Invalid(_)));
+    assert!(matches!(error, Error::Board(BoardError::PourArea { .. })));
     assert_eq!(board.zones.len(), 2);
     fill_pours(&mut board, &options).unwrap();
     assert!(!filled(&board.zones[0], 9.0, 4.0) && filled(&board.zones[1], 9.0, 4.0));
@@ -439,7 +442,7 @@ fn two_layers_with_a_ground_pour_on_both() {
     };
     assert_eq!(run(&mut board, &signals), [""; 0]);
     let options = BoardOptions::default();
-    let pours = suggest_pours(&board);
+    let pours = suggest_pours(&board, &options);
     assert_eq!(pours.len(), 2);
     add_pours(&mut board, &pours, &options).unwrap();
     fill_pours(&mut board, &options).unwrap();
@@ -457,10 +460,10 @@ fn fast_nets_stay_beside_the_ground_plane() {
         board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
     }
     let options = BoardOptions {
-        rules: Rules::default(),
+        rules: NetRule::default(),
         ..BoardOptions::default()
     };
-    let pours = suggest_pours(&board);
+    let pours = suggest_pours(&board, &options);
     add_pours(&mut board, &pours, &options).unwrap();
     let layers = |options: &BoardOptions| {
         let plan = Plan::new(&board, options).unwrap();
@@ -501,19 +504,175 @@ fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
     };
     let top = options(Layer::TOP_COPPER);
     let without = Plan::new(&board, &top).unwrap();
-    assert!(without.skipped[0].reason.contains("no ground plane beside"));
+    assert!(
+        without.skipped[0]
+            .reason
+            .to_string()
+            .contains("no ground plane beside")
+    );
     assert_eq!(without.request.nets, []);
 
-    let pours = suggest_pours(&board);
+    let pours = suggest_pours(&board, &top);
     add_pours(&mut board, &pours, &top).unwrap();
     let plan = Plan::new(&board, &top).unwrap();
     assert_eq!(plan.skipped, []);
     let reply = route(&plan.request).unwrap();
     assert_eq!(reply.unresolved, []);
-    assert_eq!(reply.length_matches[0].status, "matched");
+    assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
     assert!(reply.tracks.iter().all(|track| track.width_nm == mm(0.35)));
     assert_eq!(reply.vias, []);
 
     let bottom = Plan::new(&board, &options(Layer::BOTTOM_COPPER)).unwrap();
     assert_eq!(bottom.skipped.len(), 1);
+}
+
+/// AR-BRD-9, AR-BRD-17, AR-PR-3
+#[test]
+fn a_ground_is_known_by_other_names_or_by_what_the_options_say() {
+    for name in [
+        "GNDA", "SGND", "GND_ISO", "GROUND", "GND1", "EARTH", "VSSA", "RETURN",
+    ] {
+        let mut board = blank(&[name, "+3V3", "RF"], 4);
+        for net in 0..3 {
+            let y = 2.0 + net as f64 * 2.0;
+            board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
+        }
+        let impedance = Impedance {
+            layer: Layer::TOP_COPPER,
+            width: mm(0.35),
+        };
+        let options = BoardOptions {
+            impedance: [("RF".to_owned(), impedance)].into(),
+            kinds: (name == "RETURN")
+                .then_some((0, NetKind::Ground))
+                .into_iter()
+                .collect(),
+            ..BoardOptions::default()
+        };
+        let pours = suggest_pours(&board, &options);
+        assert_eq!(pours[0], Pour::plane(Layer::Copper(1), 0), "{name}");
+        add_pours(&mut board, &pours, &options).unwrap();
+        let ground = BoardOptions {
+            nets: NetSelect::Kind(NetKind::Ground),
+            ..options.clone()
+        };
+        assert_eq!(ground.chosen(&board), [0], "{name}");
+        assert_eq!(run(&mut board, &options), [""; 0], "{name}");
+        assert!(board.tracks.iter().any(|track| track.width == mm(0.35)));
+    }
+}
+
+/// AR-BRD-9
+#[test]
+fn clocks_with_a_number_or_a_hyphen_are_fast() {
+    let board = blank(&["CLK1", "SPI-CLK", "MCLK_2", "CLKEN"], 2);
+    let fast = NetKind::Fast;
+    assert_eq!(NetKind::all(&board), [fast, fast, fast, NetKind::Signal]);
+}
+
+/// AR-PR-1
+#[test]
+fn a_pour_fits_in_the_hole_of_another() {
+    let mut board = blank(&["GND", "V"], 2);
+    board.pads = vec![pad(0, 3.0, 5.0), pad(1, 9.5, 5.0), pad(1, 10.5, 5.0)];
+    let options = BoardOptions::default();
+    let area = |from: f64, to: f64| {
+        Contour::rect(
+            Point::from_mm(from, from - 5.0),
+            Point::from_mm(to, to - 5.0),
+        )
+    };
+    add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
+    board.zones[0].holes = vec![area(8.0, 12.0)];
+    let inner = Pour {
+        area: Some(area(8.0, 12.0)),
+        ..Pour::plane(Layer::TOP_COPPER, 1)
+    };
+    add_pours(&mut board, &[inner], &options).unwrap();
+    assert_eq!(board.zones.len(), 2);
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[0], 5.0, 2.0) && filled(&board.zones[1], 10.0, 3.5));
+    let near = edges(&board.zones[1].fill).into_iter().all(|at| {
+        let ring = board.zones[0].fill[0].holes[0].flatten(1.0);
+        let next = ring.iter().cycle().skip(1);
+        let mut sides = ring.iter().zip(next);
+        sides.all(|(a, b)| segment(at, *a, *b) >= mm(0.2) as f64)
+    });
+    assert!(near);
+}
+
+/// AR-BRD-14
+#[test]
+fn new_vias_have_the_mask_and_filling_of_the_options() {
+    let mut board = blank(&["GND"], 4);
+    board.pads = vec![pad(0, 3.0, 5.0), pad(0, 17.0, 5.0)];
+    let filling = ViaProtection {
+        filled: true,
+        ..ViaProtection::default()
+    };
+    let options = BoardOptions {
+        via_mask: [ViaMask::Covered, ViaMask::Open { diameter: mm(0.5) }],
+        via_protection: filling,
+        ..BoardOptions::default()
+    };
+    add_pours(&mut board, &[Pour::plane(Layer::Copper(1), 0)], &options).unwrap();
+    route_board(&mut board, &options).unwrap();
+    assert_eq!(board.vias.len(), 2);
+    for via in &board.vias {
+        assert_eq!(via.mask_opening(Side::Top), None);
+        assert_eq!(via.mask_opening(Side::Bottom), Some(mm(0.5)));
+        assert_eq!(via.protection, filling);
+    }
+}
+
+/// AR-PR-12
+#[test]
+fn each_pour_keeps_its_own_settings() {
+    let mut board = blank(&["GND", "HV"], 2);
+    board.pads = vec![pad(0, 4.0, 2.0), pad(0, 14.0, 2.0)];
+    // One track of another net through both pours.
+    board.tracks = vec![track(1, [0.4, 7.0], [19.6, 7.0])];
+    let zone = |from: f64, to: f64| Zone {
+        settings: None,
+        layer: Layer::TOP_COPPER,
+        net: Some(0),
+        outline: Contour::rect(Point::from_mm(from, 0.5), Point::from_mm(to, 9.5)),
+        holes: Vec::new(),
+        fill: Vec::new(),
+        priority: 0,
+        keepout: None,
+        component: None,
+        name: None,
+        id: None,
+    };
+    board.zones = vec![zone(0.5, 9.0), zone(11.0, 19.5)];
+    let own = PourSettings {
+        clearance: Some(mm(1.0)),
+        pads: Some(PadJoin::Solid),
+        keep_islands: Some(true),
+        ..PourSettings::default()
+    };
+    let options = BoardOptions {
+        zone_pours: [(1, own)].into(),
+        ..BoardOptions::default()
+    };
+    fill_pours(&mut board, &options).unwrap();
+    let [first, second] = board.zones.as_slice() else {
+        panic!("two zones");
+    };
+    // Below the track, whose edge is at 6.9 mm.
+    assert!(filled(first, 4.0, 6.65) && !filled(first, 4.0, 6.75));
+    assert!(filled(second, 14.0, 5.85) && !filled(second, 14.0, 5.95));
+    // The part above the track touches nothing.
+    assert!(!filled(first, 4.0, 9.0) && filled(second, 14.0, 9.0));
+    // A gap at the corner of the first pad, and none at that of the second.
+    assert!(!filled(first, 4.6, 2.4) && filled(second, 14.6, 2.4));
+
+    // Without a clearance of its own, the wider one of its neighbour counts between them.
+    board.nets.push(Net::new("VCC"));
+    board.zones[0].net = Some(2);
+    board.zones[1].outline = Contour::rect(Point::from_mm(8.0, 0.5), Point::from_mm(19.5, 9.5));
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[0], 8.9, 3.0));
+    assert!(!filled(&board.zones[1], 9.95, 3.0) && filled(&board.zones[1], 10.05, 3.0));
 }

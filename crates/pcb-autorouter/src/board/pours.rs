@@ -6,10 +6,11 @@ use ecad_model::Point as ModelPoint;
 use ecad_model::board::{Board, NetId, Zone};
 use ecad_model::geometry::Contour;
 use ecad_model::layer::Layer;
+use serde::{Deserialize, Serialize};
 
 use super::areas::{Area, ROUNDING};
 use super::shapes::{self, point, ring};
-use super::{BoardOptions, NetKind, Planner, is_pour};
+use super::{BoardError, BoardOptions, NetKind, Planner, is_pour};
 use crate::error::Error;
 use crate::geometry::Bounds;
 use crate::protocol::{Obstacle, Point, Polygon};
@@ -18,7 +19,8 @@ use crate::protocol::{Obstacle, Point, Polygon};
 const TEARDROP: u128 = 3;
 
 /// How pours are filled.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PourRules {
     /// How pads of the net are connected. `None`: the pour covers them. Vias are always covered.
     pub thermal: Option<Thermal>,
@@ -39,8 +41,33 @@ impl Default for PourRules {
     }
 }
 
+/// What a pour has of its own. `None` takes the value of [`BoardOptions::pours`].
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PourSettings {
+    /// Its distance to copper of other nets, in nanometres. The larger one of this and those of the two nets counts.
+    pub clearance: Option<i64>,
+    /// See [`PourRules::min_width`].
+    pub min_width: Option<i64>,
+    /// How pads of its net are connected.
+    pub pads: Option<PadJoin>,
+    /// See [`PourRules::keep_islands`].
+    pub keep_islands: Option<bool>,
+}
+
+/// How a pour is connected with the pads of its net.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadJoin {
+    /// It covers them.
+    Solid,
+    /// With a gap and bridges.
+    Thermal(Thermal),
+}
+
 /// A gap around a pad with up to four bridges, so that the pad can be soldered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Thermal {
     /// Width of the gap, in nanometres.
     pub gap: i64,
@@ -87,9 +114,9 @@ impl Pour {
 /// supplies on the second one from the bottom. With fewer: ground on the outer layers.
 ///
 /// A layer that has a pour already gets none, nor does an inner one with tracks. The ground is the ground net
-/// with the most pads.
-pub fn suggest_pours(board: &Board) -> Vec<Pour> {
-    let kinds = NetKind::all(board);
+/// with the most pads. What a net is comes from its name, or from [`BoardOptions::kinds`].
+pub fn suggest_pours(board: &Board, options: &BoardOptions) -> Vec<Pour> {
+    let kinds = options.net_kinds(board);
     let mut pads: BTreeMap<NetId, usize> = BTreeMap::new();
     for net in board.pads.iter().filter_map(|pad| pad.net) {
         *pads.entry(net).or_default() += 1;
@@ -134,12 +161,13 @@ pub fn suggest_pours(board: &Board) -> Vec<Pour> {
 
 /// Adds pours to a board, without a fill. [`fill_pours`] fills them.
 ///
+/// The whole board is the area in all its outlines, or without an outline the box of its copper.
 /// A pour stays [`edge_clearance`](BoardOptions::edge_clearance) away from the board edge, and out of the pours
 /// that the layer has with the same or a higher priority.
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the board has no outline or several, when a layer or net does not exist, when a
+/// [`Error::Board`] when an outline is no area, when a layer or net does not exist, when a
 /// net of a shared pour has no pads or the same centre as another, or when nothing is left of the area. The board
 /// is not changed then.
 pub fn add_pours(board: &mut Board, pours: &[Pour], options: &BoardOptions) -> Result<(), Error> {
@@ -157,26 +185,33 @@ pub fn add_pours(board: &mut Board, pours: &[Pour], options: &BoardOptions) -> R
 }
 
 fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>, Error> {
-    let planner = Planner::new(board, options)?;
-    let invalid = |text: String| Err(Error::Invalid(text));
-    let name = |net: NetId| board.nets.get(net).map_or("?", |net| net.name.as_str());
+    let mut planner = Planner::new(board, options);
     if !planner.layers.contains(&pour.layer) || planner.is_negative(pour.layer) {
-        return invalid(format!("{} cannot have a pour", pour.layer.key()));
+        let layer = pour.layer;
+        return Err(BoardError::PourLayer { layer }.into());
     }
     if pour.nets.is_empty() || pour.nets.iter().any(|&net| net >= board.nets.len()) {
-        return invalid("a pour needs a net of the board".to_owned());
+        return Err(BoardError::PourNet.into());
     }
-    let mut free = planner.inside();
-    if let Some(area) = &pour.area {
-        free = free.within(&Area::union([ring(area).as_slice()]));
-    }
-    let others: Vec<Polygon> = board
+    let area = (pour.area.as_ref()).map(|area| Area::union([ring(area).as_slice()]));
+    let mut free = match area {
+        // There is no edge to stay in.
+        Some(area) if board.outlines.is_empty() => area,
+        Some(area) => planner.inside()?.within(&area),
+        None => {
+            if board.outlines.is_empty() {
+                planner.copper();
+            }
+            planner.inside()?
+        }
+    };
+    let others = board
         .zones
         .iter()
-        .filter(|zone| zone.layer == pour.layer && is_pour(zone) && zone.priority >= pour.priority)
-        .map(|zone| ring(&zone.outline))
-        .collect();
-    let free = free.minus(&Area::union(others.iter().map(Vec::as_slice)));
+        .filter(|zone| zone.layer == pour.layer && is_pour(zone) && zone.priority >= pour.priority);
+    for zone in others {
+        free = free.minus(&drawn(zone));
+    }
     let gap = pour
         .nets
         .iter()
@@ -187,13 +222,11 @@ fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>
     for (net, area) in split(board, &pour.nets, &free, gap)? {
         let parts = area.model();
         if parts.is_empty() {
-            return invalid(format!(
-                "nothing is left for {} on {}",
-                name(net),
-                pour.layer.key()
-            ));
+            let (net, layer) = (board.nets[net].name.clone(), pour.layer);
+            return Err(BoardError::PourArea { net, layer }.into());
         }
         zones.extend(parts.into_iter().map(|part| Zone {
+            settings: None,
             layer: pour.layer,
             net: Some(net),
             outline: part.outline,
@@ -203,6 +236,7 @@ fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>
             keepout: None,
             component: None,
             name: None,
+            id: None,
         }));
     }
     Ok(zones)
@@ -237,10 +271,8 @@ fn split(
             !pads.is_empty() && centers.iter().all(|(_, other)| away(*at, *other) > 1.0)
         });
         let Some(center) = center else {
-            return Err(Error::Invalid(format!(
-                "{} has no pads of its own to place its part of the pour by",
-                board.nets[net].name
-            )));
+            let net = board.nets[net].name.clone();
+            return Err(BoardError::PourPads { net }.into());
         };
         centers.push((net, center));
     }
@@ -286,12 +318,16 @@ fn away(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// Fills all pours of a board anew, around the pads, tracks, vias, holes, drawings and keep-outs on it.
 ///
-/// Clearances are those of the nets in [`BoardOptions`], and [`BoardOptions::pours`] has the rest. Fixed areas, whose
+/// A board can have several outlines, as a panel has: pours stay inside each. One without an outline has no edge
+/// to keep from.
+///
+/// Clearances are those of the nets in [`BoardOptions`], and [`BoardOptions::pours`] has the rest. What single pours have
+/// of their own is in [`BoardOptions::zone_pours`]. Fixed areas, whose
 /// one fill is their outline, and the zones of parts stay as they are.
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the board has no outline or several.
+/// [`Error::Board`] when an outline is no area, or reaches more than 2 m from the origin.
 pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error> {
     let mut order: Vec<usize> = (0..board.zones.len())
         .filter(|&index| is_pour(&board.zones[index]))
@@ -300,21 +336,21 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     if order.is_empty() {
         return Ok(());
     }
-    let mut planner = Planner::new(board, options)?;
-    planner.pads();
-    planner.tracks();
-    planner.vias();
-    planner.drawings();
+    let mut planner = Planner::new(board, options);
+    planner.copper();
     let rules = std::iter::once(&options.rules)
         .chain(options.class_rules.values())
         .chain(options.net_rules.values());
-    let gap = options.pours.thermal.map_or(0, |thermal| thermal.gap);
+    let own = order.iter().map(|&index| pour_rules(options, index));
+    let gaps = own
+        .flat_map(|(rules, clearance)| [clearance, rules.thermal.map_or(0, |thermal| thermal.gap)]);
+    let gap = gaps.fold(0, i64::max);
     let obstacles = &planner.request.obstacles;
     let theirs = obstacles.iter().map(|item| item.clearance_nm);
     let widest = rules.map(|rules| rules.clearance).chain(theirs);
     let reach = widest.fold(gap, i64::max) + 2 * ROUNDING;
     let filler = Filler {
-        inside: planner.inside(),
+        inside: planner.inside()?,
         bounds: obstacles
             .iter()
             .map(|item| Bounds::polygon(&item.polygon))
@@ -357,6 +393,30 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     Ok(())
 }
 
+/// How a pour is filled, and the clearance that it has of its own.
+fn pour_rules(options: &BoardOptions, zone: usize) -> (PourRules, i64) {
+    let mut rules = options.pours.clone();
+    let Some(own) = options.zone_pours.get(&zone) else {
+        return (rules, 0);
+    };
+    rules.min_width = own.min_width.unwrap_or(rules.min_width);
+    rules.keep_islands = own.keep_islands.unwrap_or(rules.keep_islands);
+    rules.thermal = match own.pads {
+        Some(PadJoin::Solid) => None,
+        Some(PadJoin::Thermal(thermal)) => Some(thermal),
+        None => rules.thermal,
+    };
+    (rules, own.clearance.unwrap_or_default())
+}
+
+/// The area of a zone before anything is kept out of it.
+fn drawn(zone: &Zone) -> Area {
+    Area::polygon(&ecad_model::geometry::Polygon {
+        outline: zone.outline.clone(),
+        holes: zone.holes.clone(),
+    })
+}
+
 fn pad_index(item: &Obstacle) -> Option<usize> {
     item.item_id.as_deref()?.strip_prefix("pad:")?.parse().ok()
 }
@@ -375,6 +435,16 @@ impl Filler<'_> {
         net.map_or(self.planner.options.rules.clearance, |net| {
             self.planner.rules(net).clearance
         })
+    }
+
+    fn rules(&self, zone: usize) -> (PourRules, i64) {
+        pour_rules(self.planner.options, zone)
+    }
+
+    /// The clearance of a zone: that of its net, or its own when that is larger.
+    fn zone_clearance(&self, zone: usize) -> i64 {
+        let net = self.planner.board.zones[zone].net;
+        self.clearance(net).max(self.rules(zone).1)
     }
 
     /// The fill of each pour, those of a higher priority first. `out` are islands to leave out, with their pours.
@@ -444,7 +514,8 @@ impl Filler<'_> {
     /// Parts of pours that nothing of their net reaches, also not through the pours beside them. A pour that nothing
     /// reaches at all has none: its vias are still to come.
     fn islands(&self, fills: &[(usize, Area)]) -> Vec<(usize, Area)> {
-        if self.planner.options.pours.keep_islands {
+        let keeps = |zone: usize| self.rules(zone).0.keep_islands;
+        if fills.iter().all(|(zone, _)| keeps(*zone)) {
             return Vec::new();
         }
         let shared: BTreeMap<usize, Vec<usize>> = fills
@@ -473,7 +544,7 @@ impl Filler<'_> {
         let alive: BTreeSet<usize> = parts.iter().filter(|row| row.2).map(|row| row.0).collect();
         parts
             .into_iter()
-            .filter(|(zone, _, reached)| !reached && alive.contains(zone))
+            .filter(|(zone, _, reached)| !reached && alive.contains(zone) && !keeps(*zone))
             .map(|(zone, part, _)| (zone, part))
             .collect()
     }
@@ -481,14 +552,10 @@ impl Filler<'_> {
     fn fill(&self, index: usize, layer: usize, before: &[(usize, Area)]) -> Area {
         let board = self.planner.board;
         let zone = &board.zones[index];
-        let rules = &self.planner.options.pours;
+        let (rules, _) = self.rules(index);
         let own = self.planner.name(zone.net);
-        let clearance = self.clearance(zone.net);
+        let clearance = self.zone_clearance(index);
         let layer_name = &self.planner.request.layers[layer];
-        let drawn = Area::polygon(&ecad_model::geometry::Polygon {
-            outline: zone.outline.clone(),
-            holes: zone.holes.clone(),
-        });
 
         // Copper of the net, and by its distance everything else.
         let mut joined: Vec<&Obstacle> = Vec::new();
@@ -510,17 +577,18 @@ impl Filler<'_> {
         for keepout in self.keepouts(layer) {
             away.entry(0).or_default().push(keepout);
         }
-        for other in board.zones.iter().filter(|other| other.layer == zone.layer) {
-            if other.keepout.is_none()
+        for (at, other) in board.zones.iter().enumerate() {
+            if other.layer == zone.layer
+                && other.keepout.is_none()
                 && !is_pour(other)
                 && (own.is_empty() || other.net != zone.net)
             {
-                let distance = clearance.max(self.clearance(other.net));
+                let distance = clearance.max(self.zone_clearance(at));
                 let fills = other.fill.iter().map(shapes::slit);
                 away.entry(distance).or_default().extend(fills);
             }
         }
-        let mut allowed = drawn.within(&self.inside);
+        let mut allowed = drawn(zone).within(&self.inside);
         for (distance, polygons) in &away {
             let area = Area::union(polygons.iter().map(Vec::as_slice));
             let reach = if *distance == 0 {
@@ -533,7 +601,7 @@ impl Filler<'_> {
         for (index, fill) in before {
             let other = &board.zones[*index];
             if other.layer == zone.layer && (own.is_empty() || other.net != zone.net) {
-                let distance = clearance.max(self.clearance(other.net));
+                let distance = clearance.max(self.zone_clearance(*index));
                 allowed = allowed.minus(&fill.grow(distance + ROUNDING));
             }
         }
@@ -558,7 +626,7 @@ impl Filler<'_> {
         if let Some(thermal) = rules.thermal {
             let mut spokes = Vec::new();
             for pad in &pads {
-                spokes.extend(self.spokes(pad, thermal, &copper));
+                spokes.extend(self.spokes(pad, thermal, half, &copper));
             }
             let bridges = Area::union(spokes.iter().map(Vec::as_slice)).within(&allowed);
             copper = copper.plus(&bridges);
@@ -621,7 +689,13 @@ impl Filler<'_> {
     }
 
     /// The bridges of a pad that reach the pour: along its sides, from its centre to just past the gap.
-    fn spokes(&self, item: &Obstacle, thermal: Thermal, copper: &Area) -> Vec<Polygon> {
+    fn spokes(
+        &self,
+        item: &Obstacle,
+        thermal: Thermal,
+        half_width: i64,
+        copper: &Area,
+    ) -> Vec<Polygon> {
         let Some(pad) = pad_index(item).map(|index| &self.planner.board.pads[index]) else {
             return Vec::new();
         };
@@ -631,7 +705,7 @@ impl Filler<'_> {
         let (sin, cos) = pad.rotation.to_radians().sin_cos();
         let half = thermal.spoke as f64 / 2.0;
         // Far enough into the pour for the whole end of the bridge to be inside it.
-        let past = (thermal.gap + self.planner.options.pours.min_width / 2) as f64;
+        let past = (thermal.gap + half_width) as f64;
         [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
             .into_iter()
             .filter_map(|(x, y)| {

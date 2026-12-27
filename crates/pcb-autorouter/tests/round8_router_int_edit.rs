@@ -11,10 +11,7 @@ use pcb_autorouter::route;
 
 /// A track of B beside the only way for A, which it could leave.
 fn board() -> Board {
-    let net = |name: &str| Net {
-        name: name.to_owned(),
-        class: None,
-    };
+    let net = Net::new;
     let pad = |net, x, y| Pad {
         position: Point::from_mm(x, y),
         shape: PadShape::Rect,
@@ -36,6 +33,7 @@ fn board() -> Board {
         },
         net: Some(1),
         component: None,
+        id: None,
     });
     Board {
         copper_layer_count: 2,
@@ -49,6 +47,7 @@ fn board() -> Board {
         ],
         tracks: tracks.collect(),
         zones: vec![Zone {
+            settings: None,
             layer: Layer::TOP_COPPER,
             net: None,
             outline: Contour::rect(Point::from_mm(6.0, 0.0), Point::from_mm(14.0, 4.7)),
@@ -62,6 +61,7 @@ fn board() -> Board {
             }),
             component: None,
             name: None,
+            id: None,
         }],
         ..Board::default()
     }

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
 use crate::geometry::{Bounds, Geometry, covers, legal_corner_departure, pad_access_segment};
 use crate::grid::Grid;
 use crate::octilinear::{
-    DIRECTIONS, HEADINGS, INF, NO_HEADING, OpenEntry, VIA_COST, heuristic, is_segment, step_cost,
+    DIRECTIONS, HEADINGS, INF, NO_HEADING, OpenEntry, can_follow, heuristic, is_segment,
 };
-use crate::protocol::{Fanout, Net, Point, Request, Terminal};
+use crate::protocol::{BreakoutStatus, Fanout, Net, Point, Request, Terminal};
 
 #[derive(Clone, Debug)]
 pub struct Anchor {
@@ -17,7 +17,7 @@ pub struct Anchor {
     pub points: Vec<Point>,
     pub cost: u32,
     pub via_at: Option<Point>,
-    pub breakout: Option<(String, &'static str)>,
+    pub breakout: Option<(String, BreakoutStatus)>,
     /// A via anchor can reach the search node from a pad on another layer.
     pub lead_layer: Option<usize>,
 }
@@ -75,7 +75,7 @@ impl<'a> Search<'a> {
             ));
             for incoming in 0..HEADINGS {
                 let next = (anchor.heading + 4) % 8;
-                if anchor.heading == NO_HEADING || step_cost(incoming, next).is_some() {
+                if anchor.heading == NO_HEADING || can_follow(incoming, next) {
                     let state = anchor.node * HEADINGS + incoming;
                     let previous = goal_indices[state];
                     if previous == u32::MAX {
@@ -153,6 +153,7 @@ impl<'a> Search<'a> {
             x.abs_diff(x.clamp(min_x, max_x)) as u32,
             y.abs_diff(y.clamp(min_y, max_y)) as u32,
             layers & (1 << layer) != 0,
+            self.grid.via_price,
         )
     }
 
@@ -252,7 +253,7 @@ impl<'a> Search<'a> {
                 }
                 for direction in 0..8 {
                     if missing & (1 << direction) != 0
-                        && step_cost(heading, direction).is_some()
+                        && can_follow(heading, direction)
                         && self.grid.transition(node, direction).is_some()
                     {
                         rejected |= 1 << direction;
@@ -384,6 +385,7 @@ pub(crate) fn quick(
             x.abs_diff(x.clamp(min_x, max_x)) as u32,
             y.abs_diff(y.clamp(min_y, max_y)) as u32,
             there,
+            grid.via_price,
         );
         way / below * above + if there { 0 } else { via_price }
     };
@@ -434,8 +436,8 @@ pub(crate) fn quick(
         let near = (min_x..=max_x).contains(&x) && (min_y..=max_y).contains(&y);
         for &goal in goals.get(&node).filter(|_| near).into_iter().flatten() {
             let anchor = &targets[goal];
-            let fits = anchor.heading == NO_HEADING
-                || step_cost(heading, (anchor.heading + 4) % 8).is_some();
+            let fits =
+                anchor.heading == NO_HEADING || can_follow(heading, (anchor.heading + 4) % 8);
             let total = cost + anchor.cost;
             if fits && best.is_none_or(|(least, ..)| total < least) {
                 best = Some((total, node, goal));
@@ -610,12 +612,12 @@ enum Access {
 }
 
 impl Access {
-    fn status(self) -> &'static str {
+    fn status(self) -> BreakoutStatus {
         match self {
-            Self::Fallback => "fallback",
-            Self::Lengthwise => "lengthwise",
-            Self::Peripheral => "peripheral",
-            Self::Dogbone => "dogbone",
+            Self::Fallback => BreakoutStatus::Fallback,
+            Self::Lengthwise => BreakoutStatus::Lengthwise,
+            Self::Peripheral => BreakoutStatus::Peripheral,
+            Self::Dogbone => BreakoutStatus::Dogbone,
         }
     }
 }
@@ -732,7 +734,7 @@ fn long_exits(
                     points.dedup();
                     let smooth = points
                         .windows(3)
-                        .all(|p| step_cost(heading(p[0], p[1]), heading(p[1], p[2])).is_some());
+                        .all(|p| can_follow(heading(p[0], p[1]), heading(p[1], p[2])));
                     let on_grid = points.iter().all(|&point| request.on_grid(point));
                     if grid.edges[node] != 0
                         && smooth
@@ -916,7 +918,7 @@ pub fn anchors(
                         || !legal_corner_departure(&corner_directions, &points)
                         || !points
                             .windows(3)
-                            .all(|p| step_cost(heading(p[0], p[1]), heading(p[1], p[2])).is_some())
+                            .all(|p| can_follow(heading(p[0], p[1]), heading(p[1], p[2])))
                         || !points.windows(2).all(|p| {
                             is_segment(p[0], p[1]) && geometry.track_clear(net, layer, p[0], p[1])
                         })
@@ -934,7 +936,7 @@ pub fn anchors(
                             (dx.hypot(dy) * 1000.0 / grid.lead_pitch as f64).ceil() as u32
                         })
                         .sum::<u32>()
-                        + if terminal.via_only { VIA_COST } else { 0 }
+                        + if terminal.via_only { grid.via_price } else { 0 }
                         // A penalty is a detour in steps of the fine grid.
                         + (i64::from(penalty) * request.grid_nm / grid.lead_pitch) as u32;
                     let heading = if points.len() == 1 {

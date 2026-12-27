@@ -2,7 +2,7 @@
 
 The API documentation describes every field. This file has the rules between them.
 
-- **AR-REQ-1** A request outside a limit below is refused as a whole with `Error::Invalid`.
+- **AR-REQ-1** A request outside a limit below is refused as a whole with `Error::Invalid`. `Request::validate` says the same without routing.
 - **AR-REQ-2** `layers` has all copper layers, top first. `routing_layers` is the part of it that new
   tracks may use. A via goes through all of `layers`.
 - **AR-REQ-3** The terminals of a group are already connected. A net with *n* groups needs *n* − 1
@@ -17,7 +17,10 @@ The API documentation describes every field. This file has the rules between the
   the terminal itself, and only when that is on the grid.
 - **AR-REQ-7** `reusable` drills join all layers and need no new via to change layer there.
 - **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
-- **AR-REQ-9** The message of a refusal names the obstacle, hole, pad, net or length group that is wrong.
+- **AR-REQ-11** `costs` names layers of the board only. What it leaves out has its [usual price](ROUTING.md#search).
+- **AR-REQ-12** The items of `movement` need no `fingerprint`, and the scope no `version`. A `fingerprint` comes back as it was.
+- **AR-REQ-9** A refusal has the field of the request that is wrong, under its name in JSON, and for a list the index of the
+  entry. Its message names the obstacle, hole, pad, net, length group or item to move, and the value.
 
 | What | Limit |
 | --- | --- |
@@ -34,6 +37,7 @@ The API documentation describes every field. This file has the rules between the
 | Differential pairs | 256 |
 | Length groups and `length_offset_nm` | 4,096 and 2 m |
 | `refill_risks` | 64, with 64 nets each |
+| Cost of a via, of a turn, and of a step on a layer | 1,000,000, 100,000 and 16,000 |
 | `max_ripups` | 64 |
 | Items that may move, and their travel | 512 and 5 mm |
 | Ids | 128 bytes |

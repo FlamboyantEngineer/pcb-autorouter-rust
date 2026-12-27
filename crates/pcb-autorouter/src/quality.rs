@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use crate::clock::Instant;
-
 use crate::geometry::{
     Bounds, Geometry, covers, crosses_boundary, distance_squared, inside, track_segment_legal,
 };
-use crate::octilinear::{is_segment, step_cost};
-use crate::protocol::{Net, Pass, Point, QualityMetrics, QualityRoute, Request, Track, Via};
+use crate::octilinear::{can_follow, is_segment};
+use crate::protocol::{
+    CornerGuard, Drill, Net, Obstacle, Pass, Point, QualityMetrics, QualityRoute, Request, Track,
+    Via,
+};
+use crate::router::Stop;
 use crate::search::{heading, lead_ins};
 
 const MAX_TRACKS: usize = 512;
@@ -63,15 +65,41 @@ impl<'a> Copper<'a> {
     }
 }
 
+/// A net with what it has on the board.
+struct Native<'a> {
+    request: &'a Request,
+    net: &'a Net,
+    obstacles: Vec<&'a Obstacle>,
+    drills: Vec<&'a Drill>,
+    guards: Vec<&'a CornerGuard>,
+}
+
+impl<'a> Native<'a> {
+    fn new(request: &'a Request, net: &'a Net) -> Self {
+        let (obstacles, drills) = (request.obstacles.iter(), request.drills.iter());
+        let guards = request.corner_guards.iter();
+        Self {
+            request,
+            net,
+            obstacles: obstacles.filter(|item| item.net == net.name).collect(),
+            drills: drills.filter(|drill| drill.net == net.name).collect(),
+            guards: guards.filter(|guard| guard.net == net.name).collect(),
+        }
+    }
+}
+
+/// Looks for simpler copper of a net. `probes` is how many ideas the job may still check. It counts them, so that the
+/// result does not depend on how fast the machine is.
 pub fn simplify(
     request: &Request,
     net: &Net,
     geometry: &Geometry<'_>,
     tracks: &[Track],
     vias: &[Via],
-    deadline: Instant,
+    stop: &Stop,
+    probes: &mut usize,
 ) -> Option<QualityRoute> {
-    if Instant::now() >= deadline
+    if stop.ended()
         || tracks.is_empty()
         || tracks.len() > MAX_TRACKS
         || vias.len() > MAX_TRACKS
@@ -80,25 +108,27 @@ pub fn simplify(
     {
         return None;
     }
+    let native = Native::new(request, net);
     let mut tracks = tracks.to_vec();
     let mut vias = vias.to_vec();
     let mut changed = false;
-    let mut budget = MAX_PROBES;
+    let mut budget = MAX_PROBES.min(*probes);
+    *probes -= budget;
     for _ in 0..MAX_EDITS {
-        if budget == 0 || Instant::now() >= deadline {
+        if budget == 0 || stop.ended() {
             break;
         }
         let copper = Copper::new(&tracks, &vias);
         let candidates = (0..tracks.len())
             .flat_map(|index| via_bypasses(&copper, index))
             .chain((0..tracks.len()).flat_map(|index| smooth_bends(&copper, index)));
-        let Some(edit) = pad_tail_prune(request, net, &copper, deadline).or_else(|| {
+        let Some(edit) = pad_tail_prune(&native, &copper, stop).or_else(|| {
             candidates
                 .take(budget)
-                .take_while(|_| Instant::now() < deadline)
+                .take_while(|_| !stop.ended())
                 .find(|edit| {
                     budget -= 1;
-                    legal(request, net, geometry, &copper, edit) && Instant::now() < deadline
+                    legal(&native, geometry, &copper, edit)
                 })
         }) else {
             break;
@@ -116,6 +146,7 @@ pub fn simplify(
             .collect();
         changed = true;
     }
+    *probes += budget;
     changed.then(|| QualityRoute {
         net: net.name.clone(),
         tracks,
@@ -123,25 +154,21 @@ pub fn simplify(
     })
 }
 
-fn pad_tail_prune(
-    request: &Request,
-    net: &Net,
-    copper: &Copper<'_>,
-    deadline: Instant,
-) -> Option<Edit> {
+fn pad_tail_prune(native: &Native<'_>, copper: &Copper<'_>, stop: &Stop) -> Option<Edit> {
+    let Native { request, net, .. } = *native;
     if net.pass != Pass::Other {
         return None;
     }
     for (index, track) in copper.tracks.iter().enumerate() {
         for leaf in [track.start, track.end] {
-            if Instant::now() >= deadline {
+            if stop.ended() {
                 return None;
             }
             if copper.ends[&(track.layer.as_str(), leaf)].len() != 1 || !request.on_grid(leaf) {
                 continue;
             }
-            for obstacle in &request.obstacles {
-                if obstacle.layer != track.layer || obstacle.net != net.name {
+            for obstacle in &native.obstacles {
+                if obstacle.layer != track.layer {
                     continue;
                 }
                 let Some((pad_id, polygon)) =
@@ -155,10 +182,7 @@ fn pad_tail_prune(
                 let mut tail = vec![index];
                 let mut root = other_end(track, leaf);
                 let mut best = None;
-                while request.on_grid(root)
-                    && covers(&obstacle.polygon, root)
-                    && Instant::now() < deadline
-                {
+                while request.on_grid(root) && covers(&obstacle.polygon, root) {
                     let Some(keep) = next_track(copper, track, &tail, root) else {
                         break;
                     };
@@ -175,14 +199,14 @@ fn pad_tail_prune(
                             retained.start,
                             retained.end,
                         )
-                        && !tail_has_other_attachment(request, net, copper, &tail, keep, pad_id)
+                        && !tail_has_other_attachment(native, copper, &tail, keep, pad_id)
                     {
                         best = Some(tail.clone());
                     }
                     tail.push(keep);
                     root = other_end(retained, root);
                 }
-                if let Some(remove_tracks) = best.filter(|_| Instant::now() < deadline) {
+                if let Some(remove_tracks) = best {
                     return Some(Edit {
                         remove_tracks,
                         remove_vias: Vec::new(),
@@ -196,8 +220,7 @@ fn pad_tail_prune(
 }
 
 fn tail_has_other_attachment(
-    request: &Request,
-    net: &Net,
+    native: &Native<'_>,
     copper: &Copper<'_>,
     tail: &[usize],
     retained: usize,
@@ -206,8 +229,7 @@ fn tail_has_other_attachment(
     tail.iter().any(|&removed| {
         let track = &copper.tracks[removed];
         touches_other_native(
-            request,
-            net,
+            native,
             Some(&track.layer),
             track.start,
             track.end,
@@ -400,23 +422,21 @@ fn shared_endpoint(a: &Track, b: &Track) -> Option<Point> {
 }
 
 fn valid_join(at: Point, a: &Track, b: &Track) -> bool {
-    step_cost(heading(other_end(a, at), at), heading(at, other_end(b, at))).is_some()
+    can_follow(heading(other_end(a, at), at), heading(at, other_end(b, at)))
 }
 
 fn touches_native(
-    request: &Request,
-    net: &Net,
+    native: &Native<'_>,
     layer: Option<&str>,
     a: Point,
     b: Point,
     diameter: i64,
 ) -> bool {
-    touches_other_native(request, net, layer, a, b, diameter, None)
+    touches_other_native(native, layer, a, b, diameter, None)
 }
 
 fn touches_other_native(
-    request: &Request,
-    net: &Net,
+    native: &Native<'_>,
     layer: Option<&str>,
     a: Point,
     b: Point,
@@ -425,13 +445,12 @@ fn touches_other_native(
 ) -> bool {
     let radius = (diameter + 1) / 2;
     let relevant = |item_layer: &str| layer.is_none_or(|layer| layer == item_layer);
-    net.groups.iter().flatten().any(|port| {
+    native.net.groups.iter().flatten().any(|port| {
         (port.via_only || pad.is_none() || port.pad_id.as_deref() != pad)
             && (port.via_only || port.layers.iter().any(|layer| relevant(layer)))
             && distance_squared(a, b, port.position(), port.position()) <= (radius as f64).powi(2)
-    }) || request.obstacles.iter().any(|obstacle| {
-        obstacle.net == net.name
-            && relevant(&obstacle.layer)
+    }) || native.obstacles.iter().any(|obstacle| {
+        relevant(&obstacle.layer)
             && (pad.is_none() || obstacle.pad_id.as_deref() != pad)
             && (inside(a, &obstacle.polygon)
                 || inside(b, &obstacle.polygon)
@@ -445,30 +464,34 @@ fn touches_other_native(
                     distance_squared(a, b, track.start, track.end)
                         <= ((diameter + track.width_nm) as f64 / 2.0).powi(2)
                 }))
-    }) || request.drills.iter().any(|drill| {
-        drill.net == net.name
-            && distance_squared(a, b, drill.at, drill.at)
-                <= ((diameter + drill.diameter_nm) as f64 / 2.0).powi(2)
-    }) || request.corner_guards.iter().any(|guard| {
-        guard.net == net.name
-            && relevant(&guard.layer)
+    }) || native.drills.iter().any(|drill| {
+        distance_squared(a, b, drill.at, drill.at)
+            <= ((diameter + drill.diameter_nm) as f64 / 2.0).powi(2)
+    }) || native.guards.iter().any(|guard| {
+        relevant(&guard.layer)
             && distance_squared(a, b, guard.at, guard.at) <= (radius as f64).powi(2)
     })
 }
 
-fn legal(
-    request: &Request,
-    net: &Net,
-    geometry: &Geometry<'_>,
-    copper: &Copper<'_>,
-    edit: &Edit,
-) -> bool {
+fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit: &Edit) -> bool {
+    let Native { request, net, .. } = *native;
     let length_before: f64 = edit
         .remove_tracks
         .iter()
         .map(|&index| track_length(&copper.tracks[index]))
         .sum();
     let length_after: f64 = edit.tracks.iter().map(track_length).sum();
+    // The price of the layers. Without prices all are 0.
+    let layers = &request.costs.layers;
+    let price = |track: &Track| {
+        track_length(track) * layers.get(&track.layer).map_or(0.0, |&price| price.into())
+    };
+    let price_before: f64 = (edit.remove_tracks.iter())
+        .map(|&index| price(&copper.tracks[index]))
+        .sum();
+    if edit.tracks.iter().map(price).sum::<f64>() > price_before + LENGTH_TOLERANCE_NM {
+        return false;
+    }
     let shorter = length_after < length_before - LENGTH_TOLERANCE_NM;
     if length_after > length_before + LENGTH_TOLERANCE_NM
         || edit.tracks.len() > edit.remove_tracks.len()
@@ -486,8 +509,7 @@ fn legal(
         .chain(&edit.tracks)
         .any(|track| {
             touches_native(
-                request,
-                net,
+                native,
                 Some(&track.layer),
                 track.start,
                 track.end,
@@ -499,7 +521,7 @@ fn legal(
     }
     for &index in &edit.remove_vias {
         let via = &copper.vias[index];
-        if touches_native(request, net, None, via.at, via.at, via.diameter_nm)
+        if touches_native(native, None, via.at, via.at, via.diameter_nm)
             || copper.tracks.iter().any(|track| {
                 disk_contact(track, via.at, via.diameter_nm)
                     && via.at != track.start
@@ -641,7 +663,6 @@ fn legal(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::time::Duration;
 
     fn simplify(
         request: &Request,
@@ -656,7 +677,8 @@ mod tests {
             geometry,
             tracks,
             vias,
-            Instant::now() + Duration::from_secs(5),
+            &Stop::default(),
+            &mut 1000,
         )
     }
 
@@ -915,10 +937,9 @@ mod tests {
         });
         assert!(
             pad_tail_prune(
-                &board,
-                &board.nets[0],
+                &Native::new(&board, &board.nets[0]),
                 &Copper::new(&tracks, &[]),
-                Instant::now() + Duration::from_secs(1)
+                &Stop::default()
             )
             .is_none()
         );
@@ -938,10 +959,9 @@ mod tests {
         );
         assert!(
             pad_tail_prune(
-                &board,
-                &board.nets[0],
+                &Native::new(&board, &board.nets[0]),
                 &Copper::new(&tracks, &[]),
-                Instant::now() + Duration::from_secs(1)
+                &Stop::default()
             )
             .is_none()
         );

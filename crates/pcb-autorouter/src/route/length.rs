@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::SQRT_2;
 
-use super::{Copper, Geometry, Net, Point, Request, Track, add_accepted};
+use super::{Copper, Geometry, Net, Point, Prepared, Request, Track, add_accepted};
 use crate::geometry::{covers, distance_squared, edges};
-use crate::protocol::{LengthMatchResult, LengthTuning, Terminal};
+use crate::protocol::{LengthFailure, LengthMatchResult, LengthStatus, LengthTuning, Terminal};
 
 /// Tracks of a net where a bump is tried, the longest first.
 const MAX_TRACKS: usize = 32;
@@ -20,11 +20,12 @@ const TOLERANCE_NM: f64 = 1e-3;
 /// Makes the nets of each group as long as they have to be. The nets of a group that cannot meet its
 /// limits, and of the pairs in it, lose their copper; `unresolved` says why.
 pub(super) fn match_lengths(
-    request: &Request,
+    board: &Prepared<'_>,
     pairs: &[[usize; 2]],
     routes: &mut [Option<Copper>],
     unresolved: &mut [Option<String>],
 ) -> (Vec<LengthMatchResult>, Vec<LengthTuning>) {
+    let request = board.request;
     let groups: Vec<Vec<usize>> = request
         .length_matches
         .iter()
@@ -90,7 +91,7 @@ pub(super) fn match_lengths(
                 let first = changed.iter().find(|(other, ..)| *other == net);
                 let first = first.map(|(_, copper, _)| copper).or(routes[net].as_ref());
                 let first = first.expect("a measured route").clone();
-                let Some(tracks) = lengthen(request, routes, net, &first, limits) else {
+                let Some(tracks) = lengthen(board, routes, net, &first, limits) else {
                     break;
                 };
                 if changed.iter().all(|(other, ..)| *other != net) {
@@ -132,15 +133,15 @@ pub(super) fn match_lengths(
             .collect();
         let complete: Option<Vec<f64>> = lengths.iter().copied().collect();
         let reason = match &complete {
-            None => Some("not_one_path"),
+            None => Some(LengthFailure::NotOnePath),
             Some(lengths) => failure(rule, lengths),
         };
         results.push(LengthMatchResult {
             nets: rule.nets.clone(),
             status: if reason.is_some() {
-                "unresolved"
+                LengthStatus::Unresolved
             } else {
-                "matched"
+                LengthStatus::Matched
             },
             reason,
             skew_nm: complete
@@ -184,8 +185,8 @@ pub(super) fn match_lengths(
     }
     for (members, result) in groups.iter().zip(&mut results) {
         if result.reason.is_none() && members.iter().any(|net| out.contains(net)) {
-            result.status = "unresolved";
-            result.reason = Some("related_net_failed");
+            result.status = LengthStatus::Unresolved;
+            result.reason = Some(LengthFailure::RelatedNetFailed);
         }
     }
     tuned.retain(|change| !out.iter().any(|&net| request.nets[net].name == change.net));
@@ -201,16 +202,16 @@ fn spread(lengths: &[f64]) -> f64 {
     high - low
 }
 
-fn failure(rule: &crate::protocol::LengthMatch, lengths: &[f64]) -> Option<&'static str> {
+fn failure(rule: &crate::protocol::LengthMatch, lengths: &[f64]) -> Option<LengthFailure> {
     let past = |length: f64, limit: Option<i64>, sign: f64| {
         limit.is_some_and(|limit| sign * (length - limit as f64) > TOLERANCE_NM)
     };
     if lengths.iter().any(|&n| past(n, rule.max_length_nm, 1.0)) {
-        Some("too_long")
+        Some(LengthFailure::TooLong)
     } else if lengths.iter().any(|&n| past(n, rule.min_length_nm, -1.0)) {
-        Some("too_short")
+        Some(LengthFailure::TooShort)
     } else if past(spread(lengths), rule.max_skew_nm, 1.0) {
-        Some("too_different")
+        Some(LengthFailure::TooDifferent)
     } else {
         None
     }
@@ -286,17 +287,18 @@ fn path_length(request: &Request, net: &Net, copper: &Copper) -> Option<f64> {
 
 /// The tracks of a net with bumps, so that its length is within the limits.
 fn lengthen(
-    request: &Request,
+    board: &Prepared<'_>,
     routes: &[Option<Copper>],
     index: usize,
     copper: &Copper,
     limits: [f64; 2],
 ) -> Option<Vec<Track>> {
+    let request = board.request;
     let net = &request.nets[index];
     let fixed = path_length(request, net, copper)? - copper.tracks.iter().map(length).sum::<f64>()
         + net.length_offset_nm as f64;
     let [lower, upper] = limits.map(|limit| limit - fixed);
-    let mut geometry = Geometry::new(request);
+    let mut geometry = board.geometry();
     let others = routes
         .iter()
         .enumerate()

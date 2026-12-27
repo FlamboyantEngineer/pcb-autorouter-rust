@@ -1,19 +1,20 @@
 //! Which nets a call routes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ecad_model::board::{Board, NetId};
+use ecad_model::board::{Board, Net, NetId};
 use ecad_model::length::{infer_diff_pairs, is_power_net};
+use ecad_model::nets::is_ground;
 use serde::{Deserialize, Serialize};
 
-use super::packages::is_ground;
+use super::{BoardOptions, NetRule};
 
 /// What a net is for, by its name and its class.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetKind {
-    /// `GND`, `AGND`, `DGND`, `PGND`, `VSS` or `0V`.
+    /// `GND`, `AGND`, `GND1`, `VSSA`, `EARTH` and the like, see [`is_ground`].
     Ground,
     /// Any other rail, such as `+3V3` or `VBUS`.
     Supply,
@@ -26,7 +27,7 @@ pub enum NetKind {
 }
 
 impl NetKind {
-    /// The kind of every net of a board, by net id.
+    /// The kind of every net of a board by its name, by net id. See [`BoardOptions::net_kinds`].
     pub fn all(board: &Board) -> Vec<Self> {
         let pairs = if board.diff_pairs.is_empty() {
             infer_diff_pairs(board)
@@ -44,7 +45,9 @@ impl NetKind {
             .map(|(id, net)| {
                 if is_ground(&net.name) {
                     Self::Ground
-                } else if is_power_net(&net.name, net.class.as_deref()) {
+                } else if is_power_net(&net.name, None)
+                    || (net.all_classes()).any(|class| is_power_net("", Some(class)))
+                {
                     Self::Supply
                 } else if paired.contains(&id) {
                     Self::Pair
@@ -123,7 +126,8 @@ impl NetSelect {
         Self::Every(vec![self, Self::Not(Box::new(others))])
     }
 
-    /// The nets of a board that it has, in the order of the board.
+    /// The nets of a board that it has, in the order of the board. What they are for comes from their names; see
+    /// [`BoardOptions::chosen`].
     pub fn nets(&self, board: &Board) -> Vec<NetId> {
         let kinds = NetKind::all(board);
         self.find(board, &kinds).into_iter().collect()
@@ -146,12 +150,13 @@ impl NetSelect {
         // None of these three looks at the kinds.
         if self.find(board, &[]).is_empty() {
             let name = name.clone();
-            return vec![Unmatched { what, name }];
+            let within = UnmatchedIn::Nets;
+            return vec![Unmatched { what, within, name }];
         }
         Vec::new()
     }
 
-    fn find(&self, board: &Board, kinds: &[NetKind]) -> BTreeSet<NetId> {
+    pub(super) fn find(&self, board: &Board, kinds: &[NetKind]) -> BTreeSet<NetId> {
         let all = 0..board.nets.len();
         match self {
             Self::All => all.collect(),
@@ -162,17 +167,14 @@ impl NetSelect {
                 .collect(),
             Self::Name(pattern) => all
                 .filter(|&net| {
-                    let name = &board.nets[net].name;
-                    matches(pattern, name)
-                        || name
-                            .rsplit_once('/')
-                            .is_some_and(|(_, last)| matches(pattern, last))
+                    let names = names(&board.nets[net].name);
+                    names.iter().any(|name| matches(pattern, name))
                 })
                 .collect(),
             Self::Class(pattern) => all
                 .filter(|&net| {
-                    let class = board.nets[net].class.as_deref();
-                    class.is_some_and(|class| matches(pattern, class))
+                    let mut classes = board.nets[net].all_classes();
+                    classes.any(|class| matches(pattern, class))
                 })
                 .collect(),
             Self::Kind(kind) => all.filter(|&net| kinds[net] == *kind).collect(),
@@ -208,7 +210,8 @@ impl NetSelect {
 }
 
 /// What a pattern of a [`NetSelect`] is compared with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnmatchedKind {
     /// Names of nets, by [`NetSelect::Name`].
     Name,
@@ -218,11 +221,34 @@ pub enum UnmatchedKind {
     Component,
 }
 
-/// A pattern of a [`NetSelect`] that no net of the board fits. Its text says so: `no net is called DDR_X*`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The field of [`BoardOptions`] that a name is in.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UnmatchedIn {
+    /// [`BoardOptions::nets`], or any other [`NetSelect`].
+    Nets,
+    /// [`BoardOptions::movable`].
+    Movable,
+    /// [`BoardOptions::net_rules`].
+    NetRules,
+    /// [`BoardOptions::class_rules`]. The design rules of a board can have classes without nets.
+    ClassRules,
+    /// [`BoardOptions::class_gaps`].
+    ClassGaps,
+    /// [`BoardOptions::class_order`].
+    ClassOrder,
+    /// [`BoardOptions::impedance`].
+    Impedance,
+}
+
+/// A name or pattern in the options that no net of the board fits. Its text says so: `no net is called DDR_X*`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Unmatched {
     /// What the pattern is for.
     pub what: UnmatchedKind,
+    /// Where it is.
+    pub within: UnmatchedIn,
     /// The pattern.
     pub name: String,
 }
@@ -238,6 +264,73 @@ impl fmt::Display for Unmatched {
     }
 }
 
+impl BoardOptions {
+    /// The kind of every net of a board, by net id: that of [`kinds`](Self::kinds), else what its name says.
+    pub fn net_kinds(&self, board: &Board) -> Vec<NetKind> {
+        let mut kinds = NetKind::all(board);
+        for (&net, &kind) in &self.kinds {
+            if let Some(own) = kinds.get_mut(net) {
+                *own = kind;
+            }
+        }
+        kinds
+    }
+
+    /// The nets of a board that [`nets`](Self::nets) has, in the order of the board.
+    pub fn chosen(&self, board: &Board) -> Vec<NetId> {
+        let kinds = self.net_kinds(board);
+        self.nets.find(board, &kinds).into_iter().collect()
+    }
+
+    /// The names, classes and parts in these options that no net of the board has: typing errors, most likely. With a
+    /// [`connection`](Self::connection), those in `nets` do not count.
+    pub fn unmatched(&self, board: &Board) -> Vec<Unmatched> {
+        let nets = self.connection.is_none().then_some(&self.nets);
+        let movable = self.movable.as_ref().map(|movable| &movable.nets);
+        let net = |name: &String| NetSelect::Name(name.clone());
+        let class = |name: &String| NetSelect::Class(name.clone());
+        let choices = nets
+            .map(|choice| (UnmatchedIn::Nets, choice.clone()))
+            .into_iter()
+            .chain(movable.map(|choice| (UnmatchedIn::Movable, choice.clone())))
+            .chain((self.net_rules.keys()).map(|name| (UnmatchedIn::NetRules, net(name))))
+            .chain((self.class_rules.keys()).map(|name| (UnmatchedIn::ClassRules, class(name))))
+            .chain((self.class_gaps.keys()).map(|name| (UnmatchedIn::ClassGaps, class(name))))
+            .chain((self.class_order.iter()).map(|name| (UnmatchedIn::ClassOrder, class(name))))
+            .chain((self.impedance.keys()).map(|name| (UnmatchedIn::Impedance, net(name))));
+        let found = choices.map(|(within, choice)| {
+            let found = choice.unmatched(board).into_iter();
+            found.map(move |other| Unmatched { within, ..other })
+        });
+        found.flatten().collect()
+    }
+
+    /// The sizes of a net: its own, else those of the first of its classes that has some.
+    pub(super) fn sizes(&self, net: &Net) -> NetRule {
+        let of_class = || (net.all_classes()).find_map(|class| find(&self.class_rules, &[class]));
+        *find(&self.net_rules, &names(&net.name))
+            .or_else(of_class)
+            .unwrap_or(&self.rules)
+    }
+}
+
+/// The whole name of a net, and the part of it after the last `/`.
+pub(super) fn names(net: &str) -> [&str; 2] {
+    [net, net.rsplit('/').next().unwrap_or(net)]
+}
+
+/// The entry for the first of these names that has one, else that of the longest pattern that fits one.
+pub(super) fn find<'a, T>(entries: &'a BTreeMap<String, T>, names: &[&str]) -> Option<&'a T> {
+    let own = names.iter().find_map(|name| entries.get(*name));
+    own.or_else(|| {
+        let fits = |pattern: &String| names.iter().any(|name| matches(pattern, name));
+        let fitting = entries.iter().filter(|(pattern, _)| fits(pattern));
+        let letters = |pattern: &String| pattern.chars().filter(|c| !"*?".contains(*c)).count();
+        let longest = fitting.max_by_key(|(pattern, _)| letters(pattern));
+        longest.map(|(_, entry)| entry)
+    })
+}
+
 impl From<Vec<NetId>> for NetSelect {
     fn from(nets: Vec<NetId>) -> Self {
         Self::Nets(nets)
@@ -249,28 +342,27 @@ pub(super) fn is_fast(board: &Board, net: NetId) -> bool {
     let net = &board.nets[net];
     let name = net.name.rsplit('/').next().unwrap_or_default();
     let clock = name.to_ascii_uppercase();
-    let class = net
-        .class
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let mut classes = net.all_classes().map(str::to_ascii_lowercase);
     clock
-        .split('_')
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
         .any(|word| matches!(word, "CLK" | "SCLK" | "SCK" | "MCLK"))
-        || [
-            "fast",
-            "highspeed",
-            "high speed",
-            "high_speed",
-            "high-speed",
-            "clock",
-        ]
-        .iter()
-        .any(|word| class.contains(word))
+        || classes.any(|class| {
+            [
+                "fast",
+                "highspeed",
+                "high speed",
+                "high_speed",
+                "high-speed",
+                "clock",
+            ]
+            .iter()
+            .any(|word| class.contains(word))
+        })
 }
 
 /// Whether a text fits a pattern with `*` and `?`.
-fn matches(pattern: &str, text: &str) -> bool {
+pub(super) fn matches(pattern: &str, text: &str) -> bool {
     let (pattern, text): (Vec<char>, Vec<char>) =
         (pattern.chars().collect(), text.chars().collect());
     let (mut at, mut from) = (0, 0);

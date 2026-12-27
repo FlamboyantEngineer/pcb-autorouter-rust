@@ -3,7 +3,7 @@ use serde_json::json;
 use super::Gpu;
 use crate::geometry::{Bounds, Geometry};
 use crate::grid::Grid;
-use crate::octilinear::{DIRECTIONS, NO_HEADING, VIA_COST, step_cost};
+use crate::octilinear::{DIRECTIONS, NO_HEADING, TURN_COST, VIA_COST, step_cost};
 use crate::protocol::Request;
 use crate::search::{Anchor, Path, Search};
 
@@ -33,7 +33,7 @@ fn path_cost(grid: &Grid, path: &Path) -> u32 {
                 .iter()
                 .position(|&delta| delta == vector)
                 .unwrap();
-            cost += step_cost(previous, direction).unwrap();
+            cost += step_cost(previous, direction, TURN_COST).unwrap();
             previous = direction;
         } else {
             assert_eq!((x1, y1), (x2, y2));
