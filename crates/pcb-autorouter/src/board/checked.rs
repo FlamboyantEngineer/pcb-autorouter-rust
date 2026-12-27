@@ -7,7 +7,7 @@ use ecad_model::board::{Board, NetId, Track, Via};
 use super::islands::islands;
 use super::movable;
 use super::shapes::{self, Region};
-use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
+use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, Unmatched, fill_pours};
 use crate::error::Error;
 use crate::geometry::distance_squared;
 use crate::protocol::{Point, RefillRisk, Reply};
@@ -45,6 +45,8 @@ pub struct Routed {
     pub withheld: Vec<NetId>,
     /// Nets that are laid together or not at all: pairs, and groups with matched lengths.
     pub bonds: Vec<BTreeSet<NetId>>,
+    /// Names in the options that no net of the board has, see [`BoardOptions::unmatched`].
+    pub unmatched: Vec<Unmatched>,
 }
 
 /// Routes the chosen nets, fills the pours again, and makes sure that no pads are parted that were connected
@@ -195,6 +197,7 @@ pub fn route_board_with(
         mended: mended.into_iter().collect(),
         withheld: withheld.into_iter().collect(),
         bonds: std::mem::take(&mut work.bonds),
+        unmatched: options.unmatched(&state.board),
     };
     *board = state.board;
     Ok(routed)

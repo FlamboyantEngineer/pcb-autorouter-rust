@@ -39,7 +39,7 @@ use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
-pub use select::{NetKind, NetSelect, Unmatched, UnmatchedKind};
+pub use select::{NetKind, NetSelect, Unmatched, UnmatchedIn, UnmatchedKind};
 use shapes::{Region, point};
 
 const MAX_GROUPS: usize = 1024;
@@ -77,7 +77,10 @@ pub struct BoardOptions {
     /// Sizes for nets without their own. The board model has none, so they come from you or from the
     /// [`Rules`](ecad_model::rules::Rules) of a reader.
     pub rules: NetRule,
-    /// Sizes for net classes, by [`Net::class`](ecad_model::board::Net::class).
+    /// Sizes for net classes, by name. The first of [`Net::all_classes`](ecad_model::board::Net::all_classes) that has
+    /// some counts. The names of nets and classes here and below can have `*` and `?` as in [`NetSelect::Name`], and
+    /// a net can be named by the part after the last `/`: the whole name counts first, then that part, then the
+    /// pattern with the most letters. [`unmatched`](Self::unmatched) has the names that no net has.
     pub class_rules: BTreeMap<String, NetRule>,
     /// Sizes for nets, by name. They win over those of the class.
     pub net_rules: BTreeMap<String, NetRule>,
@@ -212,6 +215,8 @@ pub struct Plan {
     pub request: Request,
     /// Nets that stay as they are.
     pub skipped: Vec<Skipped>,
+    /// Names in the options that no net of the board has, see [`BoardOptions::unmatched`].
+    pub unmatched: Vec<Unmatched>,
 }
 
 impl Plan {
@@ -294,6 +299,8 @@ struct Planner<'a> {
     request: Request,
     /// Net names that belong to one net only. Copper of other nets keeps everything away.
     names: Vec<Option<&'a str>>,
+    /// The sizes of each net.
+    sizes: Vec<NetRule>,
     /// Copper with a net.
     pieces: Vec<Piece>,
     claims: Vec<Claim>,
@@ -361,6 +368,7 @@ impl<'a> Planner<'a> {
             layers,
             request,
             names,
+            sizes: board.nets.iter().map(|net| options.sizes(net)).collect(),
             pieces: Vec::new(),
             claims: Vec::new(),
             skipped: BTreeMap::new(),
@@ -424,7 +432,8 @@ impl<'a> Planner<'a> {
         if polygon.len() < 3 || shapes::double_area(&polygon) == 0 {
             return None;
         }
-        let clearance_nm = net.map_or(0, |net| self.rules(net).clearance);
+        // A number that no request can hold is no reason to refuse the board.
+        let clearance_nm = net.map_or(0, |net| self.rules(net).clearance.clamp(0, MAX_TRACK));
         let net = self.name(net).to_owned();
         self.request.obstacles.push(Obstacle {
             clearance_nm,
@@ -836,16 +845,7 @@ impl<'a> Planner<'a> {
 
     /// The sizes of a net. One that the board does not have gets those of the board.
     fn rules(&self, net: NetId) -> NetRule {
-        let Some(net) = self.board.nets.get(net) else {
-            return self.options.rules;
-        };
-        let class = net.class.as_ref();
-        *self
-            .options
-            .net_rules
-            .get(&net.name)
-            .or_else(|| self.options.class_rules.get(class?))
-            .unwrap_or(&self.options.rules)
+        *self.sizes.get(net).unwrap_or(&self.options.rules)
     }
 
     fn plan(mut self) -> Result<Plan, Error> {
@@ -897,6 +897,7 @@ impl<'a> Planner<'a> {
             .nets
             .retain(|net| !out.contains(net.name.as_str()));
         Ok(Plan {
+            unmatched: self.options.unmatched(self.board),
             request: self.request,
             skipped: self
                 .skipped
@@ -1000,13 +1001,19 @@ impl<'a> Planner<'a> {
                     .insert(id, "The net has too many pads for one job".to_owned());
                 continue;
             }
-            let rules = self.rules(id);
-            let class = net.class.as_deref();
-            let order = self
-                .options
-                .class_order
-                .iter()
-                .position(|name| Some(name.as_str()) == class)
+            let mut rules = self.rules(id);
+            if self.layers.len() == 1 {
+                // There are no vias, and so nothing that their sizes can say.
+                rules.via_diameter = NetRule::default().via_diameter;
+                rules.via_drill = NetRule::default().via_drill;
+            }
+            if let Some(problem) = impossible(&rules) {
+                self.skipped.insert(id, problem);
+                continue;
+            }
+            let mut order = self.options.class_order.iter();
+            let order = order
+                .position(|class| net.all_classes().any(|own| select::matches(class, own)))
                 .unwrap_or(self.options.class_order.len());
             self.request.netclass_order.insert(net.name.clone(), order);
             let pass = self.pass(id);
@@ -1364,6 +1371,24 @@ fn regions<P: AsRef<[Point]>>(
         .into_iter()
         .filter_map(|(layer, ring)| Some((layer, Region::ring(ring.as_ref())?)))
         .collect()
+}
+
+/// Why no copper can have these sizes.
+fn impossible(rules: &NetRule) -> Option<String> {
+    let size = |n: i64| (1..=MAX_TRACK).contains(&n);
+    let problem = if !size(rules.track_width) {
+        format!("a track width of {} nm", rules.track_width)
+    } else if !(0..=MAX_TRACK).contains(&rules.clearance) {
+        format!("a clearance of {} nm", rules.clearance)
+    } else if !size(rules.via_diameter) || !(1..rules.via_diameter).contains(&rules.via_drill) {
+        format!(
+            "a via of {} nm with a hole of {} nm",
+            rules.via_diameter, rules.via_drill
+        )
+    } else {
+        return None;
+    };
+    Some(format!("Its sizes are not possible: {problem}"))
 }
 
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {

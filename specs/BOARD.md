@@ -70,6 +70,13 @@ The module `board` (feature `board`, on by default) makes a request from a board
   sequence of its own: the caller makes one call after the other, each on the board that the last one left.
 - **AR-BRD-36** `NetSelect::unmatched` names each name, class and part of a choice that no net has, also in what the choice
   leaves out.
+- **AR-BRD-42** The names in `net_rules`, `class_rules`, `class_order` and `impedance` fit as in AR-BRD-15. For sizes and
+  impedances the whole name of a net counts first, then its part after the last `/`, then the pattern with the most
+  letters. A net in several classes has the sizes of the first that has some. `BoardOptions::unmatched` names what no
+  net has in any of these options, and `Plan::unmatched` and `Routed::unmatched` repeat it.
+- **AR-BRD-43** A net whose sizes no copper can have stays open with that as the reason, and the others are routed: a width or
+  a via of 0 or more than 20 mm, a clearance below 0 or above 20 mm, or a hole that is not smaller than its via. With
+  one copper layer the sizes of vias do not count. Copper of a net with such a clearance keeps the nearest that is possible.
 - **AR-BRD-37** A `NetSelect` and a `NetKind` can be read from JSON and written, with the names of the kinds in lower case.
 - **AR-BRD-38** `BoardOptions::set_width` gives all nets one track width, also those with sizes of their class or their own.
 - **AR-BRD-16** With `fast_beside_ground`, the nets of the fast pass stay on the track layers beside one ground plane, when

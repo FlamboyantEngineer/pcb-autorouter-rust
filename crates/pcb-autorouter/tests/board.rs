@@ -316,7 +316,9 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
         priority: None,
     }];
     let plan = |options: BoardOptions| Plan::new(&board, &options).unwrap();
-    let Plan { request, skipped } = plan(BoardOptions::default());
+    let Plan {
+        request, skipped, ..
+    } = plan(BoardOptions::default());
     let limits = &request.length_matches;
     assert_eq!(limits.len(), 1);
     assert_eq!(

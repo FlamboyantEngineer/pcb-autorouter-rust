@@ -7,7 +7,7 @@ use ecad_model::layer::Layer;
 use ecad_model::length;
 
 use super::islands::islands;
-use super::{Planner, least};
+use super::{Planner, least, select};
 use crate::protocol::{LengthMatch, Pass, Terminal};
 
 /// A track that keeps its impedance: one width on one layer beside a ground plane, without a branch.
@@ -91,17 +91,23 @@ impl Limits {
 impl Planner<'_> {
     pub(super) fn impedances(&mut self) {
         let beside_ground: BTreeSet<String> = self.beside_ground().into_iter().flatten().collect();
-        for (name, impedance) in &self.options.impedance {
-            let Some(index) = self.request.nets.iter().position(|net| net.name == *name) else {
-                continue;
-            };
+        let options = self.options;
+        let nets = self.request.nets.iter().enumerate();
+        let mut chosen: Vec<(String, usize, &Impedance)> = nets
+            .filter_map(|(index, net)| {
+                let own = select::find(&options.impedance, &select::names(&net.name))?;
+                Some((net.name.clone(), index, own))
+            })
+            .collect();
+        chosen.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, index, impedance) in chosen {
             let layer = impedance.layer.key();
             let pair = self
                 .request
                 .differential_pairs
                 .iter()
                 .map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
-                .find(|pair| pair.contains(name));
+                .find(|pair| pair.contains(&name));
             let result = if beside_ground.contains(&layer) {
                 self.one_path(index, Some(&layer))
             } else {
