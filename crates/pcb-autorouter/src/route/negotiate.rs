@@ -10,7 +10,7 @@ use super::{
     Copper, Geometry, Net, Pass, Point, Request, Terminal, Track, Via, component, copper_clear,
     emit_checked, group_distance, new_drills_clear, power_forest, route_window, routing_layers,
 };
-use crate::geometry::{Bounds, distance_squared};
+use crate::geometry::{Bounds, drills_separate, trace_clearance_violated};
 use crate::grid::Grid;
 use crate::protocol::NegotiationMetrics;
 use crate::router::CancelToken;
@@ -578,34 +578,42 @@ fn prices(
     };
     let mut add = |copper: &Copper, other: &Net, price: u32| {
         let clearance = net.clearance_nm.max(other.clearance_nm);
-        let half = half_of(net.width_nm) + clearance;
-        let half_via = half_of(net.via_diameter_nm) + clearance;
+        // visit_near uses a strict distance. Include touching copper at zero clearance.
+        let reach = |width| {
+            half_of(width)
+                + if clearance == 0 {
+                    i64::from(width % 2 == 0)
+                } else {
+                    clearance
+                }
+        };
         for track in &copper.tracks {
-            let reach = half_of(track.width_nm);
+            let tracks = reach(track.width_nm + net.width_nm);
+            let via_reach = reach(track.width_nm + net.via_diameter_nm);
             let around = Bounds::between(track.start, track.end);
-            if !window.intersects(around.grow(reach + half.max(half_via))) {
+            if !window.intersects(around.grow(tracks.max(via_reach))) {
                 continue;
             }
             if let Some(layer) = local(&track.layer) {
-                grid.visit_near(track.start, track.end, reach + half, |node| {
+                grid.visit_near(track.start, track.end, tracks, |node| {
                     entry[layer * plane + node] += price;
                 });
             }
-            grid.visit_near(track.start, track.end, reach + half_via, |node| {
+            grid.visit_near(track.start, track.end, via_reach, |node| {
                 vias[node] += price;
             });
         }
         for via in &copper.vias {
-            let reach = half_of(via.diameter_nm);
+            let tracks = reach(via.diameter_nm + net.width_nm);
             let around = Bounds::between(via.at, via.at);
             let holes =
                 half_of(net.via_drill_nm + via.drill_nm) + field.request.min_hole_to_hole_nm;
-            let far = (reach + half_via).max(holes);
-            if !window.intersects(around.grow(far.max(reach + half))) {
+            let far = reach(via.diameter_nm + net.via_diameter_nm).max(holes);
+            if !window.intersects(around.grow(far.max(tracks))) {
                 continue;
             }
             for layer in 0..grid.layers.len() {
-                grid.visit_near(via.at, via.at, reach + half, |node| {
+                grid.visit_near(via.at, via.at, tracks, |node| {
                     entry[layer * plane + node] += price;
                 });
             }
@@ -619,6 +627,10 @@ fn prices(
             add(route, tasks[other].net, field.crossing);
         }
     }
+    // Only nearby foreign copper counts as a crossing for future rounds. A via's
+    // base price, our own branches and earlier crossings are search costs alone.
+    let taken = |prices: &[u32]| prices.iter().map(|&price| price > 0).collect();
+    let (crossed, crossed_by_via) = (taken(&entry), taken(&vias));
     for price in &mut vias {
         *price += VIA;
     }
@@ -640,8 +652,6 @@ fn prices(
             vias[node] = 0;
         }
     }
-    let taken = |prices: &[u32]| prices.iter().map(|&price| price > 0).collect();
-    let (crossed, crossed_by_via) = (taken(&entry), taken(&vias));
     for (&(layer, at), &price) in &field.memory {
         if window.contains(at)
             && let Some(layer) = grid.layers.iter().position(|&own| own == layer)
@@ -661,34 +671,40 @@ fn half_of(width: i64) -> i64 {
 
 /// Whether the copper of two nets comes too near.
 fn meet(request: &Request, a: &Task<'_>, first: &Copper, b: &Task<'_>, second: &Copper) -> bool {
-    if !a.window.grow(2_000_000).intersects(b.window) {
+    let clearance = a.net.clearance_nm.max(b.net.clearance_nm);
+    let widest = |net: &Net| net.width_nm.max(net.via_diameter_nm);
+    let copper = half_of(widest(a.net) + widest(b.net)) + clearance;
+    let holes = half_of(a.net.via_drill_nm + b.net.via_drill_nm) + request.min_hole_to_hole_nm;
+    if !a.window.grow(copper.max(holes)).intersects(b.window) {
         return false;
     }
-    let clearance = a.net.clearance_nm.max(b.net.clearance_nm);
-    let near = |p: Point, q: Point, r: Point, s: Point, distance: i64| {
+    let near = |p: Point, q: Point, r: Point, s: Point, width: i64| {
         Bounds::between(p, q)
-            .grow(distance)
+            .grow(half_of(width) + clearance)
             .intersects(Bounds::between(r, s))
-            && distance_squared(p, q, r, s) < (distance as f64).powi(2)
+            && trace_clearance_violated(p, q, r, s, width, clearance)
     };
     let tracks = |x: &Track, y: &Track| {
-        x.layer == y.layer
-            && near(
-                x.start,
-                x.end,
-                y.start,
-                y.end,
-                half_of(x.width_nm + y.width_nm) + clearance,
-            )
+        x.layer == y.layer && near(x.start, x.end, y.start, y.end, x.width_nm + y.width_nm)
     };
     let mixed = |via: &Via, track: &Track| {
-        let distance = half_of(via.diameter_nm + track.width_nm) + clearance;
-        near(via.at, via.at, track.start, track.end, distance)
+        near(
+            via.at,
+            via.at,
+            track.start,
+            track.end,
+            via.diameter_nm + track.width_nm,
+        )
     };
     let vias = |x: &Via, y: &Via| {
-        let copper = half_of(x.diameter_nm + y.diameter_nm) + clearance;
-        let holes = half_of(x.drill_nm + y.drill_nm) + request.min_hole_to_hole_nm;
-        near(x.at, x.at, y.at, y.at, copper.max(holes))
+        near(x.at, x.at, y.at, y.at, x.diameter_nm + y.diameter_nm)
+            || !drills_separate(
+                x.at,
+                x.drill_nm,
+                y.at,
+                y.drill_nm,
+                request.min_hole_to_hole_nm,
+            )
     };
     first.tracks.iter().any(|x| {
         second.tracks.iter().any(|y| tracks(x, y)) || second.vias.iter().any(|via| mixed(via, x))
@@ -746,4 +762,130 @@ fn own_branches_clear(request: &Request, net: &Net, copper: &Copper) -> bool {
         }
         clear
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(gap: i64, spacing: i64, holes: i64) -> Request {
+        let mut request = Request::new(
+            vec![
+                [-10_000_000, -10_000_000],
+                [10_000_000, -10_000_000],
+                [10_000_000, 10_000_000],
+                [-10_000_000, 10_000_000],
+            ],
+            vec!["F".into(), "B".into()],
+        );
+        request.grid_nm = 10_000;
+        request.min_hole_to_hole_nm = holes;
+        request.nets = [0, gap]
+            .map(|y| Net {
+                name: format!("S{y}"),
+                width_nm: 200_000,
+                clearance_nm: spacing,
+                via_diameter_nm: 400_000,
+                via_drill_nm: 200_000,
+                groups: [0, 1_000_000]
+                    .map(|x| {
+                        vec![Terminal {
+                            x_nm: x,
+                            y_nm: y,
+                            layers: vec!["F".into()],
+                            ..Terminal::default()
+                        }]
+                    })
+                    .into(),
+                ..Net::default()
+            })
+            .into();
+        request
+    }
+
+    fn copper(net: &Net, via: bool) -> Copper {
+        let start = net.groups[0][0].position();
+        let mut copper = Copper::default();
+        if via {
+            copper.vias.push(Via {
+                net: net.name.clone(),
+                at: start,
+                diameter_nm: net.via_diameter_nm,
+                drill_nm: net.via_drill_nm,
+            });
+        } else {
+            copper.tracks.push(Track {
+                net: net.name.clone(),
+                layer: "F".into(),
+                start,
+                end: net.groups[1][0].position(),
+                width_nm: net.width_nm,
+            });
+        }
+        copper
+    }
+
+    #[test]
+    fn negotiation_counts_contacts_and_spacing_beyond_the_search_windows() {
+        for (gap, spacing, holes, via, conflict) in [
+            (200_000, 0, 0, false, true),
+            (200_001, 0, 0, false, false),
+            (3_100_000, 3_000_000, 0, false, true),
+            (3_200_000, 3_000_000, 0, false, false),
+            (3_100_000, 0, 3_000_000, true, true),
+            (3_200_000, 0, 3_000_000, true, false),
+        ] {
+            let request = pair(gap, spacing, holes);
+            let [a, b] = [0, 1].map(|index| task(&request, index).unwrap());
+            assert_eq!(
+                meet(&request, &a, &copper(a.net, via), &b, &copper(b.net, via)),
+                conflict,
+                "spacing {spacing}, holes {holes}, gap {gap}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_other_nets_can_add_to_crossing_history() {
+        let request = pair(500_000, 100_000, 0);
+        let tasks = [0, 1].map(|i| task(&request, i).unwrap());
+        let bounds = Bounds::between([0, 0], [1_000_000, 1_000_000]);
+        let grid = Grid::closed(bounds, request.grid_nm, &[0, 1], [0, 0], 25_000).unwrap();
+        let field = Field {
+            boards: BTreeMap::new(),
+            request: &request,
+            geometry: &Geometry::new(&request),
+            bounds,
+            memory: [((0, [0, 0]), MEMORY)].into(),
+            crossing: CROSSING as u32,
+        };
+        let cost = |other, laid: &Copper| {
+            prices(
+                &field,
+                &tasks[0],
+                &grid,
+                &tasks,
+                &[None, other],
+                0,
+                laid,
+                OWN_PRICES[0],
+            )
+        };
+        let [(entry, taken), (vias, blocked)] = cost(None, &Copper::default());
+        assert_eq!(entry[0], MEMORY);
+        assert_eq!(vias[0], VIA);
+        assert!(!taken.contains(&true) && !blocked.contains(&true));
+
+        let mut own = copper(tasks[0].net, false);
+        own.vias = copper(tasks[0].net, true).vias;
+        let [(entry, taken), (vias, blocked)] = cost(None, &own);
+        assert!(entry[0] > MEMORY && vias[1] > VIA);
+        assert!(!taken.contains(&true) && !blocked.contains(&true));
+
+        let other = copper(tasks[1].net, false);
+        let [(_, taken), (_, blocked)] = cost(Some(other), &own);
+        let at = grid.node(0, 50, 0);
+        assert!(taken[at] && blocked[at]);
+        assert!(!taken[0] && !blocked[0]);
+    }
 }
