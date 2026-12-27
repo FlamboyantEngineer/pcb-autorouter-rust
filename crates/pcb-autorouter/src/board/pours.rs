@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::Point as ModelPoint;
-use ecad_model::board::{Board, NetId, Zone};
+use ecad_model::board::{self as model, Board, NetId, Zone};
 use ecad_model::geometry::Contour;
 use ecad_model::layer::Layer;
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,8 @@ impl Default for PourRules {
     }
 }
 
-/// What a pour has of its own. `None` takes the value of [`BoardOptions::pours`].
+/// What a host wants for one pour. `None` takes the value that the zone has in [`Zone::settings`], or else that of
+/// [`BoardOptions::pours`].
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PourSettings {
@@ -321,9 +322,9 @@ fn away(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// A board can have several outlines, as a panel has: pours stay inside each. One without an outline has no edge
 /// to keep from.
 ///
-/// Clearances are those of the nets in [`BoardOptions`], and [`BoardOptions::pours`] has the rest. What single pours have
-/// of their own is in [`BoardOptions::zone_pours`]. Fixed areas, whose
-/// one fill is their outline, and the zones of parts stay as they are.
+/// Clearances are those of the nets in [`BoardOptions`]. The rest comes for each pour from
+/// [`BoardOptions::zone_pours`], or else from its [`Zone::settings`], or else from [`BoardOptions::pours`]. Fixed
+/// areas, whose one fill is their outline, and the zones of parts stay as they are.
 ///
 /// # Errors
 ///
@@ -341,10 +342,13 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     let rules = std::iter::once(&options.rules)
         .chain(options.class_rules.values())
         .chain(options.net_rules.values());
-    let own = order.iter().map(|&index| pour_rules(options, index));
-    let gaps = own
-        .flat_map(|(rules, clearance)| [clearance, rules.thermal.map_or(0, |thermal| thermal.gap)]);
-    let gap = gaps.fold(0, i64::max);
+    let own = order
+        .iter()
+        .map(|&index| ZoneRules::of(options, index, &board.zones[index]));
+    let gap = own.fold(0, |gap, own| {
+        gap.max(own.clearance)
+            .max(own.relief(true).map_or(0, |relief| relief.gap))
+    });
     let obstacles = &planner.request.obstacles;
     let theirs = obstacles.iter().map(|item| item.clearance_nm);
     let widest = rules.map(|rules| rules.clearance).chain(theirs);
@@ -393,20 +397,79 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     Ok(())
 }
 
-/// How a pour is filled, and the clearance that it has of its own.
-fn pour_rules(options: &BoardOptions, zone: usize) -> (PourRules, i64) {
-    let mut rules = options.pours.clone();
-    let Some(own) = options.zone_pours.get(&zone) else {
-        return (rules, 0);
-    };
-    rules.min_width = own.min_width.unwrap_or(rules.min_width);
-    rules.keep_islands = own.keep_islands.unwrap_or(rules.keep_islands);
-    rules.thermal = match own.pads {
-        Some(PadJoin::Solid) => None,
-        Some(PadJoin::Thermal(thermal)) => Some(thermal),
-        None => rules.thermal,
-    };
-    (rules, own.clearance.unwrap_or_default())
+/// How one pour is filled.
+pub(super) struct ZoneRules {
+    /// The clearance that it has of its own, or 0.
+    pub clearance: i64,
+    pub min_width: i64,
+    pads: model::PadJoin,
+    islands: model::Islands,
+}
+
+impl ZoneRules {
+    /// Each value is that of the options for this pour, else that of the zone, else that of the options for all pours.
+    pub fn of(options: &BoardOptions, index: usize, zone: &Zone) -> Self {
+        let wanted = options.zone_pours.get(&index).cloned().unwrap_or_default();
+        let stated = zone.settings.clone().unwrap_or_default();
+        let all = &options.pours;
+        let relief = |thermal: Thermal| {
+            model::PadJoin::Thermal(model::Thermal {
+                gap: thermal.gap,
+                spoke: thermal.spoke,
+            })
+        };
+        let wanted_pads = wanted.pads.map(|pads| match pads {
+            PadJoin::Solid => model::PadJoin::Solid,
+            PadJoin::Thermal(thermal) => relief(thermal),
+        });
+        let islands = |keep| {
+            if keep {
+                model::Islands::Keep
+            } else {
+                model::Islands::Remove
+            }
+        };
+        Self {
+            clearance: wanted.clearance.or(stated.clearance).unwrap_or_default(),
+            min_width: wanted
+                .min_width
+                .or(stated.min_width)
+                .unwrap_or(all.min_width),
+            pads: wanted_pads
+                .or(stated.pads)
+                .unwrap_or_else(|| all.thermal.map_or(model::PadJoin::Solid, relief)),
+            islands: (wanted.keep_islands.map(islands))
+                .or(stated.islands)
+                .unwrap_or_else(|| islands(all.keep_islands)),
+        }
+    }
+
+    /// Whether pads of its net are kept away like other copper.
+    pub fn is_apart(&self) -> bool {
+        self.pads == model::PadJoin::Apart
+    }
+
+    /// The gap and the bridges of a pad, with a plated hole or without. `None`: it is covered.
+    fn relief(&self, plated: bool) -> Option<model::Thermal> {
+        match self.pads {
+            model::PadJoin::Thermal(thermal) => Some(thermal),
+            model::PadJoin::ThermalHoles(thermal) if plated => Some(thermal),
+            _ => None,
+        }
+    }
+
+    fn keeps_all_islands(&self) -> bool {
+        self.islands == model::Islands::Keep
+    }
+
+    /// Whether a part stays that nothing of the net reaches.
+    fn keeps(&self, part: &Area) -> bool {
+        match self.islands {
+            model::Islands::Keep => true,
+            model::Islands::RemoveBelow { area } => part.size() >= area as f64,
+            _ => false,
+        }
+    }
 }
 
 /// The area of a zone before anything is kept out of it.
@@ -437,14 +500,14 @@ impl Filler<'_> {
         })
     }
 
-    fn rules(&self, zone: usize) -> (PourRules, i64) {
-        pour_rules(self.planner.options, zone)
+    fn rules(&self, zone: usize) -> ZoneRules {
+        ZoneRules::of(self.planner.options, zone, &self.planner.board.zones[zone])
     }
 
     /// The clearance of a zone: that of its net, or its own when that is larger.
     fn zone_clearance(&self, zone: usize) -> i64 {
         let net = self.planner.board.zones[zone].net;
-        self.clearance(net).max(self.rules(zone).1)
+        self.clearance(net).max(self.rules(zone).clearance)
     }
 
     /// The fill of each pour, those of a higher priority first. `out` are islands to leave out, with their pours.
@@ -514,8 +577,7 @@ impl Filler<'_> {
     /// Parts of pours that nothing of their net reaches, also not through the pours beside them. A pour that nothing
     /// reaches at all has none: its vias are still to come.
     fn islands(&self, fills: &[(usize, Area)]) -> Vec<(usize, Area)> {
-        let keeps = |zone: usize| self.rules(zone).0.keep_islands;
-        if fills.iter().all(|(zone, _)| keeps(*zone)) {
+        if (fills.iter()).all(|(zone, _)| self.rules(*zone).keeps_all_islands()) {
             return Vec::new();
         }
         let shared: BTreeMap<usize, Vec<usize>> = fills
@@ -544,7 +606,9 @@ impl Filler<'_> {
         let alive: BTreeSet<usize> = parts.iter().filter(|row| row.2).map(|row| row.0).collect();
         parts
             .into_iter()
-            .filter(|(zone, _, reached)| !reached && alive.contains(zone) && !keeps(*zone))
+            .filter(|(zone, part, reached)| {
+                !reached && alive.contains(zone) && !self.rules(*zone).keeps(part)
+            })
             .map(|(zone, part, _)| (zone, part))
             .collect()
     }
@@ -552,7 +616,7 @@ impl Filler<'_> {
     fn fill(&self, index: usize, layer: usize, before: &[(usize, Area)]) -> Area {
         let board = self.planner.board;
         let zone = &board.zones[index];
-        let (rules, _) = self.rules(index);
+        let rules = self.rules(index);
         let own = self.planner.name(zone.net);
         let clearance = self.zone_clearance(index);
         let layer_name = &self.planner.request.layers[layer];
@@ -565,7 +629,8 @@ impl Filler<'_> {
             if !near.intersects(*bounds) || item.layer != *layer_name || self.is_keepout(item) {
                 continue;
             }
-            if !own.is_empty() && item.net == own {
+            let apart = rules.is_apart() && pad_index(item).is_some();
+            if !own.is_empty() && item.net == own && !apart {
                 joined.push(item);
             } else {
                 let theirs = self.clearances(&item.net).max(item.clearance_nm);
@@ -607,31 +672,31 @@ impl Filler<'_> {
         }
 
         let size = shapes::double_area(&ring(&zone.outline));
-        let pads: Vec<&Obstacle> = joined
+        let pads: Vec<(&Obstacle, model::Thermal)> = joined
             .iter()
-            .copied()
-            .filter(|item| {
+            .filter_map(|&item| {
+                let pad = &board.pads[pad_index(item)?];
                 // A pour that is hardly larger than the pad, such as a teardrop, is there to cover it.
-                pad_index(item).is_some() && size > TEARDROP * shapes::double_area(&item.polygon)
+                let covers = size <= TEARDROP * shapes::double_area(&item.polygon);
+                let relief = rules.relief(pad.has_plated_hole());
+                Some((item, relief.filter(|_| !covers)?))
             })
             .collect();
         let mut copper = allowed.clone();
-        if let Some(thermal) = rules.thermal {
-            let gaps = Area::union(pads.iter().map(|pad| pad.polygon.as_slice()));
-            copper = copper.minus(&gaps.grow(thermal.gap));
+        if let Some((_, relief)) = pads.first() {
+            let gaps = Area::union(pads.iter().map(|(pad, _)| pad.polygon.as_slice()));
+            copper = copper.minus(&gaps.grow(relief.gap));
         }
         let half = rules.min_width / 2;
         copper = copper.grow(-half).grow(half).within(&allowed);
 
-        if let Some(thermal) = rules.thermal {
-            let mut spokes = Vec::new();
-            for pad in &pads {
-                spokes.extend(self.spokes(pad, thermal, half, &copper));
-            }
-            let bridges = Area::union(spokes.iter().map(Vec::as_slice)).within(&allowed);
-            copper = copper.plus(&bridges);
-        }
-        if rules.keep_islands || own.is_empty() {
+        let spokes: Vec<Polygon> = pads
+            .iter()
+            .flat_map(|(pad, relief)| self.spokes(pad, *relief, half, &copper))
+            .collect();
+        let bridges = Area::union(spokes.iter().map(Vec::as_slice)).within(&allowed);
+        copper = copper.plus(&bridges);
+        if rules.keeps_all_islands() || own.is_empty() {
             return copper;
         }
         let contacts = self.contacts(index);
@@ -640,14 +705,16 @@ impl Filler<'_> {
             return copper;
         }
         let mut kept = Area::default();
+        let mut joined = false;
         for part in copper.clone().parts() {
             let reached = contacts.iter().any(|contact| part.touches(contact));
-            if reached {
+            joined |= reached;
+            if reached || rules.keeps(&part) {
                 kept.append(part);
             }
         }
         // Nothing of the net is there yet: its vias are still to come.
-        if kept.is_empty() { copper } else { kept }
+        if joined { kept } else { copper }
     }
 
     fn clearances(&self, net: &str) -> i64 {
@@ -692,7 +759,7 @@ impl Filler<'_> {
     fn spokes(
         &self,
         item: &Obstacle,
-        thermal: Thermal,
+        thermal: model::Thermal,
         half_width: i64,
         copper: &Area,
     ) -> Vec<Polygon> {

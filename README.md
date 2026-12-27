@@ -53,7 +53,11 @@ The crate is not on crates.io. It finds the board model in a checkout beside it:
 ```sh
 git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
 git clone https://github.com/FlamboyantEngineer/pcb-autorouter-rust
+cd pcb-autorouter-rust
+cargo build --locked --release
 ```
+
+In a project beside them:
 
 ```toml
 [dependencies]
@@ -187,7 +191,7 @@ with the copper that is laid; `CancelToken::cancel` ends it without a reply. `Ro
 From another language, write the same request as JSON to the program:
 
 ```sh
-python3 ../pcb-dev.py autorouter run --release --bin pcb-autorouter < request.json
+cargo run --locked --release --bin pcb-autorouter < request.json
 ```
 
 With `--board` it takes a whole board and its options and gives back tracks, vias and fills. With `--lines` it takes
@@ -197,47 +201,32 @@ many requests, one on each line. [specs/PROGRAM.md](specs/PROGRAM.md) describes 
 
 - [Specification](specs/README.md): how a board is read, what a job holds, the rules that every result keeps, the order, the costs
   and the limits.
-- API: `python3 ../pcb-dev.py autorouter doc --no-deps --open`.
+- API: `cargo doc --locked --no-deps --open`.
 - [CI](.github/workflows/ci.yml) checks format, Clippy, tests (the GPU search too, on a software driver),
   documentation, the WebAssembly build and Rust 1.95.
 
 ## Building
 
-### Local development
-
-Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
-the repositories, use the following commands (`python3` on Linux and WSL).
+With `pcb-viewer-rust` beside this checkout, plain Cargo is all it takes:
 
 ```sh
-python ../pcb-dev.py autorouter --preview check
-python ../pcb-dev.py autorouter check ::: test --workspace
-python ../pcb-dev.py autorouter check --workspace --all-features
-python ../pcb-dev.py autorouter test -p pcb-autorouter --no-default-features ::: test -p autorouter-cli
-python ../pcb-dev.py autorouter bench --workspace --no-run
+cargo test --locked --workspace
+cargo check --locked --workspace --all-features
+cargo test --locked -p pcb-autorouter --no-default-features
+cargo bench --locked --workspace --no-run
 ```
 
-The launcher checks disk space and locks the shared `../.pcb-cache` through the
-last stage. It reuses compatible Cargo outputs across invocations and supplies
-`--locked`. Launcher v2.2 makes both dev and test builds incremental with
-`debug = 0`. Use `python ../pcb-dev.py autorouter --full-debug test` for breakpoints.
-Inspect storage with `python ../pcb-dev.py storage`.
-Release settings are unchanged. Only PCB Copilot maintains the
-shared cache. If the launcher is absent, explicitly choose the cold workflow
-below. Resolve safety errors before retrying.
-
-Repeat the same check to measure warm reuse. Both the Cargo target and intermediate
-directory should stay under the shared cache. The standalone tests route made-up
+The standalone tests route made-up
 boards and run the program. The benchmark command compiles the Cargo test
 harnesses in the bench profile. Keep PCBWorld data,
 input boards, reference routes, measurement histories and exported replies outside
 `target`. The corpus test writes a report only if `CORPUS_OUT` names a destination.
 Choose a new path for each report.
 
-### Cold verification and CI
+### Clean builds, as in CI
 
-Use Rust 1.95 or newer and Python 3.11 or newer. Keep a checkout of
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) beside this one: Cargo finds
-`ecad-model` there, and the build script is a launcher for the one in it. In PowerShell, use `python` in place of `python3`.
+CI builds through a script that starts each build with a clean `target`. It needs Python 3.11 or newer, and is a launcher for the
+one in `pcb-viewer-rust`. In PowerShell, use `python` in place of `python3`.
 
 ```sh
 python3 -B scripts/test-clean-build.py

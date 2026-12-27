@@ -44,6 +44,7 @@ use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
 pub use packages::PackageKind;
+use pours::ZoneRules;
 pub use pours::{
     PadJoin, Pour, PourRules, PourSettings, Thermal, add_pours, fill_pours, suggest_pours,
 };
@@ -169,9 +170,9 @@ pub struct BoardOptions {
     pub via_mask: [ViaMask; 2],
     /// How the holes of new vias are closed.
     pub via_protection: ViaProtection,
-    /// How [`fill_pours`] fills pours.
+    /// How [`fill_pours`] fills pours that say nothing else in [`Zone::settings`](ecad_model::board::Zone::settings).
     pub pours: PourRules,
-    /// What is different for single pours, as indices into [`Board::zones`].
+    /// What is different for single pours, as indices into [`Board::zones`]. It counts before what the zones say.
     pub zone_pours: BTreeMap<usize, PourSettings>,
 }
 
@@ -832,6 +833,7 @@ impl<'a> Planner<'a> {
                             copper: vec![(layer, region)],
                             pour: pour.then_some(index),
                             unfilled,
+                            apart: ZoneRules::of(self.options, index, zone).is_apart(),
                             ..Piece::default()
                         },
                     );
