@@ -9,6 +9,7 @@ use super::movable;
 use super::shapes::{self, Region};
 use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
 use crate::error::Error;
+use crate::geometry::distance_squared;
 use crate::protocol::{Point, RefillRisk, Reply};
 use crate::router::{CancelToken, Router};
 
@@ -17,7 +18,7 @@ const DETOURS: u32 = 3;
 /// Extra cost of a step near a cut, for the first attempt.
 const PENALTY: u32 = 4000;
 const MAX_RISKS: usize = 64;
-/// Times the pours are filled to find out which nets have to go.
+/// Times the pours are filled to find out which nets have to go, and again for which connections of them can stay.
 const MAX_FILLS: usize = 32;
 /// How near a pad is to the track that took its pour away.
 const PAD_REACH: f64 = 1_250_000.0;
@@ -40,7 +41,7 @@ pub struct Routed {
     /// Nets whose pour was cut and that got tracks or vias to join it again. They need not be among the
     /// chosen ones.
     pub mended: Vec<NetId>,
-    /// Nets that were taken back because nothing else kept the pours whole.
+    /// Nets that were taken back, all or in part, because nothing else kept the pours whole.
     pub withheld: Vec<NetId>,
     /// Nets that are laid together or not at all: pairs, and groups with matched lengths.
     pub bonds: Vec<BTreeSet<NetId>>,
@@ -141,8 +142,12 @@ pub fn route_board_with(
     for net in &withheld {
         detours.remove(net);
         mended.remove(net);
-        let reason = "Its tracks would cut a pour that connects other pads".to_owned();
-        work.reasons.insert(*net, reason);
+        let reason = if state.copper.contains_key(net) {
+            "Some of its tracks would cut a pour that connects other pads"
+        } else {
+            "Its tracks would cut a pour that connects other pads"
+        };
+        work.reasons.insert(*net, reason.to_owned());
     }
     if work.shifted && state.copper.is_empty() {
         // Nothing new is left that needs the room.
@@ -233,8 +238,10 @@ enum Job {
     Mend,
 }
 
+/// Tracks and vias.
+type Wires = (Vec<Track>, Vec<Via>);
 /// New tracks and vias by net.
-type Copper = BTreeMap<NetId, (Vec<Track>, Vec<Via>)>;
+type Copper = BTreeMap<NetId, Wires>;
 /// Layer and box.
 type Place = (String, [i64; 4]);
 /// The pads to join, by net.
@@ -614,7 +621,8 @@ impl<'a> Work<'a> {
         blamed
     }
 
-    /// Takes nets out until nothing is lost, and puts back those that did no harm.
+    /// Takes nets out until nothing is lost, and puts back those that did no harm. Of the others it puts back what it can,
+    /// unless they belong with another net.
     fn withhold(&mut self, state: &mut State) -> Result<BTreeSet<NetId>, Error> {
         let mut out = Copper::new();
         let limit = self.fills + MAX_FILLS;
@@ -634,6 +642,7 @@ impl<'a> Work<'a> {
             *state = self.check(copper)?;
         }
         let mut withheld = BTreeSet::new();
+        let mut links = Vec::new();
         while let Some((&net, _)) = out.first_key_value() {
             let nets = self.with_bonds([net].into_iter());
             let back: Copper = out.extract_if(.., |net, _| nets.contains(net)).collect();
@@ -646,10 +655,107 @@ impl<'a> Work<'a> {
                     continue;
                 }
             }
-            withheld.extend(back.into_keys());
+            for (net, copper) in back {
+                withheld.insert(net);
+                if nets.len() == 1 {
+                    links.push((net, self.links(net, copper)));
+                }
+            }
+        }
+        // A supply with many connections does not have to go for one of them.
+        let limit = self.fills + MAX_FILLS;
+        for (net, links) in links {
+            if links.len() > 1 {
+                self.put_back(state, net, links, limit)?;
+            }
         }
         Ok(withheld)
     }
+
+    /// Puts as many of these connections of a net on the board as nothing is lost by. It halves them to find those that
+    /// do harm.
+    fn put_back(
+        &mut self,
+        state: &mut State,
+        net: NetId,
+        links: Vec<Wires>,
+        limit: usize,
+    ) -> Result<(), Error> {
+        // The whole net is known to do harm.
+        let mut waiting = halves(links);
+        while let Some(links) = waiting.pop() {
+            if self.fills >= limit {
+                break;
+            }
+            let mut copper = state.copper.clone();
+            let own = copper.entry(net).or_default();
+            for (tracks, vias) in &links {
+                own.0.extend_from_slice(tracks);
+                own.1.extend_from_slice(vias);
+            }
+            let next = self.check(copper)?;
+            if next.cost.0 == 0 {
+                *state = next;
+            } else if links.len() > 1 {
+                waiting.extend(halves(links));
+            }
+        }
+        Ok(())
+    }
+
+    /// The new copper of a net, parted at its pads.
+    fn links(&self, net: NetId, (tracks, vias): Wires) -> Vec<Wires> {
+        let pads: Vec<&Region> = (self.before.pieces.iter())
+            .filter(|piece| piece.net == net && piece.pad.is_some())
+            .flat_map(|piece| piece.copper.iter().map(|(_, area)| area))
+            .collect();
+        let tracks = tracks.into_iter().map(|track| {
+            let line = shapes::track(&track).0;
+            let ends = [line.first(), line.last()].map(|at| at.copied().unwrap_or_default());
+            (ends, track.width, (vec![track], Vec::new()))
+        });
+        let vias = vias.into_iter().map(|via| {
+            let at = shapes::point(via.position);
+            ([at; 2], via.diameter, (Vec::new(), vec![via]))
+        });
+        let mut links: Vec<Vec<([Point; 2], i64, Wires)>> = Vec::new();
+        for item in tracks.chain(vias) {
+            let meets = |other: &([Point; 2], i64, Wires)| {
+                let touch = |ends: [Point; 2], line: [Point; 2], width: i64| {
+                    ends.into_iter().any(|at| {
+                        distance_squared(at, at, line[0], line[1]) <= (width as f64 / 2.0).powi(2)
+                            && !pads.iter().any(|pad| pad.is_near([at; 2], 0.0))
+                    })
+                };
+                touch(item.0, other.0, other.1) || touch(other.0, item.0, item.1)
+            };
+            let mut link: Vec<_> = links
+                .extract_if(.., |link| link.iter().any(meets))
+                .flatten()
+                .collect();
+            link.push(item);
+            links.push(link);
+        }
+        links
+            .into_iter()
+            .map(|link| {
+                let mut all = Wires::default();
+                for (_, _, (tracks, vias)) in link {
+                    all.0.extend(tracks);
+                    all.1.extend(vias);
+                }
+                all
+            })
+            .collect()
+    }
+}
+
+/// Two halves, without those that are empty.
+fn halves(mut links: Vec<Wires>) -> Vec<Vec<Wires>> {
+    let second = links.split_off(links.len() / 2);
+    let mut halves = vec![links, second];
+    halves.retain(|half| !half.is_empty());
+    halves
 }
 
 /// The straight pieces of new copper: layer, ends and width.

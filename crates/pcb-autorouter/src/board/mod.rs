@@ -512,7 +512,9 @@ impl<'a> Planner<'a> {
                     }
                     let least = self.options.hole_to_copper;
                     for (polygon, contact) in polygons {
-                        let ring = hole.as_ref().map(|hole| shapes::ring_width(&polygon, hole));
+                        let ring = (pad.drill.as_ref())
+                            .filter(|drill| drill.diameter > 0)
+                            .map(|drill| shapes::ring_width(&polygon, drill, pad));
                         if let Some(obstacle) = self.obstacle(&id, layer, pad.net, polygon.clone())
                         {
                             if let Some(ring) = ring {

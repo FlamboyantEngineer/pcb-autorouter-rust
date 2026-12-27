@@ -106,6 +106,25 @@ fn a_net_without_another_way_is_left_out_and_the_rest_stays() {
     assert_eq!(nets(&routed, &board), [Some(2)]);
 }
 
+/// AR-CHK-11
+#[test]
+fn only_the_connection_that_cuts_a_pour_is_left_out() {
+    let mut board = board();
+    // A supply with one more pad at the lower edge, to the left of the cut.
+    board.pads.push(pad(1, 7.0, 0.7));
+    fill_pours(&mut board, &top_only()).unwrap();
+    let routed = route_board(&mut board, &top_only()).unwrap();
+    assert_eq!(routed.withheld, [1]);
+    assert_eq!(routed.open.len(), 1);
+    assert!(routed.open[0].reason.starts_with("Some of its tracks"));
+    assert_eq!(nets(&routed, &board), [Some(1), Some(2)]);
+    let own = board.tracks[routed.first_track..].iter();
+    let own = own.filter(|track| track.net == Some(1));
+    let tops = own.map(|track| track.shape.bbox().max.y);
+    assert!(tops.max().unwrap() < mm(2.0), "only the short one is there");
+    assert_eq!(open(&board), ["A"]);
+}
+
 #[test]
 fn a_pour_that_has_to_be_cut_is_joined_again() {
     let mut board = board();

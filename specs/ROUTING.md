@@ -47,7 +47,8 @@
 - **AR-RT-18** It ends when no nets cross, after 40 rounds, or after 10 rounds without a better result. Then links between
   two groups are left out, the one with the most crossings first, until none cross. The other links of the net stay. What
   remains is checked with exact distances and laid. The links left out are routed one by one, and can take up what was laid.
-- **AR-RT-19** `Metrics::negotiation` counts nets, rounds and crossings. A single net and a job with a GPU skip all this.
+- **AR-RT-19** `Metrics::negotiation` counts nets, rounds and crossings. A single net and a job with a GPU skip all this. Only the
+  parts of the board that a window of these nets can reach are looked at, so a few nets on a large board take little time.
 - **AR-RT-23** When links are open at the end, all these nets are laid once more in the same way, on from the copper they have
   and with crossings dear from the start, until 20 rounds bring nothing better. That stays only when fewer links are
   open afterwards, so another net than before can be open. A single net has this too. A complete net in `protected_nets`,
