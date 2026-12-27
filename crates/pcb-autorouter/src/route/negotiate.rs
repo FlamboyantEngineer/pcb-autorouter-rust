@@ -25,8 +25,8 @@ const WINDOW_NODES: usize = 6_000_000;
 const KEPT_NODES: usize = 40_000_000;
 /// Nodes of the whole board, for all combinations of sizes.
 const BOARD_NODES: usize = 80_000_000;
-/// Rows that one thread checks at a time.
-const STRIP: usize = 64;
+/// Columns and rows that one thread checks at a time.
+const TILE: [usize; 2] = [128, 64];
 /// The largest window for a second look with the full search.
 const EXACT_NODES: usize = 180_000;
 const ROUNDS: usize = 40;
@@ -105,18 +105,26 @@ struct Field<'a> {
     crossing: u32,
 }
 
+/// What the fixed copper of a board leaves free, to look at again as long as that stays the same.
+pub(super) struct Boards {
+    bounds: Bounds,
+    grids: BTreeMap<Sizes, Grid>,
+}
+
 /// The copper of the nets that took part, by their index in the request.
 type Laid = Vec<(usize, Option<Copper>)>;
 
 /// Lays the nets of `order` that [`takes_part`] lets in. With `laid`, the copper of each net of the request, it goes on
 /// from there. The result has only copper that is clear of all other, for a net that is not complete some of its links.
-/// `None`: with fewer than two nets, or when it leaves no fewer links open than `laid`.
+/// `None`: with fewer than two nets, or when it leaves no fewer links open than `laid`. `boards` are from an earlier go
+/// with the same `geometry` and at least these nets, and are there for the next one afterwards.
 pub(super) fn negotiate(
     request: &Request,
     geometry: &Geometry<'_>,
     bounds: Bounds,
     order: &[usize],
     laid: Option<&[Option<Copper>]>,
+    boards: &mut Option<Boards>,
     cancel: &CancelToken,
 ) -> (Option<Laid>, NegotiationMetrics) {
     let started = crate::clock::Instant::now();
@@ -133,18 +141,23 @@ pub(super) fn negotiate(
     if tasks.len() < if laid.is_some() { 1 } else { 2 } {
         return (None, metrics);
     }
-    let area = area(request, bounds, &tasks);
-    let boards = boards(request, geometry, area, &tasks, cancel);
-    tasks.retain(|task| boards.contains_key(&sizes(task.net)));
+    let known = boards.take().unwrap_or_else(|| {
+        let area = area(request, bounds, &tasks);
+        Boards {
+            bounds: area,
+            grids: free(request, geometry, area, &tasks, cancel),
+        }
+    });
+    tasks.retain(|task| known.grids.contains_key(&sizes(task.net)));
     metrics.nets = tasks.len();
     if tasks.is_empty() {
         return (None, metrics);
     }
     let mut field = Field {
-        boards,
+        bounds: known.bounds,
+        boards: known.grids,
         request,
         geometry,
-        bounds: area,
         memory: HashMap::new(),
         crossing: CROSSING as u32,
     };
@@ -241,6 +254,10 @@ pub(super) fn negotiate(
             break;
         }
     }
+    *boards = Some(Boards {
+        bounds: field.bounds,
+        grids: field.boards,
+    });
     let (_, mut routes, conflicts) = best;
     metrics.crossings = conflicts.len();
     part(request, &tasks, &mut routes, &conflicts);
@@ -511,8 +528,9 @@ fn sizes(net: &Net) -> Sizes {
     ]
 }
 
-/// The board as a net without copper of its own sees it, for each combination of sizes that there is room for.
-fn boards(
+/// The board as a net without copper of its own sees it, for each combination of sizes that there is room for. Places
+/// that no window of these nets can reach are closed.
+fn free(
     request: &Request,
     geometry: &Geometry<'_>,
     bounds: Bounds,
@@ -544,22 +562,37 @@ fn boards(
             continue;
         };
         room -= board.edges.len();
-        let height = board.height;
-        let strips: Vec<usize> = (0..height).step_by(STRIP).collect();
         let extent = board.extent();
-        let grids = parallel(&strips, |&first| {
+        let more = request.grid_nm * (REACH[REACH.len() - 1] - REACH[0]);
+        let windows: Vec<Bounds> = (tasks.iter())
+            .filter(|task| sizes(task.net) == key)
+            .flat_map(|task| task.links.iter().map(|link| link.range.grow(more)))
+            .collect();
+        // One row and one column more, for the steps into the next tile.
+        let tile = |corner: [usize; 2]| {
+            let place = |axis: usize, step: usize| extent.min[axis] + step as i64 * request.grid_nm;
+            let last = [board.width - 1, board.height - 1];
+            Bounds {
+                min: [0, 1].map(|axis| place(axis, corner[axis])),
+                max: [0, 1].map(|axis| place(axis, (corner[axis] + TILE[axis]).min(last[axis]))),
+            }
+        };
+        // Only what a link can look at. The rest stays closed.
+        let tiles: Vec<[usize; 2]> = (0..board.height)
+            .step_by(TILE[1])
+            .flat_map(|y| (0..board.width).step_by(TILE[0]).map(move |x| [x, y]))
+            .filter(|&corner| {
+                let place = tile(corner);
+                windows.iter().any(|window| window.intersects(place))
+            })
+            .collect();
+        let grids = parallel(&tiles, |&corner| {
             if cancel.is_cancelled() {
                 return None;
             }
-            // One row more, for the steps into the next strip.
-            let y = |row: usize| extent.min[1] + row as i64 * request.grid_nm;
-            let rows = Bounds {
-                min: [extent.min[0], y(first)],
-                max: [extent.max[0], y((first + STRIP).min(height - 1))],
-            };
             Grid::build_large(
                 bounds,
-                rows,
+                tile(corner),
                 request.grid_nm,
                 &layers,
                 geometry,
@@ -567,9 +600,9 @@ fn boards(
                 usize::MAX,
             )
         });
-        for (first, rows) in strips.into_iter().zip(grids) {
-            if let Some(rows) = rows {
-                board.add_rows(&rows, first);
+        for (corner, grid) in tiles.into_iter().zip(grids) {
+            if let Some(grid) = grid {
+                board.add_tile(&grid, corner);
             }
         }
         boards.insert(key, board);
@@ -1073,6 +1106,7 @@ fn own_branches_clear(request: &Request, net: &Net, copper: &Copper) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Obstacle;
 
     fn pair(gap: i64, spacing: i64, holes: i64) -> Request {
         let mut request = Request::new(
@@ -1154,6 +1188,46 @@ mod tests {
                 conflict,
                 "spacing {spacing}, holes {holes}, gap {gap}"
             );
+        }
+    }
+
+    /// The board is cut into tiles, and only those that a net can reach are looked at.
+    #[test]
+    fn a_window_of_the_board_is_like_one_built_on_its_own() {
+        let mut request = pair(5_000_000, 100_000, 0);
+        request.obstacles = [
+            [-300_000, 200_000],
+            [600_000, -400_000],
+            [1_200_000, 900_000],
+        ]
+        .map(|[x, y]| Obstacle {
+            net: "other".into(),
+            layer: "F".into(),
+            polygon: vec![
+                [x, y],
+                [x + 250_000, y],
+                [x + 250_000, y + 330_000],
+                [x, y + 330_000],
+            ],
+            ..Obstacle::default()
+        })
+        .into();
+        let geometry = Geometry::new(&request);
+        let task = task(&request, 0, &request.nets[0].groups);
+        let net = task.net;
+        let link = task.links[0].range;
+        let window = link.grow(request.grid_nm * (REACH[1] - REACH[0]));
+        let board = Bounds::polygon(&request.outline);
+        let never = CancelToken::default();
+        let free = free(&request, &geometry, board, &[task], &never);
+        let whole = &free[&sizes(net)];
+        assert_eq!([whole.width, whole.height], [2001, 2001]);
+        assert_eq!(whole.edges[0], 0, "the far corner is not looked at");
+        for part in [link, window] {
+            let cut = Grid::cut(whole, part, &[0, 1], WINDOW_NODES).unwrap();
+            let alone =
+                Grid::build_large(board, part, 10_000, &[0, 1], &geometry, net, WINDOW_NODES);
+            assert_eq!(cut.edges, alone.unwrap().edges);
         }
     }
 

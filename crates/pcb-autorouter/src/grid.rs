@@ -230,16 +230,18 @@ impl Grid {
         }
     }
 
-    /// Adds the rows of a grid that begins `first` rows below this one.
-    pub(crate) fn add_rows(&mut self, rows: &Self, first: usize) {
+    /// Adds a grid whose first node is `left` columns and `top` rows into this one.
+    pub(crate) fn add_tile(&mut self, tile: &Self, [left, top]: [usize; 2]) {
         for layer in 0..self.layers.len() {
-            let from = rows.node(0, 0, layer);
-            let to = self.node(0, first, layer);
-            for (own, more) in self.edges[to..to + rows.plane()]
-                .iter_mut()
-                .zip(&rows.edges[from..from + rows.plane()])
-            {
-                *own |= more;
+            for y in 0..tile.height {
+                let from = tile.node(0, y, layer);
+                let to = self.node(left, top + y, layer);
+                for (own, more) in self.edges[to..to + tile.width]
+                    .iter_mut()
+                    .zip(&tile.edges[from..from + tile.width])
+                {
+                    *own |= more;
+                }
             }
         }
     }

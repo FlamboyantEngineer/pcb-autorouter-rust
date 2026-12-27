@@ -528,16 +528,17 @@ impl Job {
         &mut self,
         request: &Request,
         bounds: Bounds,
-        order: &[usize],
-        shared: &[bool],
+        shared: &[usize],
         routes: &mut [Option<Copper>],
         unresolved: &mut [Option<String>],
+        boards: Option<negotiate::Boards>,
     ) {
         let moves = |index: usize| {
             let closed = unresolved[index].is_none();
-            shared[index] && !(closed && request.protected_nets.contains(&request.nets[index].name))
+            shared.contains(&index)
+                && !(closed && request.protected_nets.contains(&request.nets[index].name))
         };
-        let nets: Vec<usize> = order
+        let nets: Vec<usize> = shared
             .iter()
             .copied()
             .filter(|&index| moves(index))
@@ -557,6 +558,7 @@ impl Job {
             bounds,
             &nets,
             Some(routes),
+            &mut boards.filter(|_| fixed.iter().all(Option::is_none)),
             &self.cancel,
         );
         self.metrics.rescue = Some(metrics);
@@ -843,6 +845,8 @@ impl Job {
         let mut moves = Vec::new();
         let mut remaining = order.as_slice();
         let mut negotiated = false;
+        // What the copper of the board alone leaves free.
+        let mut boards = None;
         while let Some(&next) = remaining.first() {
             if !negotiated && shared[next] {
                 negotiated = true;
@@ -850,9 +854,19 @@ impl Job {
                 let active = movement.as_ref().unwrap_or(request);
                 let geometry = accepted_geometry(active, &routes);
                 let nets: Vec<usize> = remaining.iter().copied().filter(|&n| shared[n]).collect();
-                let (laid, metrics) =
-                    negotiate::negotiate(active, &geometry, bounds, &nets, None, &self.cancel);
+                let (laid, metrics) = negotiate::negotiate(
+                    active,
+                    &geometry,
+                    bounds,
+                    &nets,
+                    None,
+                    &mut boards,
+                    &self.cancel,
+                );
                 drop(geometry);
+                if movement.is_some() || routes.iter().any(Option::is_some) {
+                    boards = None;
+                }
                 self.metrics.negotiation = Some(metrics);
                 for (index, copper) in laid.into_iter().flatten() {
                     routes[index] = copper;
@@ -1010,13 +1024,14 @@ impl Job {
         }
         if request.max_ripups > 0 {
             let active = movement.as_ref().unwrap_or(request);
+            let together: Vec<usize> = order.iter().copied().filter(|&n| shared[n]).collect();
             self.rescue(
                 active,
                 bounds,
-                &order,
-                &shared,
+                &together,
                 &mut routes,
                 &mut unresolved,
+                boards.filter(|_| movement.is_none()),
             );
         }
         if self.cancel.is_cancelled() {

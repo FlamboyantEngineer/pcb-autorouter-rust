@@ -539,14 +539,23 @@ pub(super) fn contains(outer: &[Point], inner: &[Point]) -> bool {
             .any(|(c, d)| edges(inner).any(|(a, b)| lines_meet(a, b, c, d)))
 }
 
-/// The least copper between a hole in a land and the edge of that land. `hole` is as [`hole`] gives it. A land that is
-/// beside the hole has its distance to it.
-pub(super) fn ring_width(land: &[Point], hole: &[Point]) -> i64 {
+/// The least copper between the hole of a pad and the edge of a land of it. A land that is beside the hole has its
+/// distance to it. A slot is as round at its ends as a drill, so this measures from its middle line.
+pub(super) fn ring_width(land: &[Point], drill: &Drill, pad: &Pad) -> i64 {
+    let diameter = drill.diameter.min(FAR);
+    let center = drill.center(pad.position, pad.rotation);
+    let slot = drill.slot_length.map_or(0, |length| length.min(FAR));
+    let half = model::Point::new((slot - diameter).max(0) / 2, 0);
+    let angle = [pad.rotation, drill.slot_rotation]
+        .into_iter()
+        .filter(|angle| angle.is_finite())
+        .sum();
+    let [from, to] = [center - half, center + half].map(|end| point(end.rotated(center, angle)));
     let least = edges(land)
-        .flat_map(|(a, b)| edges(hole).map(move |(c, d)| distance_squared(a, b, c, d)))
+        .map(|(a, b)| distance_squared(a, b, from, to))
         .fold(f64::INFINITY, f64::min);
     // A distance fits: coordinates are below `FAR`.
-    least.sqrt().floor() as i64 + TOLERANCE
+    ((least.sqrt() - diameter as f64 / 2.0).floor() as i64).max(0)
 }
 
 /// The long axis of a rectangular pad, 1000 long.
@@ -596,6 +605,33 @@ mod tests {
             points.reverse();
         }
         Contour::from_points(&points.map(model_point))
+    }
+
+    #[test]
+    fn the_ring_of_a_slot_is_measured_at_its_thinnest_place() {
+        let mut pad = Pad {
+            position: model::Point::new(3_000_000, -1_000_000),
+            rotation: 90.0,
+            ..Pad::default()
+        };
+        // 2 x 1 mm, turned by the pad.
+        let land = [[-500_000, -1_000_000], [500_000, 1_000_000]];
+        let [x, y] = point(pad.position);
+        let [[left, low], [right, high]] = land.map(|[dx, dy]| [x + dx, y + dy]);
+        let land = [[left, low], [right, low], [right, high], [left, high]];
+        let mut drill = Drill {
+            diameter: 600_000,
+            slot_length: None,
+            slot_rotation: 0.0,
+            offset: model::Point::ZERO,
+            plated: true,
+        };
+        assert_eq!(ring_width(&land, &drill, &pad), 200_000);
+        drill.slot_length = Some(1_700_000);
+        assert_eq!(ring_width(&land, &drill, &pad), 150_000);
+        // The slot is now across the land and leaves it.
+        pad.rotation = 0.0;
+        assert_eq!(ring_width(&land, &drill, &pad), 0);
     }
 
     /// AR-BRD-7, AR-PR-6
