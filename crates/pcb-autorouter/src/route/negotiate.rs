@@ -14,7 +14,7 @@ use super::{
 use crate::geometry::{Bounds, drills_separate, trace_clearance_violated};
 use crate::grid::Grid;
 use crate::protocol::NegotiationMetrics;
-use crate::router::CancelToken;
+use crate::router::Stop;
 use crate::search::{Scratch, Search, anchors, quick};
 
 /// Free space around the two groups of a link, in steps of the grid. The second is for links that found no way.
@@ -125,7 +125,7 @@ pub(super) fn negotiate(
     order: &[usize],
     laid: Option<&[Option<Copper>]>,
     boards: &mut Option<Boards>,
-    cancel: &CancelToken,
+    stop: &Stop,
 ) -> (Option<Laid>, NegotiationMetrics) {
     let started = crate::clock::Instant::now();
     let mut metrics = NegotiationMetrics::default();
@@ -145,7 +145,7 @@ pub(super) fn negotiate(
         let area = area(request, bounds, &tasks);
         Boards {
             bounds: area,
-            grids: free(request, geometry, area, &tasks, cancel),
+            grids: free(request, geometry, area, &tasks, stop),
         }
     });
     tasks.retain(|task| known.grids.contains_key(&sizes(task.net)));
@@ -172,7 +172,7 @@ pub(super) fn negotiate(
             Some(copper)
         })
         .collect();
-    keep(&field, &mut tasks, cancel);
+    keep(&field, &mut tasks, stop);
     let missing = |tasks: &[Task<'_>], routes: &[Option<Copper>]| -> usize {
         tasks
             .iter()
@@ -197,11 +197,11 @@ pub(super) fn negotiate(
         let mut waiting: Vec<usize> = (0..tasks.len())
             .filter(|&task| tasks[task].open || crosses(&conflicts, task))
             .collect();
-        if waiting.is_empty() || cancel.is_cancelled() || metrics.expanded > EXPANSIONS {
+        if waiting.is_empty() || stop.ended() || metrics.expanded > EXPANSIONS {
             break;
         }
         metrics.rounds += 1;
-        while !waiting.is_empty() && !cancel.is_cancelled() {
+        while !waiting.is_empty() && !stop.ended() {
             // Two nets that cross do not move at the same time: both would give way.
             let mut batch: Vec<usize> = Vec::new();
             waiting.retain(|&task| {
@@ -535,7 +535,7 @@ fn free(
     geometry: &Geometry<'_>,
     bounds: Bounds,
     tasks: &[Task<'_>],
-    cancel: &CancelToken,
+    stop: &Stop,
 ) -> BTreeMap<Sizes, Grid> {
     let mut boards = BTreeMap::new();
     let layers: Vec<usize> = (0..request.layers.len())
@@ -587,7 +587,7 @@ fn free(
             })
             .collect();
         let grids = parallel(&tiles, |&corner| {
-            if cancel.is_cancelled() {
+            if stop.ended() {
                 return None;
             }
             Grid::build_large(
@@ -654,7 +654,7 @@ fn changes(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Vec<(u
 }
 
 /// Builds the windows that fit in memory. Of the others it keeps what is not in the grid of the board.
-fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], cancel: &CancelToken) {
+fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop) {
     let mut jobs = Vec::new();
     let mut total = 0;
     for (index, task) in tasks.iter().enumerate() {
@@ -674,7 +674,7 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], cancel: &CancelToken) {
         }
     }
     let kept = parallel(&jobs, |&(task, link, fits)| {
-        if cancel.is_cancelled() {
+        if stop.ended() {
             return (None, None);
         }
         let task = &tasks[task];
@@ -1209,7 +1209,7 @@ mod tests {
         let link = task.links[0].range;
         let window = link.grow(request.grid_nm * (REACH[1] - REACH[0]));
         let board = Bounds::polygon(&request.outline);
-        let never = CancelToken::default();
+        let never = Stop::default();
         let free = free(&request, &geometry, board, &[task], &never);
         let whole = &free[&sizes(net)];
         assert_eq!([whole.width, whole.height], [2001, 2001]);

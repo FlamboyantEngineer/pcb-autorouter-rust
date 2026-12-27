@@ -114,7 +114,7 @@ pub struct Request {
     /// Look for shorter routes with fewer vias and corners afterwards, in [`Reply::quality_routes`](super::Reply::quality_routes).
     #[serde(default)]
     pub optimize: bool,
-    /// Time for that clean-up. `None`: 250 ms.
+    /// Time for that clean-up, beside its limit on the work. With one, the result depends on how fast the machine is.
     #[serde(default)]
     pub optimization_budget_ms: Option<u32>,
 }

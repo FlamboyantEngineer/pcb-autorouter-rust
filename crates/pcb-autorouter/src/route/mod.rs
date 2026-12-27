@@ -7,7 +7,6 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     thread,
-    time::Duration,
 };
 
 use crate::clock::Instant;
@@ -20,7 +19,7 @@ use crate::protocol::{
     OptimizationMetrics, PadBreakout, Pass, Point, QualityRoute, Reply, Request, Ripup, Terminal,
     Track, Unresolved, VERSION, Via, WindowProfile,
 };
-use crate::router::CancelToken;
+use crate::router::Stop;
 use crate::search::{Anchor, Frontier, Path, Search, anchors};
 
 const BATCH_NETS: usize = 32;
@@ -28,7 +27,6 @@ const BATCH_NODES: usize = 120_000;
 const SEARCH_REACH: [i64; 3] = [8, 24, 64];
 const POWER_WINDOW_LIMIT: usize = 320;
 const POWER_NODE_LIMIT: usize = 4_000_000;
-const POWER_TIME_LIMIT: Duration = Duration::from_secs(60);
 /// What each group adds to the two limits above in the second round, since each needs a link: a
 /// request may have 1,024.
 const POWER_WINDOWS_PER_GROUP: usize = 2;
@@ -36,7 +34,7 @@ const POWER_NODES_PER_GROUP: usize = 20_000;
 /// Coarse plans of a net in the first round.
 const FIRST_CORRIDORS: usize = 4;
 /// In the second round, coarse plans without a result that a net, and each of its groups, gets. One that is blocked fails
-/// in some milliseconds, one that is only large can take the 4 s of a plan.
+/// in some milliseconds, one that is only large can take some seconds.
 const CORRIDOR_FAILURES: usize = 16;
 const CORRIDOR_FAILURES_PER_GROUP: usize = 4;
 /// Further searches of a window whose path has two holes too close to each other.
@@ -47,7 +45,10 @@ const PROFILE_WINDOWS: usize = 2;
 const MOVEMENT_JOB_LIMIT: usize = 16;
 const SIGNAL_NODE_LIMIT: usize = 20_000_000;
 const SIGNAL_WINDOW_LIMIT: usize = 512;
-const SIGNAL_TIME_LIMIT: Duration = Duration::from_secs(90);
+/// Grid nodes of all tries of a net. In the second round a try gets what is left of them.
+const NET_NODES: usize = 60_000_000;
+/// Ideas that the clean-up checks in one job. One takes some microseconds.
+const CLEANUP_PROBES: usize = 20_000;
 const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
 mod circuit;
 mod corridor;
@@ -84,7 +85,6 @@ struct Connection<'a, 'b> {
 struct Limits {
     windows: usize,
     nodes: usize,
-    deadline: Instant,
 }
 
 /// The coarse plans of a net that led to nothing.
@@ -148,7 +148,7 @@ pub(crate) struct Job {
     second_round: bool,
     /// The nets for which a second round has more to try.
     postponed: Vec<bool>,
-    cancel: CancelToken,
+    stop: Stop,
     #[cfg(test)]
     simulate_batches: bool,
 }
@@ -165,14 +165,14 @@ impl Job {
     #[cfg(test)]
     pub(crate) fn new(backend: Backend) -> Result<Self, Error> {
         let options = crate::gpu::test_options(|key| std::env::var(key).ok());
-        Self::start(backend, None, &options, CancelToken::default())
+        Self::start(backend, None, &options, Stop::default())
     }
 
     pub(crate) fn start(
         backend: Backend,
         cached: Option<Arc<Gpu>>,
         options: &GpuOptions,
-        cancel: CancelToken,
+        stop: Stop,
     ) -> Result<Self, Error> {
         let selection_reason = match backend {
             Backend::Auto => {
@@ -217,7 +217,7 @@ impl Job {
             overlay_revision: 0,
             second_round: false,
             postponed: Vec::new(),
-            cancel,
+            stop,
             #[cfg(test)]
             simulate_batches: false,
         })
@@ -563,7 +563,7 @@ impl Job {
             &nets,
             Some(routes),
             &mut boards.filter(|_| fixed.iter().all(Option::is_none)),
-            &self.cancel,
+            &self.stop,
         );
         self.metrics.rescue = Some(metrics);
         for (index, copper) in laid.into_iter().flatten() {
@@ -585,19 +585,18 @@ impl Job {
         self.postponed[index] = true;
     }
 
-    /// The time that a net still has. Both rounds share its limit.
-    fn time_left(&self, index: usize, limit: Duration) -> Duration {
+    /// The grid nodes for a try of a net that may use `limit` of them.
+    fn nodes_left(&self, index: usize, limit: usize) -> usize {
         if !self.second_round {
             return limit;
         }
-        let used = u64::try_from(self.profiles[index].elapsed_us).unwrap_or(u64::MAX);
-        limit.saturating_sub(Duration::from_micros(used))
+        limit.min(NET_NODES.saturating_sub(self.profiles[index].grid_nodes))
     }
 
     fn spent(&self, limits: Limits) -> bool {
         self.attempt.windows_built >= limits.windows
             || self.attempt.grid_nodes >= limits.nodes
-            || Instant::now() >= limits.deadline
+            || self.stop.finished()
     }
 
     /// Searches one window and lays the path. A failure adds to the evidence of the net. Returns
@@ -754,7 +753,7 @@ impl Job {
         prepare_us: u128,
         inspect_frontier: bool,
     ) -> Result<(Option<Path>, Vec<Frontier>), Error> {
-        if self.cancel.is_cancelled() {
+        if self.stop.cancelled() {
             return Err(Error::Cancelled);
         }
         if search.is_empty() {
@@ -868,7 +867,7 @@ impl Job {
                     &nets,
                     None,
                     &mut boards,
-                    &self.cancel,
+                    &self.stop,
                 );
                 drop(geometry);
                 if has_shifted() || routes.iter().any(Option::is_some) {
@@ -878,7 +877,7 @@ impl Job {
                 for (index, copper) in laid.into_iter().flatten() {
                     routes[index] = copper;
                 }
-                if self.cancel.is_cancelled() {
+                if self.stop.cancelled() {
                     return Err(Error::Cancelled);
                 }
             }
@@ -900,7 +899,7 @@ impl Job {
                 pair_attempted[pair_index] = true;
                 let pair = &request.differential_pairs[pair_index];
                 let members = pair_members[pair_index];
-                if self.cancel.is_cancelled() {
+                if self.stop.cancelled() {
                     return Err(Error::Cancelled);
                 }
                 for member in members {
@@ -1026,7 +1025,7 @@ impl Job {
                 boards.filter(|_| !has_shifted()),
             );
         }
-        if self.cancel.is_cancelled() {
+        if self.stop.cancelled() {
             return Err(Error::Cancelled);
         }
         let routed: Vec<bool> = unresolved.iter().map(Option::is_none).collect();
@@ -1065,9 +1064,9 @@ impl Job {
                 &order,
                 &routes,
                 moves.is_empty() && unresolved.iter().all(Option::is_none),
-                &self.cancel,
+                &self.stop,
             );
-            if self.cancel.is_cancelled() {
+            if self.stop.cancelled() {
                 return Err(Error::Cancelled);
             }
             self.metrics.optimization = Some(metrics);
@@ -1538,16 +1537,8 @@ impl Job {
             .and(routes[index].as_ref())
             .cloned()
             .unwrap_or_default();
-        let deadline = Instant::now() + self.time_left(index, POWER_TIME_LIMIT);
-        let circuit = self.prepare_circuit(
-            request,
-            net,
-            bounds,
-            &layers,
-            &mut geometry,
-            &mut copper,
-            deadline,
-        )?;
+        let circuit =
+            self.prepare_circuit(request, net, bounds, &layers, &mut geometry, &mut copper)?;
         let Some(circuit::Circuit { groups, stranded }) = circuit else {
             let reason = self.route_groups(
                 request,
@@ -1558,7 +1549,6 @@ impl Job {
                 &net.groups,
                 &mut copper,
                 &mut geometry,
-                deadline,
             )?;
             return Ok((copper, reason));
         };
@@ -1572,7 +1562,6 @@ impl Job {
             &groups,
             &mut copper,
             &mut geometry,
-            deadline,
         )?;
         copper.branches.clear();
         let rail = groups.concat();
@@ -1591,7 +1580,6 @@ impl Job {
                     island,
                     &rail,
                     &mut copper,
-                    deadline,
                 )?
             {
                 copper.incomplete = true;
@@ -1617,7 +1605,6 @@ impl Job {
         island: &circuit::Island,
         rail: &[Terminal],
         copper: &mut Copper,
-        deadline: Instant,
     ) -> Result<bool, Error> {
         let request = board.request;
         // The island and the end at the rail are open here. The other pairs stay closed.
@@ -1648,7 +1635,6 @@ impl Job {
             layers,
             copper,
             &mut geometry,
-            deadline,
         )?;
         copper.branches.clear();
         if reason.is_some() {
@@ -1678,14 +1664,13 @@ impl Job {
         groups: &[Vec<Terminal>],
         copper: &mut Copper,
         geometry: &mut Geometry<'a>,
-        deadline: Instant,
     ) -> Result<Option<String>, Error> {
         if groups.len() < 2 {
             return Ok(None);
         }
         if power_forest(net) {
             return self.route_power_forest(
-                request, net, index, groups, bounds, layers, copper, geometry, deadline,
+                request, net, index, groups, bounds, layers, copper, geometry,
             );
         }
         let filtered;
@@ -1708,8 +1693,7 @@ impl Job {
         };
         let limits = Limits {
             windows: SIGNAL_WINDOW_LIMIT,
-            nodes: SIGNAL_NODE_LIMIT,
-            deadline: Instant::now() + self.time_left(index, SIGNAL_TIME_LIMIT),
+            nodes: self.nodes_left(index, SIGNAL_NODE_LIMIT),
         };
         let whole_board = grid_extent(bounds, bounds, request.grid_nm, request.grid_origin_nm);
         let required = groups.len() - 1;
@@ -1907,13 +1891,12 @@ impl Job {
         layers: &[usize],
         copper: &mut Copper,
         geometry: &mut Geometry<'a>,
-        deadline: Instant,
     ) -> Result<Option<String>, Error> {
         let started = Instant::now();
         let groups = usable_groups(net, terminals, geometry);
         let mut pairs = BinaryHeap::new();
         for (a, first) in groups.iter().enumerate() {
-            if Instant::now() >= deadline {
+            if self.stop.finished() {
                 break;
             }
             if first.is_empty() {
@@ -1942,8 +1925,8 @@ impl Job {
             windows: self.attempt.windows_built
                 + POWER_WINDOW_LIMIT
                 + extra * POWER_WINDOWS_PER_GROUP,
-            nodes: self.attempt.grid_nodes + POWER_NODE_LIMIT + extra * POWER_NODES_PER_GROUP,
-            deadline,
+            nodes: self.attempt.grid_nodes
+                + self.nodes_left(index, POWER_NODE_LIMIT + extra * POWER_NODES_PER_GROUP),
         };
         let mut corridor_failures = CorridorFailures::new(groups.len());
         let mut budget_hit = false;
@@ -2065,12 +2048,12 @@ fn optimize_routes(
     order: &[usize],
     routes: &[Option<Copper>],
     eligible: bool,
-    cancel: &CancelToken,
+    stop: &Stop,
 ) -> (Vec<QualityRoute>, OptimizationMetrics) {
     let request = board.request;
     let started = Instant::now();
-    let deadline =
-        started + Duration::from_millis(request.optimization_budget_ms.unwrap_or(250).into());
+    let stop = stop.within(request.optimization_budget_ms);
+    let mut probes = CLEANUP_PROBES;
     let mut alternatives: Vec<(usize, QualityRoute)> = Vec::new();
     let mut metrics = OptimizationMetrics::default();
     // Keep the baseline intact so native validation can fall back safely.
@@ -2094,8 +2077,8 @@ fn optimize_routes(
         {
             continue;
         }
-        if Instant::now() >= deadline || cancel.is_cancelled() {
-            metrics.deadline_reached = true;
+        if stop.ended() || probes == 0 {
+            metrics.deadline_reached |= stop.ended();
             continue;
         }
         let candidate = {
@@ -2114,10 +2097,11 @@ fn optimize_routes(
                 &geometry,
                 &copper.tracks,
                 &copper.vias,
-                deadline,
+                &stop,
+                &mut probes,
             )
         };
-        metrics.deadline_reached |= Instant::now() >= deadline;
+        metrics.deadline_reached |= stop.ended();
         if let Some(candidate) = candidate {
             let after = crate::quality::measure(&candidate.tracks, &candidate.vias);
             metrics.after.tracks -= before.tracks - after.tracks;
@@ -2128,6 +2112,7 @@ fn optimize_routes(
         }
     }
     metrics.proposed_nets = alternatives.len();
+    metrics.probes = CLEANUP_PROBES - probes;
     metrics.elapsed_us = started.elapsed().as_micros();
     (
         alternatives
@@ -2170,7 +2155,7 @@ fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
         &[0],
         &routes,
         true,
-        &CancelToken::new(),
+        &Stop::default(),
     );
     assert!(alternatives.is_empty() && metrics.deadline_reached);
     assert_eq!(metrics.before.tracks, metrics.after.tracks);
@@ -2181,7 +2166,7 @@ fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
         &[0],
         &routes,
         true,
-        &CancelToken::new(),
+        &Stop::default(),
     );
     assert_eq!(metrics.proposed_nets, 1);
     assert_eq!((metrics.before.tracks, metrics.after.tracks), (4, 3));
@@ -2195,7 +2180,7 @@ fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
         &[0],
         &routes,
         true,
-        &CancelToken::new(),
+        &Stop::default(),
     );
     assert_eq!(alternatives, []);
 }
@@ -2757,7 +2742,7 @@ fn accept_path<'a>(
 }
 
 #[test]
-fn both_rounds_of_a_net_share_its_time() {
+fn both_rounds_of_a_net_share_its_grid_nodes() {
     let square = |side: i64| vec![[0, 0], [side, 0], [side, side], [0, side]];
     let end = |x_nm| {
         vec![Terminal {
@@ -2769,12 +2754,9 @@ fn both_rounds_of_a_net_share_its_time() {
     };
     let mut request = Request::new(square(10_000_000), vec!["F".to_owned()]);
     let bounds = Bounds::polygon(&request.outline);
-    for (groups, limit) in [
-        (vec![end(2_000_000), end(8_000_000)], SIGNAL_TIME_LIMIT),
-        (
-            vec![end(2_000_000), end(5_000_000), end(8_000_000)],
-            POWER_TIME_LIMIT,
-        ),
+    for groups in [
+        vec![end(2_000_000), end(8_000_000)],
+        vec![end(2_000_000), end(5_000_000), end(8_000_000)],
     ] {
         let power = groups.len() > 2;
         request.nets = vec![Net {
@@ -2788,16 +2770,16 @@ fn both_rounds_of_a_net_share_its_time() {
             ..Net::default()
         }];
         for (second_round, used, routed) in [
-            (false, limit, true),
-            (true, limit / 2, true),
-            (true, limit, false),
+            (false, NET_NODES, true),
+            (true, NET_NODES / 2, true),
+            (true, NET_NODES, false),
         ] {
             let mut job = Job::new(Backend::Cpu).unwrap();
             job.second_round = second_round;
             job.evidence = vec![planner::Evidence::default()];
             job.postponed = vec![false];
             job.profiles = vec![NetProfile {
-                elapsed_us: used.as_micros(),
+                grid_nodes: used,
                 ..NetProfile::default()
             }];
             let (_, reason) = job

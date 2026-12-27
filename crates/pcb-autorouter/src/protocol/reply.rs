@@ -286,7 +286,9 @@ pub struct OptimizationMetrics {
     pub proposed_nets: usize,
     /// Time it took.
     pub elapsed_us: u128,
-    /// It ran out of time.
+    /// Ideas for simpler routes that it checked. A job has at most 20,000.
+    pub probes: usize,
+    /// It ran out of time. Only a job with a time limit can.
     pub deadline_reached: bool,
 }
 

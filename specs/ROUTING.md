@@ -93,19 +93,20 @@
 
 ## Limits
 
-The seconds of a net are for both rounds together, the counts for each of its tries. A cancelled job stops before its next
-window, in the second round too.
+The router counts work, not seconds, so that a slow or busy machine gives the same result. The counts are for each try of a
+net. All its tries together may use 60 million grid points before the second round gives it no more. A cancelled job stops
+before its next window, in the second round too.
 
 | What | Limit | When it is reached |
 | --- | --- | --- |
-| Signal net | 90 s, 512 windows, 20 million grid points | the net stays open, `search_budget` |
-| Power net | 60 s, 320 windows, 4 million grid points; in the second round 2 windows and 20,000 points more for each group | the net stays open, `search_budget` |
-| Coarse plan of a connection | 4 s; 48 windows in the first round, 16 more than the plan has pieces in the second | the net stays open |
+| Signal net | 512 windows, 20 million grid points | the net stays open, `search_budget` |
+| Power net | 320 windows, 4 million grid points; in the second round 2 windows and 20,000 points more for each group | the net stays open, `search_budget` |
+| Coarse plans of a connection | 4 million grid points; 48 windows in the first round, 16 more than the plan has pieces in the second | the net stays open |
 | Coarse plans of a signal net in the first round | 4 | the second round goes on |
 | Coarse plans without a result in the second round | 16 for a net, 4 for one of its groups | the net stays open |
 | Searches for the pairs of a net | 8 for each pair and each way to the rail, and 96 more for all; 30,000 grid points each | the second round goes on |
 | Laying all nets at once, each time | 600 million search states, windows of 6 million grid points | the best result so far counts |
-| Clean-up | `optimization_budget_ms`, 250 ms by default | the rest keeps its first version |
+| Clean-up | 64 ideas for a net, 20,000 for the job; `optimization_budget_ms`, when it is set | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
 | Way of a differential pair to the side | 64 grid steps | the pair stays open |

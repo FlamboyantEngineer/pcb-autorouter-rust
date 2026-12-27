@@ -4,9 +4,8 @@ use crate::octilinear::{HEADINGS, INF, NO_HEADING, VIA_COST};
 use crate::search::heading;
 
 use super::{
-    Anchor, Bounds, Connection, Copper, Duration, Error, Geometry, Grid, HashSet, Instant, Job,
-    Limits, Path, Point, Request, Search, Terminal, Track, anchors, cross, distance,
-    routing_layers,
+    Anchor, Bounds, Connection, Copper, Error, Geometry, Grid, HashSet, Instant, Job, Limits, Path,
+    Point, Request, Search, Terminal, Track, anchors, cross, distance, routing_layers,
 };
 
 const COARSE_NODES: usize = 12_000;
@@ -24,7 +23,8 @@ const ESCAPE_TERMINALS: usize = 4;
 /// Coarse steps around a pad where its way to the coarse grid is looked for.
 const ESCAPE_REACH: [i64; 2] = [2, 1];
 const CORRIDOR_ALTERNATIVES: usize = 3;
-const CORRIDOR_TIME_LIMIT: Duration = Duration::from_secs(4);
+/// Grid nodes of all plans of a connection.
+const CORRIDOR_NODES: usize = 4_000_000;
 const DEMAND_TILE_NM: i64 = 2_000_000;
 
 #[derive(Clone, Copy)]
@@ -115,6 +115,10 @@ impl Job {
             ..
         } = *corridor;
         let started = Instant::now();
+        let limits = Limits {
+            nodes: limits.nodes.min(self.attempt.grid_nodes + CORRIDOR_NODES),
+            ..limits
+        };
         let Some((first, last)) = start
             .iter()
             .flat_map(|first| end.iter().map(move |last| (*first, *last)))
@@ -129,10 +133,10 @@ impl Job {
         let mut previous_coarse = None;
         let mut first_budget = FIRST_REFINEMENT_WINDOWS;
         for alternative in 0..CORRIDOR_ALTERNATIVES {
-            if self.cancel.is_cancelled() {
+            if self.stop.cancelled() {
                 return Err(Error::Cancelled);
             }
-            if started.elapsed() >= CORRIDOR_TIME_LIMIT || self.spent(limits) {
+            if self.spent(limits) {
                 break;
             }
             let planning = Instant::now();
@@ -263,15 +267,8 @@ impl Job {
                 pitch: preference_pitch,
                 escapes: [first, second],
             };
-            let failed = self.refine_corridor(
-                corridor,
-                &plan,
-                &mut first_budget,
-                limits,
-                started,
-                copper,
-                geometry,
-            )?;
+            let failed =
+                self.refine_corridor(corridor, &plan, &mut first_budget, limits, copper, geometry)?;
             if let Some(failed) = failed {
                 avoid.push(failed);
                 if first_budget == 0 {
@@ -314,7 +311,7 @@ impl Job {
         let pitch = coarse.pitch();
         let mut reached = Vec::new();
         for (terminal_index, terminal) in terminals.iter().enumerate().take(ESCAPE_TERMINALS) {
-            if self.cancel.is_cancelled() {
+            if self.stop.cancelled() {
                 return Err(Error::Cancelled);
             }
             let at = terminal.position();
@@ -391,7 +388,6 @@ impl Job {
         plan: &Plan,
         first_budget: &mut usize,
         limits: Limits,
-        started: Instant,
         copper: &mut Copper,
         geometry: &mut Geometry<'a>,
     ) -> Result<Option<Point>, Error> {
@@ -445,7 +441,7 @@ impl Job {
             let widest = (seam.is_none() && plan.escapes[0] || next.is_none() && plan.escapes[1])
                 .then_some(escape);
             for margin in [8, 20].into_iter().chain(widest) {
-                if *budget == 0 || started.elapsed() >= CORRIDOR_TIME_LIMIT || self.spent(limits) {
+                if *budget == 0 || self.spent(limits) {
                     return Ok(Some(b));
                 }
                 *budget -= 1;

@@ -19,8 +19,9 @@ its requirement and its tests in the same pull request.
 ## Conventions
 
 - **AR-CORE-1** Lengths are whole nanometres. The router does not care which way Y points.
-- **AR-CORE-2** The same request gives the same tracks and vias, as long as no time limit is reached.
-  The time limits are in [ROUTING.md](ROUTING.md#limits).
+- **AR-CORE-2** The same request gives the same tracks and vias, however fast the machine is: the
+  [limits](ROUTING.md#limits) count work. Only a time limit that the host sets, and the 15 s after which a GPU counts as
+  failed, look at a clock.
 - **AR-CORE-3** The library opens no file, starts no program, reads no environment variable and uses no
   network. Without the feature `gpu` it builds for `wasm32-unknown-unknown`. There is no clock there:
   time limits do not end a job, and all times in the metrics are zero.
