@@ -185,6 +185,7 @@ pub(crate) fn crosses_boundary(a: Point, b: Point, polygon: &[Point], margin: i6
 #[derive(Clone)]
 enum Shape<'a> {
     Polygon(&'a Polygon),
+    /// Endpoints and full width, including an odd nanometre.
     Stroke(Point, Point, i64),
     NativeTrack {
         track: &'a StraightTrack,
@@ -359,11 +360,6 @@ impl<'a> Layer<'a> {
                         || inside(b, polygon)
                         || near_boundary(a, b, polygon, radius, clearance)
                 }
-                Shape::Stroke(c, d, half_width) => too_near(
-                    distance_squared(a, b, c, d),
-                    (margin + half_width) as f64,
-                    clearance,
-                ),
                 Shape::NativeTrack { track, .. } => trace_clearance_violated(
                     a,
                     b,
@@ -377,13 +373,16 @@ impl<'a> Layer<'a> {
                     end,
                     width: track_width,
                     ..
-                } => trace_clearance_violated(a, b, start, end, width + track_width, clearance),
+                }
+                | Shape::Stroke(start, end, track_width) => {
+                    trace_clearance_violated(a, b, start, end, width + track_width, clearance)
+                }
             }
         })
     }
 }
 
-fn trace_clearance_violated(
+pub(crate) fn trace_clearance_violated(
     a: Point,
     b: Point,
     c: Point,
@@ -717,7 +716,7 @@ impl<'a> Geometry<'a> {
         let bounds = Bounds::between(via.at, via.at).grow(radius);
         for layer in &mut self.layers {
             layer.add(Copper {
-                shape: Shape::Stroke(via.at, via.at, radius),
+                shape: Shape::Stroke(via.at, via.at, via.diameter_nm),
                 net: &via.net,
                 clearance,
                 bounds,
@@ -743,7 +742,7 @@ impl<'a> Geometry<'a> {
                 .expect("decoupling layer");
             let radius = (track.width_nm + 1) / 2;
             self.layers[layer].add(Copper {
-                shape: Shape::Stroke(track.start, track.end, radius),
+                shape: Shape::Stroke(track.start, track.end, track.width_nm),
                 net: "",
                 clearance: 0,
                 bounds: Bounds::between(track.start, track.end).grow(radius),
@@ -1131,12 +1130,22 @@ mod tests {
 
     #[test]
     fn a_via_and_a_track_keep_the_same_distance_in_both_orders() {
-        let request = board();
+        for extra in [0, 1] {
+            check_via_spacing(extra);
+        }
+    }
+
+    fn check_via_spacing(extra: i64) {
+        let mut request = board();
+        for net in &mut request.nets {
+            net.via_diameter_nm += extra;
+            net.width_nm += extra;
+        }
         let [a, b] = [&request.nets[0], &request.nets[1]];
         for (nearer, clear) in [(0, true), (1, false)] {
             let ends = [[10 * NM, 50 * NM], [90 * NM, 50 * NM]];
-            // Radii of 0.3 mm and 0.1 mm and the clearance of 0.2 mm.
-            let at = [50 * NM, 56 * NM - nearer];
+            // Two extra half nanometres together add one nanometre.
+            let at = [50 * NM, 56 * NM + extra - nearer];
             let track = Track {
                 net: b.name.clone(),
                 layer: "F".into(),
@@ -1156,8 +1165,7 @@ mod tests {
             let mut with_via = Geometry::new(&request);
             with_via.add_via(&via, b.clearance_nm);
             assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
-            // Two vias: 0.6 mm and the clearance between their centres.
-            let next = [at[0] + 8 * NM - nearer, at[1]];
+            let next = [at[0] + 8 * NM + extra - nearer, at[1]];
             assert_eq!(with_via.via_clear(a, next), clear);
         }
     }
