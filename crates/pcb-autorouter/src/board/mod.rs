@@ -207,10 +207,13 @@ impl BoardOptions {
     /// Gives the tracks of all nets this width, in nanometres, whatever their class or their own sizes say. Those with
     /// an [`impedance`](Self::impedance) keep the width of that.
     pub fn set_width(&mut self, width: i64) {
-        self.rules.width = width;
         let own = self.class_rules.values_mut();
-        for rules in own.chain(self.net_rules.values_mut()) {
+        let own = own.chain(self.net_rules.values_mut());
+        for rules in std::iter::once(&mut self.rules).chain(own) {
             rules.width = width;
+            if let Some(pair) = &mut rules.pair {
+                pair.width = width;
+            }
         }
     }
 }

@@ -60,6 +60,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
   rule limits the delay, contradicts itself or has a limit below 0. Of several rules of one kind only one applies to a
   net: the one with the lowest priority number, and among those without a number the last one.
   `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
+  Lengths stay up to 0.1 mm, or a quarter of the range, inside the limits, since design tools measure the way inside a pad in
+  other ways.
 - **AR-BRD-17** A net in `impedance` has the given width on each of the given layers and uses no other, in the fast pass. A
   pair has the given gap there too. A net of two pads is one track without a branch. Each layer has to be beside
   a ground plane as in AR-BRD-16. Otherwise the net stays open, with the other half of its pair. The library does not
@@ -110,7 +112,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.
 
 - **AR-BRD-25** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
-  the defaults. `Autoroute::route` gives the new copper as changes.
+  the defaults. `Autoroute::route` gives the new copper as changes, and
+  `routed` is the board with them.
 - **AR-BRD-24** `Autoroute` moves nothing on the board, whatever `movable` says.
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.

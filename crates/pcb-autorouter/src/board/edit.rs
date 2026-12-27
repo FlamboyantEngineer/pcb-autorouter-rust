@@ -79,6 +79,9 @@ pub struct Autoroute {
     /// Nets that [`route`](Self::route) laid as a pair or with matched lengths, for
     /// [`Options::bonded`](ecad_edit::Options::bonded).
     pub bonded: Vec<Vec<String>>,
+    /// The board with the new copper of the last call of [`route`](Self::route) or [`again`](Self::again), for example
+    /// to [measure](ecad_model::length::compute) it.
+    pub routed: Option<Board>,
     router: Router,
     named: Option<Named>,
     /// The copper given so far, as changes.
@@ -194,6 +197,7 @@ impl Autoroute {
     /// # Errors
     /// As [`route_board_with`].
     pub fn route(&mut self, board: &Snapshot) -> Result<Vec<Change>, Error> {
+        self.routed = None;
         self.open.clear();
         self.mended.clear();
         self.bonded.clear();
@@ -204,6 +208,7 @@ impl Autoroute {
         let mut routed = board.board.clone();
         self.bonded = self.with(&mut routed, &options)?;
         self.laid = new_copper(board, &routed);
+        self.routed = Some(routed);
         Ok(self.laid.clone())
     }
 
@@ -323,6 +328,7 @@ impl Autoroute {
         }
         let changes = new_copper(now, &board);
         self.laid.extend(changes.iter().cloned());
+        self.routed = Some(board);
         changes
     }
 

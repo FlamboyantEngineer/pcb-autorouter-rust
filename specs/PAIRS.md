@@ -34,7 +34,8 @@
   as that is possible. A pad on a layer that the nets may not use can be left there, at four times the cost.
 - **AR-DP-14** Nets with more than two groups are parted into places with one group of each net, the nearest together. The
   places are joined by pairs, the longest link first: its lengths are those of the result, and only it has to keep the
-  limits of AR-DP-5. At a connector with doubled pads, the two pads that make the simplest way are taken. Groups that are left
+  limits of AR-DP-5. At a connector with doubled pads, the two pads that make the simplest way are taken,
+  whichever pads were nearest together. Groups that are left
   over are joined as in any other net. When that fails, the reason is `pair_pads_not_joined`.
 - **AR-DP-15** A pair that is too short for `min_length_nm` or its length group gets teeth of both tracks together, with
   corners of 45 degrees. Between two teeth there is as much space as three track widths, or the clearance. The

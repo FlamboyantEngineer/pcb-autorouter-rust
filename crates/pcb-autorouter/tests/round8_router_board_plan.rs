@@ -611,7 +611,7 @@ fn one_length_rule_of_a_kind_applies_to_a_net() {
             .iter()
             .map(|group| group.max_length_nm)
             .collect();
-        assert_eq!(limits, [Some(mm(expected))]);
+        assert_eq!(limits, [Some(mm(expected - 0.1))]);
     }
     // Each kind has its own, and so does each net.
     let mut board = two();
@@ -637,9 +637,9 @@ fn one_length_rule_of_a_kind_applies_to_a_net() {
     assert_eq!(
         groups,
         [
-            ("A".to_owned(), Some(mm(40.0))),
+            ("A".to_owned(), Some(mm(39.9))),
             ("A B".to_owned(), None),
-            ("B".to_owned(), Some(mm(30.0))),
+            ("B".to_owned(), Some(mm(29.9))),
         ]
     );
 }

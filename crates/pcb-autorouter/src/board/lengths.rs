@@ -57,6 +57,9 @@ pub(super) fn applied(board: &Board) -> Vec<(&LengthRule, BTreeSet<NetId>)> {
         .collect()
 }
 
+/// How far lengths stay from the limits of a rule, where there is room for that.
+const ROOM: i64 = 100_000;
+
 /// The numbers of a rule, inside what a request can hold.
 pub(super) struct Limits {
     pub min: Option<i64>,
@@ -81,6 +84,11 @@ impl Limits {
             return Err("no track can be that long".to_owned());
         }
         let [max, tolerance] = most.map(|limit| limit.map(|limit| limit.min(MAX_LENGTH)));
+        // Design tools measure the way inside a pad in other ways, so nothing is laid right at a limit.
+        let room = max.map_or(i64::MAX, |max| (max - least) / 4).min(ROOM);
+        let max = max.map(|max| max - room);
+        let min = min.map(|min| min + room);
+        let tolerance = tolerance.map(|tolerance| tolerance - ROOM.min(tolerance / 4));
         Ok(Self {
             min,
             target,
@@ -243,7 +251,7 @@ impl Planner<'_> {
                                 ..limits.clone()
                             });
                         }
-                    } else {
+                    } else if !names.is_empty() {
                         names.sort_unstable();
                         self.request.length_matches.push(LengthMatch {
                             nets: names,

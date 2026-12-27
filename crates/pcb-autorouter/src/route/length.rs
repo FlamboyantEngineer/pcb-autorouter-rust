@@ -438,6 +438,9 @@ fn lengthen(
         let height = net.clearance_nm.max(2 * width) as f64;
         missing = meander::bump(line, missing, height, &[1.0, -1.0], &clear);
     }
+    for (_, points) in &mut way.legs {
+        *points = super::coupled::simple(std::mem::take(points));
+    }
     let long = now(&way);
     if long + TOLERANCE_NM < lower || long > upper + TOLERANCE_NM {
         return None;

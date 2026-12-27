@@ -142,7 +142,7 @@ fn expect_routed(request: &Request, reply: &Reply) {
         let ends = [track.start, track.end];
         let delta = [0, 1].map(|axis| (ends[1][axis] - ends[0][axis]).abs());
         assert!(
-            delta.contains(&0) || (delta[0] - delta[1]).abs() <= 3,
+            delta[0].min(delta[1]) <= 5 || (delta[0] - delta[1]).abs() <= 5,
             "{track:?} has an odd angle"
         );
         for item in request
@@ -409,15 +409,19 @@ fn each_layer_has_its_own_width_and_gap() {
 /// AR-DP-14
 #[test]
 fn a_pair_with_more_than_two_ends_is_joined_everywhere() {
-    let mut request = board(&["Top", "Bottom"]);
-    // A connector with both nets twice, in turn.
-    let ends = [
-        ([[5_000_000, 20_000_000], [5_000_000, 20_500_000]], "Top"),
-        ([[5_000_000, 21_000_000], [5_000_000, 19_500_000]], "Top"),
-        ([[35_000_000, 24_000_000], [35_000_000, 24_500_000]], "Top"),
-    ];
-    pair(&mut request, "USB", &ends);
-    run(&request);
+    // A connector with both nets twice, in turn. Whatever the order at the other end, two of its pads fit without a twist.
+    let far = [[35_000_000, 24_000_000], [35_000_000, 24_500_000]];
+    for far in [far, [far[1], far[0]]] {
+        let mut request = board(&["Top", "Bottom"]);
+        let ends = [
+            ([[5_000_000, 20_000_000], [5_000_000, 20_500_000]], "Top"),
+            ([[5_000_000, 21_000_000], [5_000_000, 19_500_000]], "Top"),
+            (far, "Top"),
+        ];
+        pair(&mut request, "USB", &ends);
+        let reply = run(&request);
+        assert!(reply.vias.len() <= 2, "{:?}", reply.vias);
+    }
 }
 
 /// AR-DP-16

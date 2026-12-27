@@ -1111,6 +1111,12 @@ impl Search<'_> {
             for (net, length) in lengths.into_iter().enumerate() {
                 self.even(way, &mut lines, net, goal - length);
             }
+            for line in &mut lines {
+                line.points = line
+                    .points
+                    .each_mut()
+                    .map(|points| simple(std::mem::take(points)));
+            }
             lengths = self.lengths(&lines);
         }
         let fits = lengths
@@ -1424,13 +1430,25 @@ pub(super) fn route(
     links.sort_unstable_by_key(|link| Reverse(*link));
     let mut done = false;
     let mut fixed = vec![false; all_sites.len()];
+    // A site that gave a pad to another one is part of that one.
+    let mut part_of: Vec<usize> = (0..all_sites.len()).collect();
     for (_, from, to) in links {
+        let [from, to] = [from, to].map(|site| part_of[site]);
+        if from == to {
+            continue;
+        }
         let ends = [from, to].map(|site| {
             if fixed[site] {
-                vec![all_sites[site]]
-            } else {
-                choices(nets, all_sites[site], &rest)
+                return vec![all_sites[site]];
             }
+            let mut spare = rest.clone();
+            for (other, groups) in all_sites.iter().enumerate() {
+                if ![from, to].contains(&other) && part_of[other] == other && !fixed[other] {
+                    spare[0].push(groups[0]);
+                    spare[1].push(groups[1]);
+                }
+            }
+            choices(nets, all_sites[site], &spare)
         });
         let result = {
             let sides = [0, 1].map(|net| {
@@ -1498,6 +1516,19 @@ pub(super) fn route(
             }) => {
                 for (site, chosen) in [from, to].into_iter().zip(chosen) {
                     fixed[site] = true;
+                    for other in 0..all_sites.len() {
+                        let groups = all_sites[other];
+                        let gives = (0..2).any(|net| groups[net] == chosen[net]);
+                        if other != site && part_of[other] == other && gives {
+                            for part in &mut part_of {
+                                if *part == other {
+                                    *part = site;
+                                }
+                            }
+                            rest[0].push(groups[0]);
+                            rest[1].push(groups[1]);
+                        }
+                    }
                     for net in 0..2 {
                         let old = std::mem::replace(&mut all_sites[site][net], chosen[net]);
                         if old != chosen[net] {
