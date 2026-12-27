@@ -44,7 +44,9 @@ use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
 pub use packages::PackageKind;
-pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
+pub use pours::{
+    PadJoin, Pour, PourRules, PourSettings, Thermal, add_pours, fill_pours, suggest_pours,
+};
 pub use reason::{BoardError, LengthRuleProblem, OpenReason, PathProblem, SizeProblem};
 pub use select::{NetKind, NetSelect, Unmatched, UnmatchedIn, UnmatchedKind};
 use shapes::{Region, point};
@@ -165,6 +167,8 @@ pub struct BoardOptions {
     pub via_protection: ViaProtection,
     /// How [`fill_pours`] fills pours.
     pub pours: PourRules,
+    /// What is different for single pours, as indices into [`Board::zones`].
+    pub zone_pours: BTreeMap<usize, PourSettings>,
 }
 
 impl Default for BoardOptions {
@@ -205,6 +209,7 @@ impl Default for BoardOptions {
             via_mask: [ViaMask::Covered; 2],
             via_protection: ViaProtection::default(),
             pours: PourRules::default(),
+            zone_pours: BTreeMap::new(),
         }
     }
 }

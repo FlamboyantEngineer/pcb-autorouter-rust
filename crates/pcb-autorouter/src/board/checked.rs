@@ -564,6 +564,14 @@ impl<'a> Work<'a> {
                     piece.net == lost && (piece.pour.is_some() || piece.pad.is_some())
                 })
                 .collect();
+            let own = self.options.zone_pours.iter();
+            let own = own.filter(|(zone, _)| {
+                let zone = self.base.zones.get(**zone);
+                zone.is_some_and(|zone| zone.net == Some(lost))
+            });
+            let own = own.flat_map(|(_, own)| [own.clearance, own.min_width]);
+            let least = (self.options.pours.min_width).max(self.options.rules.clearance);
+            let clearance = own.flatten().fold(least, i64::max);
             let mut near = Vec::new();
             let mut inside = Vec::new();
             for (&net, copper) in state.copper.iter().filter(|(net, _)| **net != lost) {
@@ -574,11 +582,6 @@ impl<'a> Work<'a> {
                     {
                         continue;
                     }
-                    let clearance = self
-                        .options
-                        .pours
-                        .min_width
-                        .max(self.options.rules.clearance);
                     let reach = width / 2.0 + clearance as f64 + SLACK;
                     let parts: BTreeSet<usize> = now
                         .iter()

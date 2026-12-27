@@ -149,7 +149,7 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   that the copper of the chosen nets parted. When the router fails it gives no changes for the nets, and `errors` has the reason.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
-- **AR-BRD-29** `again` finds the pads and nets that the options name by index by their part, number and name, since the lists of
+- **AR-BRD-29** `again` finds the pads, nets, parts, pours and the outline that the options name by index by their name or place, since the lists of
   the board can have another order by then. When a pad of `connection` is gone, that is an error.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
   in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed

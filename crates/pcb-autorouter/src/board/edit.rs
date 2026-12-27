@@ -6,10 +6,11 @@ use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
 use ecad_model::board::{Board, Component, NetId};
 use ecad_model::geometry::Contour;
+use ecad_model::layer::Layer;
 
 use super::{
-    BoardError, BoardOptions, NetKind, NetSelect, OpenReason, PackageKind, Pass, checked,
-    fill_pours, route_board_with,
+    BoardError, BoardOptions, NetKind, NetSelect, OpenReason, PackageKind, Pass, PourSettings,
+    checked, fill_pours, route_board_with,
 };
 use crate::{CancelToken, Error, Router};
 
@@ -116,6 +117,33 @@ impl PartName {
     }
 }
 
+/// A pour in every version of a board: its layer, its net and its place.
+struct ZoneName {
+    layer: Layer,
+    net: Option<String>,
+    at: Point,
+}
+
+impl ZoneName {
+    fn of(board: &Board, zone: usize) -> Option<Self> {
+        let zone = board.zones.get(zone)?;
+        let net = zone.net.and_then(|net| board.nets.get(net));
+        Some(Self {
+            layer: zone.layer,
+            net: net.map(|net| net.name.clone()),
+            at: zone.outline.bbox().center(),
+        })
+    }
+
+    fn find(&self, board: &Board) -> Option<usize> {
+        let zones = (0..board.zones.len()).filter_map(|zone| Some((zone, Self::of(board, zone)?)));
+        let same = zones.filter(|(_, zone)| zone.layer == self.layer && zone.net == self.net);
+        let far = |zone: &Self| zone.at.distance(self.at);
+        let nearest = same.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+        nearest.map(|(index, _)| index)
+    }
+}
+
 /// What the options say by index, for a board where the pads and nets have other places in their lists.
 struct Named {
     /// The chosen nets.
@@ -126,6 +154,7 @@ struct Named {
     vias_in_pads: Vec<PadName>,
     capacitors: Vec<[PadName; 2]>,
     packages: Vec<(PartName, PackageKind)>,
+    zones: Vec<(ZoneName, PourSettings)>,
     kinds: Vec<(String, NetKind)>,
     passes: Vec<(String, Pass)>,
 }
@@ -155,6 +184,9 @@ impl Named {
                 .collect(),
             packages: (options.packages.iter())
                 .filter_map(|(part, kind)| Some((PartName::of(board, *part)?, *kind)))
+                .collect(),
+            zones: (options.zone_pours.iter())
+                .filter_map(|(zone, own)| Some((ZoneName::of(board, *zone)?, own.clone())))
                 .collect(),
             kinds: (options.kinds.iter())
                 .filter_map(|(net, kind)| Some((board.nets.get(*net)?.name.clone(), *kind)))
@@ -193,6 +225,9 @@ impl Named {
                 .collect(),
             packages: (self.packages.iter())
                 .filter_map(|(part, kind)| Some((part.find(board)?, *kind)))
+                .collect(),
+            zone_pours: (self.zones.iter())
+                .filter_map(|(zone, own)| Some((zone.find(board)?, own.clone())))
                 .collect(),
             kinds: (self.kinds.iter())
                 .filter_map(|(net, kind)| Some((board.net_by_name(net)?, *kind)))
@@ -409,8 +444,8 @@ mod tests {
     use std::convert::Infallible;
 
     use ecad_edit::{Access, Applied, ApplyError, BoardIds, Reason, Target, merge, run};
-    use ecad_model::board::{Net, Pad, Track};
-    use ecad_model::geometry::{Contour, Point, Shape, Size};
+    use ecad_model::board::{Net, Pad, Track, Zone};
+    use ecad_model::geometry::{Contour, Point, Shape, Size, mm};
     use ecad_model::layer::Layer;
 
     use super::*;
@@ -614,5 +649,44 @@ mod tests {
         };
         assert_eq!(router.again(&target.0, &[conflict]), []);
         assert_eq!(router.errors.len(), 1);
+    }
+
+    /// AR-BRD-29, AR-BRD-49, AR-PR-12
+    #[test]
+    fn outlines_and_pours_are_found_after_their_lists_changed() {
+        let rect = |x: f64| Contour::rect(Point::from_mm(x, 0.0), Point::from_mm(x + 9.0, 9.0));
+        let zone = |x: f64| Zone {
+            layer: Layer::TOP_COPPER,
+            net: Some(0),
+            outline: rect(x),
+            holes: Vec::new(),
+            fill: Vec::new(),
+            priority: 0,
+            keepout: None,
+            component: None,
+            name: None,
+        };
+        let mut board = Board {
+            outlines: vec![rect(0.0), rect(20.0)],
+            zones: vec![zone(0.0), zone(20.0)],
+            nets: vec![Net::new("GND")],
+            ..Board::default()
+        };
+        let own = PourSettings {
+            clearance: Some(mm(1.0)),
+            ..PourSettings::default()
+        };
+        let options = BoardOptions {
+            outline: Some(1),
+            zone_pours: [(1, own.clone())].into(),
+            ..BoardOptions::default()
+        };
+        let named = Named::new(&options, &board);
+        board.outlines.reverse();
+        board.zones.rotate_right(1);
+        board.zones.insert(0, zone(40.0));
+        let found = named.on(&board, &options).unwrap();
+        assert_eq!(found.outline, Some(0));
+        assert_eq!(found.zone_pours, [(1, own)].into());
     }
 }

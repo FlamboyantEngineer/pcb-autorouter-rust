@@ -107,7 +107,8 @@ assert_eq!(board.tracks.len(), 1);
 ```
 
 `BoardOptions` also has sizes for net classes and nets, the grid, the layers, the nets to route and what to do
-with differential pairs. `Plan::skipped` names the nets that were left out.
+with differential pairs. `outline` chooses one board of a panel, and `zone_pours` has the clearance and the bridges of
+single pours. All of it can be read from JSON. `Plan::skipped` names the nets that were left out.
 
 Choose the nets of each call to route in the order you want, and make pours between two calls:
 

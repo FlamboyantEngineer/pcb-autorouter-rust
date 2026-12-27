@@ -12,8 +12,8 @@ use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::outline::point_in_polygon;
 use pcb_autorouter::board::{
-    BoardError, BoardOptions, Impedance, NetKind, NetRule, NetSelect, Plan, Pour, PourRules,
-    add_pours, fill_pours, route_board, suggest_pours,
+    BoardError, BoardOptions, Impedance, NetKind, NetRule, NetSelect, PadJoin, Plan, Pour,
+    PourRules, PourSettings, add_pours, fill_pours, route_board, suggest_pours,
 };
 use pcb_autorouter::{Error, LengthStatus, route};
 
@@ -618,4 +618,54 @@ fn new_vias_have_the_mask_and_filling_of_the_options() {
         assert_eq!(via.mask_opening(Side::Bottom), Some(mm(0.5)));
         assert_eq!(via.protection, filling);
     }
+}
+
+/// AR-PR-12
+#[test]
+fn each_pour_keeps_its_own_settings() {
+    let mut board = blank(&["GND", "HV"], 2);
+    board.pads = vec![pad(0, 4.0, 2.0), pad(0, 14.0, 2.0)];
+    // One track of another net through both pours.
+    board.tracks = vec![track(1, [0.4, 7.0], [19.6, 7.0])];
+    let zone = |from: f64, to: f64| Zone {
+        layer: Layer::TOP_COPPER,
+        net: Some(0),
+        outline: Contour::rect(Point::from_mm(from, 0.5), Point::from_mm(to, 9.5)),
+        holes: Vec::new(),
+        fill: Vec::new(),
+        priority: 0,
+        keepout: None,
+        component: None,
+        name: None,
+    };
+    board.zones = vec![zone(0.5, 9.0), zone(11.0, 19.5)];
+    let own = PourSettings {
+        clearance: Some(mm(1.0)),
+        pads: Some(PadJoin::Solid),
+        keep_islands: Some(true),
+        ..PourSettings::default()
+    };
+    let options = BoardOptions {
+        zone_pours: [(1, own)].into(),
+        ..BoardOptions::default()
+    };
+    fill_pours(&mut board, &options).unwrap();
+    let [first, second] = board.zones.as_slice() else {
+        panic!("two zones");
+    };
+    // Below the track, whose edge is at 6.9 mm.
+    assert!(filled(first, 4.0, 6.65) && !filled(first, 4.0, 6.75));
+    assert!(filled(second, 14.0, 5.85) && !filled(second, 14.0, 5.95));
+    // The part above the track touches nothing.
+    assert!(!filled(first, 4.0, 9.0) && filled(second, 14.0, 9.0));
+    // A gap at the corner of the first pad, and none at that of the second.
+    assert!(!filled(first, 4.6, 2.4) && filled(second, 14.6, 2.4));
+
+    // Without a clearance of its own, the wider one of its neighbour counts between them.
+    board.nets.push(Net::new("VCC"));
+    board.zones[0].net = Some(2);
+    board.zones[1].outline = Contour::rect(Point::from_mm(8.0, 0.5), Point::from_mm(19.5, 9.5));
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[0], 8.9, 3.0));
+    assert!(!filled(&board.zones[1], 9.95, 3.0) && filled(&board.zones[1], 10.05, 3.0));
 }
