@@ -5,8 +5,8 @@ mod demo;
 
 use ecad_model::Point;
 use ecad_model::board::{
-    Board, Component, KeepOut, Net, Pad, PadKind, PadShape, Track, Via, ViaMask, ViaProtection,
-    Zone,
+    self as model, Board, Component, Islands, KeepOut, Net, Pad, PadKind, PadShape, Thermal, Track,
+    Via, ViaMask, ViaProtection, Zone, ZoneSettings,
 };
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
@@ -677,4 +677,145 @@ fn each_pour_keeps_its_own_settings() {
     fill_pours(&mut board, &options).unwrap();
     assert!(filled(&board.zones[0], 8.9, 3.0));
     assert!(!filled(&board.zones[1], 9.95, 3.0) && filled(&board.zones[1], 10.05, 3.0));
+}
+
+fn plated(net: usize, x: f64, y: f64) -> Pad {
+    Pad {
+        kind: PadKind::ThroughHole,
+        size: Size::new(mm(1.0), mm(1.0)),
+        copper: Some(LayerSpan::THROUGH),
+        drill: Some(ecad_model::board::Drill {
+            diameter: mm(0.5),
+            plated: true,
+            ..Default::default()
+        }),
+        ..pad(net, x, y)
+    }
+}
+
+/// AR-PR-10
+#[test]
+fn a_pour_is_filled_as_its_zone_states() {
+    let mut board = blank(&["GND", "HV"], 2);
+    board.pads = vec![pad(0, 4.0, 2.0), pad(0, 14.0, 2.0)];
+    board.tracks = vec![track(1, [0.4, 7.0], [19.6, 7.0])];
+    let zone = |from: f64, to: f64, clearance: f64| Zone {
+        net: Some(0),
+        settings: Some(ZoneSettings {
+            clearance: Some(mm(clearance)),
+            pads: Some(model::PadJoin::Solid),
+            islands: Some(Islands::Keep),
+            ..ZoneSettings::default()
+        }),
+        ..Zone::new(
+            Layer::TOP_COPPER,
+            Contour::rect(Point::from_mm(from, 0.5), Point::from_mm(to, 9.5)),
+        )
+    };
+    board.zones = vec![zone(0.5, 9.0, 0.3), zone(11.0, 19.5, 1.0)];
+    let mut options = BoardOptions::default();
+    fill_pours(&mut board, &options).unwrap();
+    // Below the track, whose edge is at 6.9 mm.
+    assert!(filled(&board.zones[0], 4.0, 6.55) && !filled(&board.zones[0], 4.0, 6.65));
+    assert!(filled(&board.zones[1], 14.0, 5.85) && !filled(&board.zones[1], 14.0, 5.95));
+    for (zone, x) in board.zones.iter().zip([4.0, 14.0]) {
+        assert!(filled(zone, x + 0.6, 2.4) && filled(zone, x, 9.0));
+    }
+
+    // The host has the last word, value by value.
+    let own = PourSettings {
+        clearance: Some(mm(2.0)),
+        keep_islands: Some(false),
+        ..PourSettings::default()
+    };
+    options.zone_pours = [(1, own)].into();
+    fill_pours(&mut board, &options).unwrap();
+    assert!(filled(&board.zones[0], 4.0, 6.55) && filled(&board.zones[0], 4.0, 9.0));
+    let second = &board.zones[1];
+    assert!(filled(second, 14.0, 4.85) && !filled(second, 14.0, 4.95));
+    assert!(!filled(second, 14.0, 9.3) && filled(second, 14.6, 2.4));
+}
+
+/// AR-PR-13
+#[test]
+fn a_zone_chooses_which_pads_have_bridges_and_which_islands_stay() {
+    let mut board = blank(&["GND", "HV"], 2);
+    board.pads = vec![pad(0, 4.0, 3.0), plated(0, 10.0, 3.0)];
+    // Two islands above the track: a wide one of 38 mm² and one of 5 mm².
+    board.tracks = vec![
+        track(1, [0.4, 7.0], [19.6, 7.0]),
+        track(1, [17.0, 7.0], [17.0, 9.6]),
+    ];
+    let relief = Thermal {
+        gap: mm(0.4),
+        spoke: mm(0.5),
+    };
+    let fill = |board: &mut Board, pads, islands| {
+        board.zones = vec![Zone {
+            net: Some(0),
+            settings: Some(ZoneSettings {
+                pads: Some(pads),
+                islands: Some(islands),
+                ..ZoneSettings::default()
+            }),
+            ..Zone::new(
+                Layer::TOP_COPPER,
+                Contour::rect(Point::from_mm(0.5, 0.5), Point::from_mm(19.5, 9.5)),
+            )
+        }];
+        fill_pours(board, &BoardOptions::default()).unwrap();
+        board.zones[0].clone()
+    };
+    let holes = fill(
+        &mut board,
+        model::PadJoin::ThermalHoles(relief),
+        Islands::RemoveBelow {
+            area: 10_000_000_000_000,
+        },
+    );
+    // At the corner of each pad, and on a bridge of the second.
+    assert!(filled(&holes, 4.6, 3.4) && !filled(&holes, 10.65, 3.6));
+    assert!(filled(&holes, 10.7, 3.2) && filled(&holes, 10.95, 3.6));
+    // 10 mm² is between the two islands.
+    assert!(filled(&holes, 8.0, 8.5) && !filled(&holes, 18.3, 8.5));
+
+    let all = fill(&mut board, model::PadJoin::Thermal(relief), Islands::Keep);
+    assert!(!filled(&all, 4.6, 3.4) && filled(&all, 18.3, 8.5));
+
+    // A via of the net holds the pour; no pad touches it.
+    board.vias = vec![Via {
+        net: Some(0),
+        ..Via::new(Point::from_mm(7.0, 3.0), mm(0.6), mm(0.3))
+    }];
+    let apart = fill(&mut board, model::PadJoin::Apart, Islands::Remove);
+    let clearance = BoardOptions::default().rules.clearance as f64 / 1e6;
+    for edge in [4.5, 10.5] {
+        assert!(!filled(&apart, edge + clearance - 0.02, 3.0));
+        assert!(filled(&apart, edge + clearance + 0.02, 3.0));
+    }
+    assert!(filled(&apart, 7.0, 3.0) && !filled(&apart, 8.0, 8.5));
+}
+
+/// AR-PR-13
+#[test]
+fn a_plane_that_keeps_pads_apart_does_not_join_them() {
+    let mut board = blank(&["GND"], 4);
+    board.pads = vec![plated(0, 4.0, 5.0), plated(0, 16.0, 5.0)];
+    let options = BoardOptions::default();
+    add_pours(&mut board, &[Pour::plane(Layer::Copper(1), 0)], &options).unwrap();
+    assert_eq!(open(&board, &options), [""; 0]);
+
+    board.zones[0].settings = Some(ZoneSettings {
+        pads: Some(model::PadJoin::Apart),
+        ..ZoneSettings::default()
+    });
+    assert_eq!(open(&board, &options), ["GND"]);
+    let routed = route_board(&mut board, &options).unwrap();
+    assert!(
+        routed.reply.unresolved.is_empty(),
+        "{:?}",
+        routed.reply.unresolved
+    );
+    assert_ne!(board.tracks.len(), 0);
+    assert!(!filled(&board.zones[0], 4.55, 5.0) && filled(&board.zones[0], 10.0, 2.0));
 }

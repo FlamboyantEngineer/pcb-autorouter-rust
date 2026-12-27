@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::islands::islands;
 use super::movable;
+use super::pours::ZoneRules;
 use super::shapes::{self, Region};
 use super::{
     BoardOptions, NetSelect, OpenReason, Piece, Plan, Planner, Skipped, Unmatched, fill_pours,
+    is_pour,
 };
 use crate::error::Error;
 use crate::geometry::distance_squared;
@@ -587,14 +589,14 @@ impl<'a> Work<'a> {
                     piece.net == lost && (piece.pour.is_some() || piece.pad.is_some())
                 })
                 .collect();
-            let own = self.options.zone_pours.iter();
-            let own = own.filter(|(zone, _)| {
-                let zone = self.base.zones.get(**zone);
-                zone.is_some_and(|zone| zone.net == Some(lost))
+            let own = self.base.zones.iter().enumerate();
+            let own = own.filter(|(_, zone)| zone.net == Some(lost) && is_pour(zone));
+            let own = own.flat_map(|(index, zone)| {
+                let rules = ZoneRules::of(self.options, index, zone);
+                [rules.clearance, rules.min_width]
             });
-            let own = own.flat_map(|(_, own)| [own.clearance, own.min_width]);
             let least = (self.options.pours.min_width).max(self.options.rules.clearance);
-            let clearance = own.flatten().fold(least, i64::max);
+            let clearance = own.fold(least, i64::max);
             let mut near = Vec::new();
             let mut inside = Vec::new();
             for (&net, copper) in state.copper.iter().filter(|(net, _)| **net != lost) {

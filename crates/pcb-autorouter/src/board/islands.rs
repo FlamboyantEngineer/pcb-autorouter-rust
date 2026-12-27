@@ -34,6 +34,8 @@ pub(super) struct Piece {
     pub pour: Option<usize>,
     /// The pour is not filled yet: only holes reach it.
     pub unfilled: bool,
+    /// The pour keeps away from the pads of its net.
+    pub apart: bool,
     /// The centre of its plated hole or barrel.
     pub barrel: Option<Point>,
 }
@@ -85,10 +87,11 @@ pub(super) fn islands(pieces: &[Piece], claims: &[Claim]) -> BTreeMap<usize, Vec
             .collect();
         let reaches = |pour: usize, other: usize| {
             !pieces[pour].unfilled
-                || pieces[other].barrel.is_some_and(|at| {
-                    let taken = taken.get(&pour).into_iter().flatten();
-                    !taken.copied().any(|region| region.covers(at))
-                })
+                || !(pieces[pour].apart && pieces[other].pad.is_some())
+                    && pieces[other].barrel.is_some_and(|at| {
+                        let taken = taken.get(&pour).into_iter().flatten();
+                        !taken.copied().any(|region| region.covers(at))
+                    })
         };
         for (first, (a, region)) in shapes.iter().enumerate() {
             for (b, other) in &shapes[first + 1..] {

@@ -94,6 +94,21 @@ impl Area {
         Self(grown)
     }
 
+    /// In square nanometres, without the holes.
+    pub fn size(&self) -> f64 {
+        let ring_size = |ring: &Vec<[f64; 2]>| {
+            let next = ring.iter().cycle().skip(1);
+            let double: f64 = (ring.iter().zip(next))
+                .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+                .sum();
+            double.abs() / 2.0
+        };
+        let shapes = self.0.iter().filter_map(|shape| shape.split_first());
+        shapes
+            .map(|(outline, holes)| ring_size(outline) - holes.iter().map(ring_size).sum::<f64>())
+            .sum()
+    }
+
     /// Each connected part.
     pub fn parts(self) -> impl Iterator<Item = Self> {
         self.0.into_iter().map(|shape| Self(vec![shape]))
@@ -247,6 +262,7 @@ mod tests {
         let ring = Area::union([outer.as_slice()]).minus(&Area::union([inner.as_slice()]));
         assert_eq!(ring.model()[0].holes.len(), 1);
         assert!((size(&ring) - 0.96e12).abs() < 1e7);
+        assert!((ring.size() - 0.96e12).abs() < 1e7);
         assert!((size(&Area::polygon(&ring.model()[0])) - 0.96e12).abs() < 1e7);
         // Growing closes the hole from inside.
         assert!((size(&ring.grow(50_000)) - (1e12 + 2e11 + 7.85e9 - 1e10)).abs() < 1e9);

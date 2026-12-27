@@ -32,8 +32,11 @@ them.
 - **AR-PR-9** A part of a fill that nothing of its net touches is left out, unless `keep_islands` is set. One that is joined
   to its net through another pour of the net on that layer stays. When nothing of
   the net touches any part, all of them stay: this is a plane before its vias are there.
-- **AR-PR-10** The board model has no clearance, bridges or other settings of a single zone. `zone_pours` can give them by the
-  number of the zone; pours without an entry get those of `pours`. A design tool may fill its zones again with
-  settings that it has beyond these when it opens the board.
-- **AR-PR-12** An entry of `zone_pours` replaces only the values that it has. Its clearance counts where it is larger than those of the
-  nets, also between two pours. After a change of the board, `Autoroute` finds the pours by layer, net and place.
+- **AR-PR-10** Each value for a pour is that of its entry in `zone_pours`, by the number of the zone. Without one it is what the zone states
+  in `Zone::settings`, and else that of `pours`. A design tool may fill its zones again with settings that it has beyond these, such as a
+  hatched fill, when it opens the board.
+- **AR-PR-12** A clearance of a single pour counts where it is larger than those of the nets, also between two pours. After a change of
+  the board, `Autoroute` finds the pours of `zone_pours` by layer, net and place.
+- **AR-PR-13** A zone can ask for bridges at pads with a plated hole only: the pour covers the others. It can keep all pads of
+  its net apart, with the clearance of other copper: a plane is then no way between such pads, and each gets a track and a via. It can leave
+  out only the parts below an area that nothing of its net touches (AR-PR-9).
