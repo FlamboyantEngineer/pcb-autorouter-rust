@@ -5,15 +5,14 @@ use std::fmt;
 
 use ecad_model::board::{Board, NetId};
 use ecad_model::length::{infer_diff_pairs, is_power_net};
+use ecad_model::nets::is_ground;
 use serde::{Deserialize, Serialize};
-
-use super::packages::is_ground;
 
 /// What a net is for, by its name and its class.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetKind {
-    /// `GND`, `AGND`, `DGND`, `PGND`, `VSS` or `0V`.
+    /// `GND`, `AGND`, `GND1`, `VSSA`, `EARTH` and the like, see [`is_ground`].
     Ground,
     /// Any other rail, such as `+3V3` or `VBUS`.
     Supply,

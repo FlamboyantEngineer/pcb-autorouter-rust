@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use ecad_model::board::{Board, Component, NetId, PadKind};
 use ecad_model::layer::Layer;
+use ecad_model::nets::is_ground;
 
 use super::shapes::{long_axis, point, squared};
 use crate::protocol::{Fanout, Point};
@@ -186,14 +187,6 @@ fn leadless(
             result.insert(pad, Fanout::Peripheral { direction });
         }
     }
-}
-
-pub(super) fn is_ground(name: &str) -> bool {
-    let name = name.rsplit('/').next().unwrap_or(name).to_ascii_uppercase();
-    matches!(
-        name.as_str(),
-        "GND" | "AGND" | "DGND" | "PGND" | "VSS" | "0V"
-    )
 }
 
 fn designated(component: Option<&Component>, letter: char) -> bool {

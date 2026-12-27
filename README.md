@@ -79,18 +79,18 @@ Route a board. The model has no widths or clearances, so they come from you.
 use ecad_model::Point;
 use ecad_model::board::{Board, Net, Pad};
 use ecad_model::geometry::{Contour, Size, mm};
-use pcb_autorouter::board::{BoardOptions, Plan, Rules};
+use pcb_autorouter::board::{BoardOptions, Plan, NetRule};
 
 let mut board = Board { copper_layer_count: 2, ..Board::default() }; // or from a reader
 board.outlines.push(Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0)));
-board.nets.push(Net { name: "CLK".into(), class: None });
+board.nets.push(Net::new("CLK"));
 for x in [2.0, 18.0] {
     let size = Size::new(mm(1.0), mm(1.0));
     board.pads.push(Pad { position: Point::from_mm(x, 5.0), size, net: Some(0), ..Pad::default() });
 }
 
 let options = BoardOptions {
-    rules: Rules { width: mm(0.15), clearance: mm(0.15), ..Rules::default() },
+    rules: NetRule { track_width: mm(0.15), clearance: mm(0.15), ..NetRule::default() },
     ..BoardOptions::default()
 };
 let plan = Plan::new(&board, &options)?;

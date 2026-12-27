@@ -30,12 +30,7 @@ fn board() -> Board {
     let mut board = Board {
         copper_layer_count: 2,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: ["GND", "A", "B"]
-            .map(|name| Net {
-                name: name.to_owned(),
-                class: None,
-            })
-            .into(),
+        nets: ["GND", "A", "B"].map(Net::new).into(),
         ..Board::default()
     };
     board.pads = vec![

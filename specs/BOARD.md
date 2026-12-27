@@ -40,8 +40,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-8** Pads outside a pour of their net can reach it with a via. Up to 256 places for one are offered,
   near the pads and clear of everything. After 500,000 places of one net that do not fit the search ends with what it
   has.
-- **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: named `GND`, `AGND`, `DGND`, `PGND`, `VSS` or
-  `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a clock name (`CLK`, `SCK`,
+- **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: what
+  `ecad_model::nets::is_ground` takes for one, such as `GND`, `AGND`, `GND1`, `GND_ISO`, `VSSA`, `EARTH` or `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a clock name (`CLK`, `SCK`,
   `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
   supplies are in the power pass, clocks and fast classes in the fast pass. `passes` replaces the pass.
 - **AR-BRD-10** With `capacitors_first`, a supply pin of a part `U…` is paired with a capacitor `C…` on the same side
@@ -107,8 +107,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.
 
-- **AR-BRD-25** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
-  the defaults. `Autoroute::route` gives the new copper as changes.
+- **AR-BRD-25** `BoardOptions` made from `ecad_model::rules::Rules`, such as those of an `ecad_edit::Snapshot`, has their
+  sizes and distances, and else the defaults. That needs no feature. `Autoroute::route` gives the new copper as changes.
 - **AR-BRD-24** `Autoroute` moves nothing on the board, whatever `movable` says.
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.

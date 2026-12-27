@@ -12,7 +12,7 @@ use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::outline::point_in_polygon;
 use pcb_autorouter::board::{
-    BoardOptions, Impedance, NetKind, NetSelect, Plan, Pour, PourRules, Rules, add_pours,
+    BoardOptions, Impedance, NetKind, NetRule, NetSelect, Plan, Pour, PourRules, add_pours,
     fill_pours, suggest_pours,
 };
 use pcb_autorouter::{Error, route};
@@ -21,13 +21,7 @@ fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -457,7 +451,7 @@ fn fast_nets_stay_beside_the_ground_plane() {
         board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
     }
     let options = BoardOptions {
-        rules: Rules::default(),
+        rules: NetRule::default(),
         ..BoardOptions::default()
     };
     let pours = suggest_pours(&board);

@@ -5,7 +5,7 @@ use ecad_model::Point;
 use ecad_model::board::{Board, Component, Net, Pad};
 use ecad_model::geometry::{Contour, Size, mm};
 use pcb_autorouter::board::{
-    BoardOptions, NetKind, NetSelect, Plan, Rules, Unmatched, UnmatchedKind,
+    BoardOptions, NetKind, NetRule, NetSelect, Plan, Unmatched, UnmatchedKind,
 };
 
 /// Two nets of class `Bus` between U1 and U2, and one without a class.
@@ -31,8 +31,8 @@ fn board() -> Board {
     .enumerate()
     {
         board.nets.push(Net {
-            name: name.to_owned(),
             class: class.map(str::to_owned),
+            ..Net::new(name)
         });
         for (part, x) in [3.0, 17.0].into_iter().enumerate() {
             board.pads.push(Pad {
@@ -118,9 +118,9 @@ fn a_choice_can_be_written_as_json() {
 /// AR-BRD-38
 #[test]
 fn a_width_for_all_nets_wins_over_those_of_classes_and_nets() {
-    let own = |width| Rules {
-        width,
-        ..Rules::default()
+    let own = |width| NetRule {
+        track_width: width,
+        ..NetRule::default()
     };
     let mut options = BoardOptions {
         class_rules: [("Bus".to_owned(), own(150_000))].into(),

@@ -11,10 +11,7 @@ use pcb_autorouter::route;
 
 /// A track of B beside the only way for A, which it could leave.
 fn board() -> Board {
-    let net = |name: &str| Net {
-        name: name.to_owned(),
-        class: None,
-    };
+    let net = Net::new;
     let pad = |net, x, y| Pad {
         position: Point::from_mm(x, y),
         shape: PadShape::Rect,

@@ -21,6 +21,8 @@ use ecad_model::geometry::Shape;
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::length::infer_diff_pairs;
 use ecad_model::outline::board_regions;
+pub use ecad_model::rules::NetRule;
+use ecad_model::rules::Rules;
 
 #[cfg(feature = "edit")]
 pub use edit::Autoroute;
@@ -52,31 +54,6 @@ const LIMIT: Bounds = Bounds {
     max: [MAX_COORDINATE; 2],
 };
 
-/// Sizes of new copper, in nanometres. The board model has none, so they come from you.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rules {
-    /// Track width.
-    pub width: i64,
-    /// Clearance to other nets.
-    pub clearance: i64,
-    /// Copper diameter of vias.
-    pub via_diameter: i64,
-    /// Hole diameter of vias.
-    pub via_drill: i64,
-}
-
-impl Default for Rules {
-    /// 0.2 mm tracks and clearance, 0.6 mm vias with a 0.3 mm hole.
-    fn default() -> Self {
-        Self {
-            width: 200_000,
-            clearance: 200_000,
-            via_diameter: 600_000,
-            via_drill: 300_000,
-        }
-    }
-}
-
 /// What to do with differential pairs. They come from [`Board::diff_pairs`], or from the net names when
 /// that is empty.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,12 +74,13 @@ pub enum Pairs {
 /// How to route a board.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardOptions {
-    /// Sizes for nets without their own.
-    pub rules: Rules,
+    /// Sizes for nets without their own. The board model has none, so they come from you or from the
+    /// [`Rules`](ecad_model::rules::Rules) of a reader.
+    pub rules: NetRule,
     /// Sizes for net classes, by [`Net::class`](ecad_model::board::Net::class).
-    pub class_rules: BTreeMap<String, Rules>,
+    pub class_rules: BTreeMap<String, NetRule>,
     /// Sizes for nets, by name. They win over those of the class.
-    pub net_rules: BTreeMap<String, Rules>,
+    pub net_rules: BTreeMap<String, NetRule>,
     /// Net classes to route first within a pass, in this order.
     pub class_order: Vec<String>,
     /// The nets to route. The copper of all others stays and is in the way.
@@ -156,11 +134,11 @@ pub struct BoardOptions {
 }
 
 impl Default for BoardOptions {
-    /// [`Rules::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes and from holes to
+    /// [`NetRule::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes and from holes to
     /// copper, no pairs.
     fn default() -> Self {
         Self {
-            rules: Rules::default(),
+            rules: NetRule::default(),
             class_rules: BTreeMap::new(),
             net_rules: BTreeMap::new(),
             class_order: Vec::new(),
@@ -190,14 +168,27 @@ impl Default for BoardOptions {
     }
 }
 
+impl From<&Rules> for BoardOptions {
+    /// The defaults with the sizes and distances of a board.
+    fn from(rules: &Rules) -> Self {
+        Self {
+            rules: rules.default,
+            class_rules: rules.classes.clone(),
+            edge_clearance: rules.edge_clearance,
+            hole_to_hole: rules.hole_to_hole,
+            ..Self::default()
+        }
+    }
+}
+
 impl BoardOptions {
     /// Gives the tracks of all nets this width, in nanometres, whatever their class or their own sizes say. Those with
     /// an [`impedance`](Self::impedance) keep the width of that.
     pub fn set_width(&mut self, width: i64) {
-        self.rules.width = width;
+        self.rules.track_width = width;
         let own = self.class_rules.values_mut();
         for rules in own.chain(self.net_rules.values_mut()) {
-            rules.width = width;
+            rules.track_width = width;
         }
     }
 }
@@ -844,7 +835,7 @@ impl<'a> Planner<'a> {
     }
 
     /// The sizes of a net. One that the board does not have gets those of the board.
-    fn rules(&self, net: NetId) -> Rules {
+    fn rules(&self, net: NetId) -> NetRule {
         let Some(net) = self.board.nets.get(net) else {
             return self.options.rules;
         };
@@ -1039,7 +1030,7 @@ impl<'a> Planner<'a> {
                 name: net.name.clone(),
                 pass,
                 allowed_layers,
-                width_nm: rules.width,
+                width_nm: rules.track_width,
                 clearance_nm: rules.clearance,
                 via_diameter_nm: rules.via_diameter,
                 via_drill_nm: rules.via_drill,

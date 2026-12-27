@@ -2,37 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_edit::{Change, Conflict, NetRule, Options, Snapshot, copper};
+use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
-use super::{BoardOptions, NetSelect, Pass, Rules, checked, fill_pours, route_board_with};
+use super::{BoardOptions, NetSelect, Pass, checked, fill_pours, route_board_with};
 use crate::{CancelToken, Error, Router};
-
-impl From<&NetRule> for Rules {
-    fn from(rule: &NetRule) -> Self {
-        Self {
-            width: rule.track_width,
-            clearance: rule.clearance,
-            via_diameter: rule.via_diameter,
-            via_drill: rule.via_drill,
-        }
-    }
-}
-
-impl From<&ecad_edit::Rules> for BoardOptions {
-    /// The defaults with the sizes and distances of a board.
-    fn from(rules: &ecad_edit::Rules) -> Self {
-        let classes = rules.classes.iter();
-        Self {
-            rules: (&rules.default).into(),
-            class_rules: classes.map(|(name, r)| (name.clone(), r.into())).collect(),
-            edge_clearance: rules.edge_clearance,
-            hole_to_hole: rules.hole_to_hole,
-            ..Self::default()
-        }
-    }
-}
 
 /// Routes a board for [`ecad_edit::run`], and routes again what did not fit in the end.
 ///
@@ -421,10 +396,7 @@ mod tests {
             ..Board::default()
         };
         for (net, y) in [5.0, 10.0, 15.0].into_iter().enumerate() {
-            board.nets.push(Net {
-                name: format!("N{net}"),
-                class: None,
-            });
+            board.nets.push(Net::new(format!("N{net}")));
             for x in [3.0, 17.0] {
                 board.pads.push(Pad {
                     position: Point::from_mm(x, y),

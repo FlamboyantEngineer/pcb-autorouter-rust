@@ -9,7 +9,7 @@ use ecad_model::board::{
 };
 use ecad_model::geometry::{Contour, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
-use pcb_autorouter::board::{BoardOptions, Movable, Pairs, Plan, Rules};
+use pcb_autorouter::board::{BoardOptions, Movable, NetRule, Pairs, Plan};
 use pcb_autorouter::{Error, Fanout, Pass, route};
 
 /// A 20 by 10 mm board with two layers and nets by these names.
@@ -17,13 +17,7 @@ fn blank(nets: &[&str]) -> Board {
     Board {
         copper_layer_count: 2,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -280,9 +274,9 @@ fn sizes_come_from_the_net_then_its_class_then_the_board() {
         let y = 2.0 + net as f64 * 3.0;
         board.pads.extend([pad(net, 2.0, y), pad(net, 18.0, y)]);
     }
-    let wide = |width| Rules {
-        width: mm(width),
-        ..Rules::default()
+    let wide = |width| NetRule {
+        track_width: mm(width),
+        ..NetRule::default()
     };
     let options = BoardOptions {
         class_rules: [("Wide".to_owned(), wide(0.4))].into(),

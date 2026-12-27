@@ -5,15 +5,15 @@ use ecad_model::Point;
 use ecad_model::board::{Board, Component, Drill, Pad, PadKind, PadShape, Zone};
 use ecad_model::geometry::{Contour, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
-use pcb_autorouter::board::{BoardOptions, Pairs, Rules};
+use pcb_autorouter::board::{BoardOptions, NetRule, Pairs};
 
 const WIDTH: f64 = 30.0;
 const HEIGHT: f64 = 22.0;
 
 /// Fine tracks on a 0.1 mm grid.
 pub fn options() -> BoardOptions {
-    let rules = |width, via, drill| Rules {
-        width: mm(width),
+    let rules = |width, via, drill| NetRule {
+        track_width: mm(width),
         clearance: mm(0.12),
         via_diameter: mm(via),
         via_drill: mm(drill),

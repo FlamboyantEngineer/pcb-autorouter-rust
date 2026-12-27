@@ -14,10 +14,7 @@ const TOP: LayerSpan = LayerSpan {
 };
 
 fn blank(nets: &[&str], width: f64, layers: u8) -> Board {
-    let net = |name: &&str| Net {
-        name: (*name).to_owned(),
-        class: None,
-    };
+    let net = |name: &&str| Net::new(*name);
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(width, 10.0))],
@@ -283,7 +280,7 @@ fn ar_brd_41_pads_of_a_narrow_row_leave_it_when_they_are_off_the_grid() {
         board.pads.push(pad(net, 3.0 + 4.0 * net as f64, 8.0));
     }
     let mut options = BoardOptions::default();
-    options.rules.width = mm(0.15);
+    options.rules.track_width = mm(0.15);
     assert_eq!(finish_with(&mut board, &options), 0);
 }
 
