@@ -17,6 +17,7 @@ pub fn options() -> BoardOptions {
         clearance: mm(0.12),
         via_diameter: mm(via),
         via_drill: mm(drill),
+        pair: None,
     };
     BoardOptions {
         rules: rules(0.12, 0.45, 0.2),

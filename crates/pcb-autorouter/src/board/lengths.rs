@@ -10,14 +10,16 @@ use super::islands::islands;
 use super::{Planner, least};
 use crate::protocol::{LengthMatch, Pass, Terminal};
 
-/// A track that keeps its impedance: one width on one layer beside a ground plane, without a branch.
-/// The width for a number of ohms comes from the board maker.
+/// Sizes that give a net its impedance on one layer beside a ground plane. They come from the board maker, or from
+/// [`ecad_model::impedance`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Impedance {
     /// The layer of the track.
     pub layer: Layer,
     /// Its width, in nanometres.
     pub width: i64,
+    /// For a differential pair, the space between its two tracks on this layer. `None`: as on the others.
+    pub gap: Option<i64>,
 }
 
 /// The longest that a request can ask for, in nanometres.
@@ -91,21 +93,34 @@ impl Limits {
 impl Planner<'_> {
     pub(super) fn impedances(&mut self) {
         let beside_ground: BTreeSet<String> = self.beside_ground().into_iter().flatten().collect();
-        for (name, impedance) in &self.options.impedance {
+        for (name, sizes) in &self.options.impedance {
             let Some(index) = self.request.nets.iter().position(|net| net.name == *name) else {
                 continue;
             };
-            let layer = impedance.layer.key();
             let pair = self
                 .request
                 .differential_pairs
                 .iter()
                 .map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
                 .find(|pair| pair.contains(name));
-            let result = if beside_ground.contains(&layer) {
-                self.one_path(index, Some(&layer))
-            } else {
+            let widths: BTreeMap<String, i64> = sizes
+                .iter()
+                .map(|size| (size.layer.key(), size.width))
+                .collect();
+            let alone = widths.keys().find(|layer| !beside_ground.contains(*layer));
+            let groups = &self.request.nets[index].groups;
+            let reaches = |group: &Vec<Terminal>| {
+                let mut layers = group.iter().flat_map(|terminal| &terminal.layers);
+                layers.any(|layer| widths.contains_key(layer))
+            };
+            let result = if widths.is_empty() {
+                Err("it has no layer".to_owned())
+            } else if let Some(layer) = alone {
                 Err(format!("there is no ground plane beside {layer}"))
+            } else if pair.is_none() && !groups.iter().all(reaches) {
+                Err("one of its pads is on none of the layers that have a width for it".to_owned())
+            } else {
+                Ok(())
             };
             if let Err(reason) = result {
                 let reason = format!("The impedance of {name} is not kept: {reason}");
@@ -115,9 +130,12 @@ impl Planner<'_> {
                 continue;
             }
             let net = &mut self.request.nets[index];
-            net.width_nm = impedance.width;
+            net.width_nm = widths.values().copied().max().unwrap_or(net.width_nm);
+            net.allowed_layers = Some(widths.keys().cloned().collect());
+            net.layer_widths_nm = widths;
             net.pass = Pass::Fast;
-            if pair.is_none() {
+            // Two pads are joined without a branch.
+            if pair.is_none() && self.one_path(index).is_ok() {
                 self.request.length_matches.push(LengthMatch {
                     nets: vec![name.clone()],
                     min_length_nm: Some(0),
@@ -154,7 +172,9 @@ impl Planner<'_> {
                 .copied()
                 .filter(|&(id, _)| !paired.contains(self.name(Some(id))))
                 .collect();
-            if single.is_empty() {
+            // The limits for one pair, or within each, are with the pair.
+            let own = rule.kind == LengthRuleKind::Length;
+            if rule.within_pairs || single.is_empty() && (own || nets.len() <= 2) {
                 continue;
             }
             let limits = Limits::of(rule).and_then(|limits| match rule.kind {
@@ -202,7 +222,7 @@ impl Planner<'_> {
             });
             let limits = limits.and_then(|limits| {
                 for &(id, index) in &single {
-                    self.one_path(index, None)
+                    self.one_path(index)
                         .map_err(|reason| format!("{}: {reason}", board.nets[id].name))?;
                 }
                 Ok(limits)
@@ -210,7 +230,6 @@ impl Planner<'_> {
             match limits {
                 Ok(limits) => {
                     // The limits of a pair are in the pair, but its halves count in a group with others.
-                    let own = rule.kind == LengthRuleKind::Length;
                     let members = if own { &single } else { &open };
                     let names = members
                         .iter()
@@ -233,7 +252,7 @@ impl Planner<'_> {
                     }
                 }
                 Err(reason) => {
-                    for (id, _) in single {
+                    for (id, _) in if own { single } else { open } {
                         self.skip(id, &format!("The rule {} is not met: {reason}", rule.name));
                     }
                 }
@@ -287,8 +306,8 @@ impl Planner<'_> {
         }
     }
 
-    /// Keeps a net on one layer, so that it becomes one path from pad to pad.
-    fn one_path(&mut self, index: usize, layer: Option<&String>) -> Result<(), String> {
+    /// Makes a net one path from pad to pad, whose length can be measured: on one layer if there is a way.
+    fn one_path(&mut self, index: usize) -> Result<(), String> {
         let net = &self.request.nets[index];
         let own = |piece: &super::Piece| self.name(Some(piece.net)) == net.name;
         if self
@@ -298,27 +317,27 @@ impl Planner<'_> {
         {
             return Err("it has copper already".to_owned());
         }
-        let [from, to] = net.groups.as_slice() else {
+        if net.groups.len() != 2 {
             return Err("it does not join two pads".to_owned());
-        };
-        let reaches = |group: &[Terminal], layer: &String| {
-            group.iter().any(|terminal| terminal.layers.contains(layer))
-        };
-        let allowed = net.allowed_layers.as_ref();
-        let common = match layer {
-            Some(layer) => Some(layer),
-            None => allowed
-                .unwrap_or(&self.request.routing_layers)
-                .iter()
-                .find(|layer| reaches(from, layer) && reaches(to, layer)),
         }
-        .filter(|layer| reaches(from, layer) && reaches(to, layer))
-        .ok_or("its pads have no layer for tracks in common")?
-        .clone();
         let offset = self.length_inside(&net.groups);
+        let allowed = net
+            .allowed_layers
+            .as_ref()
+            .unwrap_or(&self.request.routing_layers);
+        let mut common = allowed.iter().filter(|layer| {
+            let reaches = |group: &Vec<Terminal>| {
+                group.iter().any(|terminal| terminal.layers.contains(layer))
+            };
+            net.groups.iter().all(reaches)
+        });
+        let (common, all) = (common.next().cloned(), allowed.clone());
         let net = &mut self.request.nets[index];
-        net.allowed_layers = Some(vec![common]);
         net.length_offset_nm = offset;
+        if let Some(common) = common.filter(|_| all.len() > 1 && net.fallback_layers.is_none()) {
+            net.allowed_layers = Some(vec![common]);
+            net.fallback_layers = Some(all);
+        }
         Ok(())
     }
 

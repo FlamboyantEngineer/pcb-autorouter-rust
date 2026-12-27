@@ -49,19 +49,21 @@ The module `board` (feature `board`, on by default) makes a request from a board
   close, or when two pins want the same one. The model has no pin types, so every pad of the part on
   a supply net counts as a supply pin.
 - **AR-BRD-11** Differential pairs come from the board, or from the net names when it lists none. By default they
-  stay open. With a gap they are routed as pairs, and length and skew rules of the board apply to them.
+  stay open. With a gap they are routed as pairs, and length and skew rules of the board apply to them. With `Pairs::ByRules`
+  each pair has the width and the gap of its rules, and one whose rules have none stays open with that reason.
 - **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
   inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
-  are open have to be in the same call. A net with a rule stays open when it joins more than two pads,
-  has copper already, or has no track layer that both pads reach, and so does the rest of its group. A group can have
-  halves of pairs: their length counts, and the single nets get the bumps. When the group misses its limits, the
-  pair stays open too. So does a net whose
+  are open have to be in the same call. A net with a rule stays open when it joins more than two pads
+  or has copper already, and so does the rest of its group. It is laid on one layer that both pads reach, and
+  changes layer only when that has no way. A group can have several pairs and single nets: all of them get longer. When the
+  group misses its limits, they stay open too. A rule with `within_pairs` compares the two nets of each pair and nothing else. So does a net whose
   rule limits the delay, contradicts itself or has a limit below 0. Of several rules of one kind only one applies to a
   net: the one with the lowest priority number, and among those without a number the last one.
   `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
-- **AR-BRD-17** A net in `impedance` is one track of that width on that layer, in the fast pass. The layer has to be beside
+- **AR-BRD-17** A net in `impedance` has the given width on each of the given layers and uses no other, in the fast pass. A
+  pair has the given gap there too. A net of two pads is one track without a branch. Each layer has to be beside
   a ground plane as in AR-BRD-16. Otherwise the net stays open, with the other half of its pair. The library does not
-  calculate the width.
+  calculate the width: `ecad_model::impedance` does.
 - **AR-BRD-18** A net without a name, or with the name of another, stays open. `Plan::skipped` has all nets that stay
   open, with the reason.
 - **AR-BRD-15** `nets` chooses what one call routes: by id, name, class, kind, part, or a combination of these. In names,

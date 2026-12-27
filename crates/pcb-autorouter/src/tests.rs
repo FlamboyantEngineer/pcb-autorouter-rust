@@ -254,7 +254,7 @@ fn differential_pair_never_routes_the_other_member_alone() {
     assert_eq!(reply.unresolved.len(), 2);
     assert_eq!(
         reply.differential_pairs[0].reason,
-        Some("no_clear_coupled_corridor")
+        Some("pair_pads_closed_in")
     );
     assert!(
         reply

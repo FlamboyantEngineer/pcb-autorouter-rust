@@ -491,10 +491,11 @@ fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
         nets: vec![2].into(),
         impedance: [(
             "RF".to_owned(),
-            Impedance {
+            vec![Impedance {
                 layer,
                 width: mm(0.35),
-            },
+                gap: None,
+            }],
         )]
         .into(),
         ..BoardOptions::default()

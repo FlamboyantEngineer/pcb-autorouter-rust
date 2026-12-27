@@ -181,7 +181,6 @@ fn a_bump_adds_length_between_the_pads() {
 
 #[test]
 fn a_bump_stays_off_another_pad_of_its_net() {
-    let mut sides = Vec::new();
     for name in ["S", "X"] {
         let mut request = between_pads(10 * MM, [400_000, 100_000]);
         pad(
@@ -197,9 +196,16 @@ fn a_bump_stays_off_another_pad_of_its_net() {
         }];
         let reply = route(&request).unwrap();
         assert!(matched(&reply), "{:?}", reply.length_matches);
-        sides.push(reply.tracks.iter().all(|track| track.end[1] <= 6 * MM));
+        for track in &reply.tracks {
+            let beside =
+                |axis: usize, side: fn(i64, i64) -> i64| side(track.start[axis], track.end[axis]);
+            // With half of the width and the clearance.
+            let clear = beside(1, i64::max) <= 6_150_000
+                || beside(0, i64::max) <= 6_800_000
+                || beside(0, i64::min) >= 13_200_000;
+            assert!(clear, "{name}: {track:?}");
+        }
     }
-    assert_eq!(sides, [true, true]);
 }
 
 #[test]
@@ -242,7 +248,7 @@ fn a_bump_does_not_overshoot_the_allowed_difference() {
 }
 
 #[test]
-fn a_single_net_gets_a_bump_beside_half_of_a_pair() {
+fn single_nets_and_pairs_of_a_group_get_longer() {
     let mut request = board();
     request.nets = vec![
         straight("P", 2_000_000, 12 * MM),
@@ -269,9 +275,15 @@ fn a_single_net_gets_a_bump_beside_half_of_a_pair() {
     assert!(matched(&reply), "{:?}", reply.length_matches);
     assert_eq!(reply.length_tuning.len(), 1);
     assert_eq!(reply.length_tuning[0].net, "CLK");
-    // The half of the pair itself gets none.
+    // The pair gets longer too, with both of its nets.
     request.length_matches = vec![within(12_500_000, 13_000_000)];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.length_matches[0].reason, Some("too_short"));
-    assert_eq!(reply.length_tuning, []);
+    assert!(matched(&reply), "{:?}", reply.length_matches);
+    let tuned: Vec<_> = (reply.length_tuning.iter())
+        .map(|change| change.net.as_str())
+        .collect();
+    assert_eq!(tuned, ["CLK", "P", "N"]);
+    let pair = &reply.differential_pairs[0];
+    assert!(pair.positive_length_nm.unwrap() >= 12_500_000.0);
+    assert!(pair.skew_nm.unwrap() < 1_000.0);
 }

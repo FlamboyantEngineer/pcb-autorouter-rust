@@ -316,6 +316,7 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
         target: None,
         max: Some(mm(50.0)),
         tolerance: None,
+        within_pairs: false,
         min_delay_ps: None,
         max_delay_ps: None,
         enabled: true,

@@ -63,6 +63,17 @@ pub struct Rules {
     pub via_diameter: i64,
     /// Hole diameter of vias.
     pub via_drill: i64,
+    /// Sizes of differential pairs, for [`Pairs::ByRules`].
+    pub pair: Option<PairSize>,
+}
+
+/// Sizes of a differential pair, in nanometres.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairSize {
+    /// Width of each track.
+    pub width: i64,
+    /// Space between the two, edge to edge.
+    pub gap: i64,
 }
 
 impl Default for Rules {
@@ -73,6 +84,7 @@ impl Default for Rules {
             clearance: 200_000,
             via_diameter: 600_000,
             via_drill: 300_000,
+            pair: None,
         }
     }
 }
@@ -84,12 +96,13 @@ pub enum Pairs {
     /// Leave them open. [`Plan::skipped`] names them.
     #[default]
     Skip,
-    /// Side by side, with this space between the tracks. The space and a track width together must be
-    /// a multiple of the grid.
+    /// Side by side, with this space between the tracks.
     Coupled {
         /// Edge to edge, in nanometres.
         gap: i64,
     },
+    /// Side by side, with the [width and the space](Rules::pair) of their rules.
+    ByRules,
     /// As two nets that have nothing to do with each other.
     Single,
 }
@@ -136,8 +149,8 @@ pub struct BoardOptions {
     pub capacitors: Vec<[usize; 2]>,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
-    /// Tracks with a set impedance, by net name.
-    pub impedance: BTreeMap<String, Impedance>,
+    /// Nets with a set impedance, by name, with the sizes for each layer that they may use.
+    pub impedance: BTreeMap<String, Vec<Impedance>>,
     /// Do not look at the length rules of the board, except for pairs.
     pub ignore_length_rules: bool,
     /// Where the search runs.
@@ -347,6 +360,13 @@ impl<'a> Planner<'a> {
         if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
             request.edge_clearance_nm = options.edge_clearance.saturating_add(shapes::TOLERANCE);
         }
+        let heights = ecad_model::length::copper_heights(board);
+        let depth = |layer: &Layer| {
+            let found = heights.iter().find(|(other, _)| other == layer);
+            found.map(|(_, depth)| depth.round() as i64)
+        };
+        let depths: Option<Vec<i64>> = layers.iter().map(depth).collect();
+        request.layer_heights_nm = depths.unwrap_or_default();
         request.min_hole_to_hole_nm = options.hole_to_hole;
         request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
@@ -1136,11 +1156,9 @@ impl<'a> Planner<'a> {
     }
 
     fn pairs(&mut self) {
-        let gap = match self.options.pairs {
-            Pairs::Single => return,
-            Pairs::Skip => None,
-            Pairs::Coupled { gap } => Some(gap),
-        };
+        if self.options.pairs == Pairs::Single {
+            return;
+        }
         let pairs = if self.board.diff_pairs.is_empty() {
             infer_diff_pairs(self.board)
         } else {
@@ -1156,10 +1174,12 @@ impl<'a> Planner<'a> {
                     .iter()
                     .position(|net| net.name == name && !name.is_empty())
             });
-            let reason = match (gap, nets) {
+            let reason = match (self.options.pairs, nets) {
                 (_, [None, None]) => continue,
-                (None, _) => "Half of a differential pair, and the options have no gap for pairs",
-                (Some(gap), [Some(positive), Some(negative)])
+                (Pairs::Skip | Pairs::Single, _) => {
+                    "Half of a differential pair, and the options have no gap for pairs"
+                }
+                (Pairs::Coupled { .. } | Pairs::ByRules, [Some(positive), Some(negative)])
                     if members.iter().all(|&member| used.insert(member)) =>
                 {
                     let copper = self
@@ -1169,7 +1189,7 @@ impl<'a> Planner<'a> {
                     if copper {
                         "Half of a differential pair that is partly routed"
                     } else {
-                        let result = self.couple(&pair, gap, [positive, negative]);
+                        let result = self.couple(&pair, [positive, negative]);
                         if let Err(reason) = result {
                             for member in members {
                                 self.skip(member, &reason);
@@ -1187,13 +1207,46 @@ impl<'a> Planner<'a> {
     }
 
     /// Makes a pair of two nets, or says why the rules of the board do not allow it.
-    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) -> Result<(), String> {
+    fn couple(&mut self, pair: &DiffPair, nets: [usize; 2]) -> Result<(), String> {
         let members = [pair.positive, pair.negative];
+        let sizes = members.map(|member| self.rules(member).pair);
+        let given = nets.map(|net| self.options.impedance.get(&self.request.nets[net].name));
+        let gaps = given.map(|sizes| {
+            let gap = |size: &Impedance| Some((size.layer.key(), size.gap?));
+            let sizes = sizes.into_iter().flatten();
+            sizes.filter_map(gap).collect::<BTreeMap<String, i64>>()
+        });
+        if gaps[0] != gaps[1] {
+            return Err("Its two nets have different gaps for their impedance".to_owned());
+        }
+        let [layer_gaps_nm, _] = gaps;
+        let gap = match (self.options.pairs, sizes) {
+            (Pairs::Coupled { gap }, _) => gap,
+            (_, [Some(first), Some(second)]) if first == second => {
+                for net in nets {
+                    self.request.nets[net].width_nm = first.width;
+                }
+                first.gap
+            }
+            (_, [Some(_), Some(_)]) => {
+                return Err("The rules of its two nets have different sizes for pairs".to_owned());
+            }
+            _ => match layer_gaps_nm.values().max() {
+                Some(&gap) => gap,
+                None => {
+                    return Err(
+                        "Half of a differential pair, and its rules have no width and gap for pairs"
+                            .to_owned(),
+                    );
+                }
+            },
+        };
         let mut request = DifferentialPair {
             id: format!("pair:{}", self.request.differential_pairs.len()),
             positive_net: self.request.nets[nets[0]].name.clone(),
             negative_net: self.request.nets[nets[1]].name.clone(),
             gap_nm: gap,
+            layer_gaps_nm,
             ..DifferentialPair::default()
         };
         let applied = lengths::applied(self.board);
@@ -1203,7 +1256,8 @@ impl<'a> Planner<'a> {
                 .filter(|member| governed.contains(member))
                 .count();
             let is_length = rule.kind == LengthRuleKind::Length;
-            if covered == 0 || !is_length && covered < 2 {
+            // A rule within pairs has no say over how long they are.
+            if covered == 0 || is_length && rule.within_pairs || !is_length && covered < 2 {
                 continue;
             }
             let limits = lengths::Limits::of(rule)

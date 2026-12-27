@@ -577,6 +577,8 @@ fn overlay(
     let geometry = Geometry::new(&probe);
     for (&id, &(item, after)) in &changes {
         let mut net = Net {
+            layer_widths_nm: BTreeMap::new(),
+            fallback_layers: None,
             name: item.net.clone(),
             pass: Pass::Other,
             width_nm: 0,

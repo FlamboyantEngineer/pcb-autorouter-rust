@@ -16,6 +16,10 @@ impl From<&NetRule> for Rules {
             clearance: rule.clearance,
             via_diameter: rule.via_diameter,
             via_drill: rule.via_drill,
+            pair: rule.pair.map(|pair| super::PairSize {
+                width: pair.width,
+                gap: pair.gap,
+            }),
         }
     }
 }

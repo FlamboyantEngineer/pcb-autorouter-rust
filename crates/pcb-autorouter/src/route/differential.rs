@@ -1,6 +1,7 @@
 use crate::geometry::{covers, distance_squared, track_segment_legal};
 use crate::protocol::{DifferentialPair, DifferentialPairResult};
 
+use super::coupled::Lengths;
 use super::length::clear_of_own_copper;
 use super::{
     Copper, Geometry, HashSet, Net, Point, Request, Terminal, Track, accepted_geometry,
@@ -519,11 +520,26 @@ impl Route<'_> {
     }
 }
 
+/// The limits for the lengths of both nets.
+pub(super) fn limits(pair: &DifferentialPair) -> Lengths {
+    let tolerance = pair.length_tolerance_nm.unwrap_or_default();
+    let least = pair.target_length_nm.map_or(0, |target| target - tolerance);
+    let most = pair.target_length_nm.map(|target| target + tolerance);
+    let most = most.into_iter().chain(pair.max_length_nm).min();
+    let above = |limit: Option<i64>| limit.map_or(f64::INFINITY, |limit| limit as f64);
+    Lengths {
+        least: pair.min_length_nm.unwrap_or_default().max(least) as f64,
+        most: above(most),
+        skew: above(pair.max_skew_nm),
+    }
+}
+
 pub(super) fn route(
     request: &Request,
     pair: &DifferentialPair,
     indices: [usize; 2],
     routes: &[Option<Copper>],
+    within: [f64; 2],
 ) -> (DifferentialPairResult, Option<[Copper; 2]>) {
     let mut result = DifferentialPairResult {
         id: pair.id.clone(),
@@ -589,16 +605,17 @@ pub(super) fn route(
         result.reason = Some("pair_gap_off_grid");
         return (result, None);
     }
-    let tolerance = pair.length_tolerance_nm.unwrap_or_default();
-    let min_length =
-        pair.min_length_nm
-            .unwrap_or_default()
-            .max(pair.target_length_nm.map_or(0, |target| target - tolerance)) as f64;
-    let max_length = pair.max_length_nm.unwrap_or(i64::MAX).min(
-        pair.target_length_nm
-            .map_or(i64::MAX, |target| target + tolerance),
-    ) as f64;
-    let max_skew = pair.max_skew_nm.unwrap_or(i64::MAX) as f64;
+    if !pair.layer_gaps_nm.is_empty() || nets.iter().any(|net| !net.layer_widths_nm.is_empty()) {
+        result.reason = Some("no_clear_coupled_corridor");
+        return (result, None);
+    }
+    let Lengths {
+        least: min_length,
+        most: max_length,
+        skew: max_skew,
+    } = limits(pair);
+    let min_length = min_length.max(within[0]);
+    let max_length = max_length.min(within[1]);
     result.reason = Some("no_clear_coupled_corridor");
     let mut best = None::<Best>;
     let mut untuned_fit = false;

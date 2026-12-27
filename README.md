@@ -35,15 +35,15 @@ gives the same to other languages, as JSON.
 | Check | Fills the pours again after routing, and repairs or takes back what cut a connection |
 | Order | Power, then fast signals, then the others; the nets with the fewest ways out first |
 | Many nets | Laid at once, crossing at first, and giving way to each other round by round until none cross |
-| Differential pairs | Side by side on one layer, with limits on length and difference in length |
-| Lengths | Limits for one net, or equal lengths over a group, with bumps where a net is too short |
-| Impedance | One width on one layer beside a ground plane, when you give the width |
+| Differential pairs | Side by side around corners and through pairs of vias, with limits on length and difference in length |
+| Lengths | Limits for one net, or equal lengths over a group of nets and pairs, with meanders where one is too short |
+| Impedance | A width, and a gap for pairs, on each layer beside a ground plane, when you give them |
 | Capacitors | Supply pin to capacitor first, then one via for both |
 | No room | Takes up tracks that it laid itself, and can shift tracks and vias that the job allows to move |
 | Clean-up | Fewer vias, corners and tracks where the connection stays the same |
 | GPU | Optional search with DirectX 12, Vulkan or Metal |
 
-It does not do buried or blind vias, rounded corners, or pairs and length-matched nets that change layer. It does not replace the design rule check of the design tool: run that on the
+It does not do buried or blind vias, or rounded corners. It does not replace the design rule check of the design tool: run that on the
 result.
 
 ## Install

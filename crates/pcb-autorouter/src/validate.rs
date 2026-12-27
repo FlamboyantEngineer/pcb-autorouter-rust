@@ -55,6 +55,14 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
     {
         return Err("invalid grid pitch, board edge clearance or rip-up limit".to_owned());
     }
+    let heights = &request.layer_heights_nm;
+    if !heights.is_empty() && heights.len() != request.layers.len()
+        || heights
+            .iter()
+            .any(|height| !(0..=100_000_000).contains(height))
+    {
+        return Err("invalid heights of the layers".to_owned());
+    }
     if layer_set.is_empty()
         || layer_set.len() > 32
         || layer_set.len() != request.layers.len()
@@ -158,15 +166,19 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
         if net.name.is_empty()
             || !nets.insert(&net.name)
             || !size(net.width_nm)
+            || net.layer_widths_nm.iter().any(|(layer, width)| {
+                !layer_set.contains(layer) || !(1..=net.width_nm).contains(width)
+            })
             || !(0..=MAX_COORD).contains(&net.length_offset_nm)
             || !size(net.via_diameter_nm)
             || !size(net.via_drill_nm)
             || net.via_drill_nm >= net.via_diameter_nm
             || !(0..=20_000_000).contains(&net.clearance_nm)
-            || net
-                .allowed_layers
-                .as_ref()
-                .is_some_and(|layers| layers.iter().any(|layer| !routes.contains(layer)))
+            || [&net.allowed_layers, &net.fallback_layers]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|layer| !routes.contains(layer))
             || net.groups.len() > 1024
             || net.decoupling.len() > 256
             || net.decoupling.iter().any(|pair| {
@@ -219,6 +231,9 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
                 || !pair_members.insert(&pair.positive_net)
                 || !pair_members.insert(&pair.negative_net)
                 || !(1..=20_000_000).contains(&pair.gap_nm)
+                || pair.layer_gaps_nm.iter().any(|(layer, gap)| {
+                    !layer_set.contains(layer) || !(1..=20_000_000).contains(gap)
+                })
                 || [
                     pair.target_length_nm,
                     pair.length_tolerance_nm,

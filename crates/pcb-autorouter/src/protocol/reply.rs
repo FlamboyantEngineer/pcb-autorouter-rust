@@ -201,10 +201,10 @@ pub struct DifferentialPairResult {
     /// `routed` or `unresolved`.
     pub status: &'static str,
     /// Why it failed: `unsupported_pair_topology`, `existing_pair_copper`, `no_common_pair_layer`,
-    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor` or
-    /// `pair_length_or_skew_unmet`.
+    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor`,
+    /// `pair_pads_closed_in`, `pair_pads_not_joined` or `pair_length_or_skew_unmet`.
     pub reason: Option<&'static str>,
-    /// Layer of both nets.
+    /// Layer of both nets. `None` when they change layer.
     pub layer: Option<String>,
     /// Length of the positive net, with the rest of the way inside its pads and its
     /// [`length_offset_nm`](super::Net::length_offset_nm).

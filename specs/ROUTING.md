@@ -108,4 +108,5 @@ window, in the second round too.
 | Clean-up | `optimization_budget_ms`, 250 ms by default | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
-| Way of a differential pair to the side | 64 grid steps | the pair stays open |
+| Straight part of a differential pair to the side | 64 grid steps | it is looked for with turns |
+| Places of a differential pair with turns | 250,000 for a link, less for a short one | the pair stays open |
