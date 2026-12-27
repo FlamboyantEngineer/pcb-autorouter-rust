@@ -9,6 +9,7 @@ The API documentation describes every field. This file has the rules between the
   connections. A net with one group needs none.
 - **AR-REQ-4** An obstacle with a net keeps other nets away. One without a net keeps every net away. The
   distance is the larger of its own clearance and that of the net.
+- **AR-REQ-10** An obstacle with `blocks` set to `tracks` or `vias` only keeps those away.
 - **AR-REQ-5** An obstacle marked `zone` is a pour that is filled again later. It is no obstacle. Copper
   or a keep-out that must stay is not marked.
 - **AR-REQ-6** A pad is an obstacle on each of its layers with a `pad_id`. `pad_contact` is the part of
@@ -24,7 +25,7 @@ The API documentation describes every field. This file has the rules between the
 | `grid_nm` | 10 µm to 5 mm |
 | `track_grid_nm` | divides `grid_nm` |
 | Track width, via size and pair gap | above 0, up to 20 mm |
-| Clearances and hole-to-hole distance | 0 to 20 mm |
+| Clearances and the distances of holes to holes and copper | 0 to 20 mm |
 | Edge clearance | 0 to 2 m |
 | Layers | 32 |
 | Points of a polygon | 3 to 65,536, with an area |

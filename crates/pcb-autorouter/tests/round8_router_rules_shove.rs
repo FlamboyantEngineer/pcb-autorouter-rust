@@ -2,7 +2,7 @@
 
 use pcb_autorouter::{
     Backend, LengthMatch, MovementGeometry, MovementItem, MovementPosition, MovementScope, Net,
-    Obstacle, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
+    Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
 };
 
 const MM: i64 = 1_000_000;
@@ -226,4 +226,105 @@ fn the_copper_of_each_net_goes_back_when_it_can() {
     let reply = route(&request).unwrap();
     assert_eq!(reply.unresolved.len(), 2);
     assert_eq!(rows(&reply), ["1".to_owned()].into());
+}
+
+/// The least distance between two segments, taken along both in small steps.
+fn distance(a: [Point; 2], b: [Point; 2]) -> f64 {
+    let along = |[from, to]: [Point; 2]| {
+        (0..=200).map(move |step| {
+            let part = f64::from(step) / 200.0;
+            [0, 1].map(|axis| from[axis] as f64 + (to[axis] - from[axis]) as f64 * part)
+        })
+    };
+    along(a)
+        .flat_map(|p| along(b).map(move |q| (p[0] - q[0]).hypot(p[1] - q[1])))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// AR-RT-14: a net that is laid together with others sees shifted copper where it is by then.
+#[test]
+fn nets_laid_at_once_keep_away_from_copper_that_was_shifted_before() {
+    let mut request = board(MM, 100_000, 250_000);
+    let corners =
+        [[10, 10], [20, 20], [30, 20], [40, 20], [50, 30]].map(|p| p.map(|n| n * 100_000));
+    let scope = request.movement.as_mut().unwrap();
+    scope.region = [0, 0, 6 * MM, 6 * MM];
+    let first = scope.items[0].clone();
+    scope.items.clear();
+    let pattern = request.obstacles[0].clone();
+    request.obstacles.clear();
+    request.outline = rect(0, 0, 6 * MM, 6 * MM);
+    for (index, ends) in corners.windows(2).enumerate() {
+        let (start, end) = (ends[0], ends[1]);
+        let id = format!("track{index}");
+        request.obstacles.push(Obstacle {
+            item_id: Some(id.clone()),
+            clearance_nm: 40_000,
+            polygon: rect(
+                start[0] - 50_000,
+                start[1] - 50_000,
+                end[0] + 50_000,
+                end[1] + 50_000,
+            ),
+            straight_track: Some(StraightTrack {
+                start,
+                end,
+                width_nm: 100_000,
+            }),
+            ..pattern.clone()
+        });
+        let geometry = MovementGeometry::Track {
+            layer: "F".into(),
+            start,
+            end,
+            width_nm: 100_000,
+        };
+        scope.items.push(MovementItem {
+            fingerprint: id.clone(),
+            id,
+            geometry,
+            ..first.clone()
+        });
+    }
+    let sample = request.nets.remove(0);
+    for (name, pass, ends) in [
+        ("SUPPLY", Pass::Power, [[22, 21], [38, 21]]),
+        ("A", Pass::Other, [[22, 18], [38, 18]]),
+        ("B", Pass::Other, [[10, 45], [20, 45]]),
+    ] {
+        let end = |[x, y]: Point| Terminal {
+            x_nm: x * 100_000,
+            y_nm: y * 100_000,
+            ..sample.groups[0][0].clone()
+        };
+        request.nets.push(Net {
+            name: name.into(),
+            pass,
+            clearance_nm: 40_000,
+            groups: ends.map(|at| vec![end(at)]).to_vec(),
+            ..sample.clone()
+        });
+    }
+    for negotiate in [false, true] {
+        request.negotiate = negotiate;
+        let reply = route(&request).unwrap();
+        let mut old: Vec<[Point; 2]> = corners.windows(2).map(|p| [p[0], p[1]]).collect();
+        for edit in &reply.moves {
+            let index: usize = edit.id.trim_start_matches("track").parse().unwrap();
+            let MovementPosition::Track { start, end } = edit.after else {
+                panic!("{edit:?}")
+            };
+            old[index] = [start, end];
+        }
+        for track in &reply.tracks {
+            for &there in &old {
+                let gap = distance([track.start, track.end], there);
+                assert!(
+                    gap >= 139_999.0,
+                    "negotiate {negotiate}: {track:?} beside {there:?}"
+                );
+            }
+        }
+        assert!(reply.tracks.iter().any(|track| track.net == "B"));
+    }
 }

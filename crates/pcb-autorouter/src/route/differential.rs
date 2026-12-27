@@ -212,6 +212,11 @@ fn with_contacts(points: &[Point], [from, to]: [Launch; 2]) -> Vec<Point> {
     path
 }
 
+fn same_way(a: &[Point], b: &[Point]) -> bool {
+    let way = |edge: &[Point]| [0, 1].map(|axis| (edge[1][axis] - edge[0][axis]).signum());
+    way(a) == way(b)
+}
+
 /// `launches` are not part of `points`. `apart` is the least distance of segments that do not meet.
 fn valid_path(points: &[Point], launches: [Launch; 2], apart: Option<i64>) -> bool {
     let directions: Vec<_> = with_contacts(points, launches)
@@ -227,13 +232,22 @@ fn valid_path(points: &[Point], launches: [Launch; 2], apart: Option<i64>) -> bo
         let [[x, y], [u, v]] = [directions[0], directions[1]];
         x * u + y * v > 0
     }) && apart.is_none_or(|apart| {
+        let last = points.len().saturating_sub(2);
         points.windows(2).enumerate().all(|(index, a)| {
-            points.windows(2).skip(index + 2).all(|b| {
-                // The segments on either side of a corner intentionally share the
-                // same trace. Reject non-adjacent crossings and skinny excursions.
-                let limit = apart as f64;
-                distance_squared(a[0], a[1], b[0], b[1]) + 0.5 >= limit * limit
-            })
+            points
+                .windows(2)
+                .enumerate()
+                .skip(index + 2)
+                .all(|(other, b)| {
+                    // A step aside at a pad: the pieces before and after it are the same way, not a loop.
+                    if other == index + 2 && (index == 0 || other == last) && same_way(a, b) {
+                        return true;
+                    }
+                    // The segments on either side of a corner intentionally share the
+                    // same trace. Reject non-adjacent crossings and skinny excursions.
+                    let limit = apart as f64;
+                    distance_squared(a[0], a[1], b[0], b[1]) + 0.5 >= limit * limit
+                })
         })
     })
 }

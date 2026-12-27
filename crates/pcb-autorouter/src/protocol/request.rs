@@ -71,6 +71,10 @@ pub struct Request {
     /// Least distance between the walls of two drilled holes, also on one net.
     #[serde(default)]
     pub min_hole_to_hole_nm: i64,
+    /// Least distance from the wall of the hole of a new via to copper of other nets, where the ring and the clearance
+    /// are less. For a hole that is on the board, set [`Obstacle::clearance_nm`].
+    #[serde(default)]
+    pub min_hole_to_copper_nm: i64,
     /// Holes already in the board.
     #[serde(default)]
     pub drills: Vec<Drill>,
@@ -94,7 +98,7 @@ pub struct Request {
     /// Pairs of `nets` to route side by side.
     #[serde(default)]
     pub differential_pairs: Vec<DifferentialPair>,
-    /// Lay all nets but power, pairs and those with capacitors at once before the others are tried one by one. They
+    /// Lay all nets but pairs and those with capacitors at once before the others are tried one by one. They
     /// may cross at first, and give way to each other round by round. Not with a GPU.
     #[serde(default)]
     pub negotiate: bool,
@@ -132,6 +136,7 @@ impl Request {
             cutouts: Vec::new(),
             obstacles: Vec::new(),
             min_hole_to_hole_nm: 0,
+            min_hole_to_copper_nm: 0,
             drills: Vec::new(),
             via_in_pad_approved: Vec::new(),
             corner_guards: Vec::new(),
@@ -152,6 +157,11 @@ impl Request {
     pub(crate) fn has_length(&self, net: &str) -> bool {
         let mut nets = self.length_matches.iter().flat_map(|group| &group.nets);
         nets.any(|name| name == net)
+    }
+
+    /// The clearance around the ring of a via that keeps its hole far enough from copper too.
+    pub(crate) fn via_clearance(&self, clearance: i64, diameter: i64, drill: i64) -> i64 {
+        clearance.max(self.min_hole_to_copper_nm - (diameter - drill) / 2)
     }
 
     pub(crate) fn on_grid(&self, point: Point) -> bool {
@@ -325,6 +335,19 @@ pub struct Drill {
     pub item_id: Option<String>,
 }
 
+/// What an [`Obstacle`] is in the way of.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Blocks {
+    /// Tracks and vias, as all copper is.
+    #[default]
+    All,
+    /// Tracks. A via may stand in it.
+    Tracks,
+    /// Vias. A track may cross it.
+    Vias,
+}
+
 /// An area on one layer that new copper of other nets keeps away from.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Obstacle {
@@ -341,6 +364,9 @@ pub struct Obstacle {
     /// Clearance this item asks for. The larger of this and the net's own holds.
     #[serde(default)]
     pub clearance_nm: i64,
+    /// What it keeps away. Anything but [`Blocks::All`] is for keep-outs.
+    #[serde(default)]
+    pub blocks: Blocks,
     /// A pour that is filled again after routing, so it is no obstacle.
     #[serde(default)]
     pub zone: bool,

@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet, VecDeque, hash_map::DefaultHasher},
+    collections::{BTreeMap, BinaryHeap, HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -478,6 +478,103 @@ impl Job {
             .collect())
     }
 
+    /// Lays the links that a net still misses, beside those that it has.
+    fn finish_net(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        index: usize,
+        routes: &[Option<Copper>],
+    ) -> Result<(Copper, Option<String>), Error> {
+        let net = &request.nets[index];
+        let Some(laid) = routes[index]
+            .as_ref()
+            .filter(|copper| !copper.branches.is_empty())
+        else {
+            return self.route_net(request, bounds, index, routes);
+        };
+        let mut parents: Vec<usize> = (0..net.groups.len()).collect();
+        for branch in &laid.branches {
+            let [a, b] = branch.groups.map(|group| component(&mut parents, group));
+            parents[b] = a;
+        }
+        let mut joined: BTreeMap<usize, Vec<Terminal>> = BTreeMap::new();
+        for (group, terminals) in net.groups.iter().enumerate() {
+            let own = joined.entry(component(&mut parents, group)).or_default();
+            own.extend_from_slice(terminals);
+        }
+        let (names, groups): (Vec<usize>, Vec<_>) = joined.into_iter().unzip();
+        let known = laid.branches.len();
+        let rest = Net {
+            groups,
+            ..net.clone()
+        };
+        let (mut copper, mut reason) =
+            self.route_net_for(request, bounds, index, routes, Some(&rest))?;
+        for branch in &mut copper.branches[known..] {
+            branch.groups = branch.groups.map(|group| names[group]);
+        }
+        copper.incomplete = reason.is_some();
+        if let Some(reason) = &mut reason {
+            let total = net.groups.len() - 1;
+            *reason = with_links(reason, copper.branches.len(), total);
+        }
+        Ok((copper, reason))
+    }
+
+    /// Lays the nets that are open across the others once more and lets those give way. It stays only when fewer
+    /// links are open afterwards.
+    fn rescue(
+        &mut self,
+        request: &Request,
+        bounds: Bounds,
+        order: &[usize],
+        shared: &[bool],
+        routes: &mut [Option<Copper>],
+        unresolved: &mut [Option<String>],
+    ) {
+        let moves = |index: usize| {
+            let closed = unresolved[index].is_none();
+            shared[index] && !(closed && request.protected_nets.contains(&request.nets[index].name))
+        };
+        let nets: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&index| moves(index))
+            .collect();
+        if !nets.iter().any(|&index| unresolved[index].is_some()) {
+            return;
+        }
+        let fixed: Vec<Option<Copper>> = routes
+            .iter()
+            .enumerate()
+            .map(|(index, copper)| copper.clone().filter(|_| !moves(index)))
+            .collect();
+        let geometry = accepted_geometry(request, &fixed);
+        let (laid, metrics) = negotiate::negotiate(
+            request,
+            &geometry,
+            bounds,
+            &nets,
+            Some(routes),
+            &self.cancel,
+        );
+        self.metrics.rescue = Some(metrics);
+        for (index, copper) in laid.into_iter().flatten() {
+            let total = request.nets[index].groups.len() - 1;
+            let linked = copper.as_ref().map_or(0, |copper| copper.branches.len());
+            let open = copper.as_ref().is_none_or(|copper| copper.incomplete);
+            unresolved[index] = open.then(|| {
+                let reason = unresolved[index].take();
+                let reason = reason
+                    .as_deref()
+                    .unwrap_or("it gave way to nets with more open connections");
+                with_links(reason, linked, total)
+            });
+            routes[index] = copper;
+        }
+    }
+
     fn postpone(&mut self, index: usize) {
         self.postponed[index] = true;
     }
@@ -728,41 +825,47 @@ impl Job {
             }
             pair_members.push(members);
         }
-        if !pair_members.is_empty() {
-            order.sort_by_key(|&index| {
-                let pass = request.nets[index].pass;
-                (pass, pass != Pass::Power && pair_for_net[index].is_none())
-            });
-        }
+        let negotiates = request.negotiate && self.gpu.is_none();
+        let shared: Vec<bool> = (request.nets.iter().zip(&pair_for_net))
+            .map(|(net, pair)| negotiates && pair.is_none() && negotiate::takes_part(request, net))
+            .collect();
+        // Pairs go first in the pass of fast nets. A supply that is laid together with the signals comes after them.
+        order.sort_by_key(|&index| match request.nets[index].pass {
+            Pass::Power if shared[index] => (Pass::Fast, 1),
+            Pass::Power => (Pass::Power, 0),
+            _ if pair_for_net[index].is_some() => (Pass::Fast, 0),
+            pass => (pass, 2),
+        });
         let mut pair_results = Vec::new();
         let mut pair_order = Vec::new();
         let mut pair_attempted = vec![false; pair_members.len()];
         let mut movement = None;
         let mut moves = Vec::new();
         let mut remaining = order.as_slice();
-        let mut negotiated = !request.negotiate || self.gpu.is_some();
+        let mut negotiated = false;
         while let Some(&next) = remaining.first() {
-            if !negotiated && request.nets[next].pass != Pass::Power && pair_for_net[next].is_none()
-            {
+            if !negotiated && shared[next] {
                 negotiated = true;
-                let nets: Vec<usize> = remaining
-                    .iter()
-                    .copied()
-                    .filter(|&index| pair_for_net[index].is_none())
-                    .collect();
-                let geometry = accepted_geometry(request, &routes);
+                // A net before these can have shifted copper of the board.
+                let active = movement.as_ref().unwrap_or(request);
+                let geometry = accepted_geometry(active, &routes);
+                let nets: Vec<usize> = remaining.iter().copied().filter(|&n| shared[n]).collect();
                 let (laid, metrics) =
-                    negotiate::negotiate(request, &geometry, bounds, &nets, &self.cancel);
+                    negotiate::negotiate(active, &geometry, bounds, &nets, None, &self.cancel);
                 drop(geometry);
                 self.metrics.negotiation = Some(metrics);
-                for (index, copper) in laid {
-                    routes[index] = Some(copper);
+                for (index, copper) in laid.into_iter().flatten() {
+                    routes[index] = copper;
                 }
                 if self.cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
             }
-            if routes[next].is_some() && pair_for_net[next].is_none() {
+            if pair_for_net[next].is_none()
+                && routes[next]
+                    .as_ref()
+                    .is_some_and(|copper| !copper.incomplete)
+            {
                 remaining = &remaining[1..];
                 self.metrics.passes.record(request.nets[next].pass);
                 progress(&request.nets[next].name, request.nets[next].pass);
@@ -839,7 +942,7 @@ impl Job {
                     }
                     self.metrics.gpu_batch_retries += 1;
                 }
-                let (copper, reason) = self.route_net(active, bounds, index, &routes)?;
+                let (copper, reason) = self.finish_net(active, bounds, index, &routes)?;
                 if reason.is_some()
                     && !power_forest(net)
                     && net.decoupling.is_empty()
@@ -904,6 +1007,17 @@ impl Job {
             {
                 unresolved[index] = None;
             }
+        }
+        if request.max_ripups > 0 {
+            let active = movement.as_ref().unwrap_or(request);
+            self.rescue(
+                active,
+                bounds,
+                &order,
+                &shared,
+                &mut routes,
+                &mut unresolved,
+            );
         }
         if self.cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -1229,7 +1343,6 @@ impl Job {
         index: usize,
         focus: Bounds,
     ) -> Vec<(Reverse<usize>, i64, repair::Displacement)> {
-        let net = &request.nets[index];
         let distance = |geometry: Bounds| -> i64 {
             (0..2)
                 .map(|axis| {
@@ -1245,7 +1358,6 @@ impl Job {
             .enumerate()
             .filter_map(|(other, route)| {
                 if other == index
-                    || request.nets[other].pass > net.pass
                     || !request.nets[other].decoupling.is_empty()
                     || request.protected_nets.contains(&request.nets[other].name)
                 {
@@ -2096,6 +2208,16 @@ fn incomplete(reason: &str) -> (Copper, Option<String>) {
         },
         Some(reason.to_owned()),
     )
+}
+
+/// A reason with the number of links that a net has now.
+fn with_links(reason: &str, linked: usize, total: usize) -> String {
+    let reason = reason.split("; linked ").next().unwrap_or(reason);
+    if linked == 0 {
+        reason.to_owned()
+    } else {
+        format!("{reason}; linked {linked} of {total} required group connections")
+    }
 }
 
 fn power_forest(net: &Net) -> bool {

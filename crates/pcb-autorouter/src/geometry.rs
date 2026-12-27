@@ -3,7 +3,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use crate::octilinear::is_segment;
-use crate::protocol::{CornerGuard, Net, Point, Polygon, Request, StraightTrack, Track, Via};
+use crate::protocol::{
+    Blocks, CornerGuard, Net, Point, Polygon, Request, StraightTrack, Track, Via,
+};
 
 #[derive(Clone, Copy)]
 pub struct Bounds {
@@ -41,6 +43,14 @@ impl Bounds {
 
     pub fn contains(self, point: Point) -> bool {
         (0..2).all(|axis| (self.min[axis]..=self.max[axis]).contains(&point[axis]))
+    }
+
+    /// The smallest box around both.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])],
+            max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])],
+        }
     }
 
     pub(crate) fn intersects(self, other: Self) -> bool {
@@ -204,6 +214,7 @@ struct Copper<'a> {
     shape: Shape<'a>,
     net: &'a str,
     clearance: i64,
+    blocks: Blocks,
     bounds: Bounds,
     pad_id: Option<&'a str>,
     pad_contact: Option<&'a [Point]>,
@@ -262,6 +273,35 @@ impl Hasher for CellHasher {
 
 type Cells<V> = HashMap<(i64, i64), V, BuildHasherDefault<CellHasher>>;
 
+/// The copper to check.
+#[derive(Clone, Copy)]
+struct New {
+    /// Of a track, or the diameter of a via.
+    width: i64,
+    clearance: i64,
+    /// What is not in its way.
+    passes: Blocks,
+}
+
+impl New {
+    fn track(net: &Net) -> Self {
+        Self {
+            width: net.width_nm,
+            clearance: net.clearance_nm,
+            passes: Blocks::Vias,
+        }
+    }
+
+    fn via(request: &Request, net: &Net) -> Self {
+        let (width, drill) = (net.via_diameter_nm, net.via_drill_nm);
+        Self {
+            width,
+            clearance: request.via_clearance(net.clearance_nm, width, drill),
+            passes: Blocks::Tracks,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Layer<'a> {
     items: Vec<Copper<'a>>,
@@ -314,8 +354,8 @@ impl<'a> Layer<'a> {
         })
     }
 
-    fn blocked(&self, net: &Net, a: Point, b: Point, width: i64) -> bool {
-        self.blockers(net, a, b, width).next().is_some()
+    fn blocked(&self, net: &Net, a: Point, b: Point, new: New) -> bool {
+        self.blockers(net, a, b, new).next().is_some()
     }
 
     fn blockers<'b>(
@@ -323,12 +363,16 @@ impl<'a> Layer<'a> {
         net: &'b Net,
         a: Point,
         b: Point,
-        width: i64,
+        new: New,
     ) -> impl Iterator<Item = &'b Copper<'a>> + 'b {
+        let New { width, .. } = new;
         let radius = (width + 1) / 2;
         let bounds = Bounds::between(a, b);
-        let nearby = bounds.grow(net.clearance_nm + radius);
+        let nearby = bounds.grow(new.clearance + radius);
         self.nearby(nearby).filter(move |item| {
+            if item.blocks == new.passes {
+                return false;
+            }
             if item.net == net.name {
                 let (start, end, track_width) = match item.shape {
                     Shape::NativeTrack {
@@ -349,7 +393,7 @@ impl<'a> Layer<'a> {
                     && distance_squared(a, b, start, end)
                         < ((width + track_width) as f64 / 2.0).powi(2);
             }
-            let clearance = net.clearance_nm.max(item.clearance);
+            let clearance = new.clearance.max(item.clearance);
             let margin = clearance + radius;
             if !item.bounds.grow(margin).intersects(bounds) {
                 return false;
@@ -631,6 +675,7 @@ impl<'a> Geometry<'a> {
                 shape,
                 net: &item.net,
                 clearance: item.clearance_nm,
+                blocks: item.blocks,
                 bounds,
                 pad_id: item.pad_id.as_deref(),
                 pad_contact: item.contact_polygon(),
@@ -703,6 +748,7 @@ impl<'a> Geometry<'a> {
             },
             net,
             clearance,
+            blocks: Blocks::All,
             bounds: Bounds::between(track.start, track.end).grow(radius),
             pad_id: None,
             pad_contact: None,
@@ -714,11 +760,15 @@ impl<'a> Geometry<'a> {
     pub fn add_via(&mut self, via: &'a Via, clearance: i64) {
         let radius = (via.diameter_nm + 1) / 2;
         let bounds = Bounds::between(via.at, via.at).grow(radius);
+        let clearance = self
+            .board
+            .via_clearance(clearance, via.diameter_nm, via.drill_nm);
         for layer in &mut self.layers {
             layer.add(Copper {
                 shape: Shape::Stroke(via.at, via.at, via.diameter_nm),
                 net: &via.net,
                 clearance,
+                blocks: Blocks::All,
                 bounds,
                 pad_id: None,
                 pad_contact: None,
@@ -745,6 +795,7 @@ impl<'a> Geometry<'a> {
                 shape: Shape::Stroke(track.start, track.end, track.width_nm),
                 net: "",
                 clearance: 0,
+                blocks: Blocks::All,
                 bounds: Bounds::between(track.start, track.end).grow(radius),
                 pad_id: None,
                 pad_contact: None,
@@ -768,6 +819,7 @@ impl<'a> Geometry<'a> {
                 shape: Shape::Polygon(&pad.polygon),
                 net: "",
                 clearance: 0,
+                blocks: Blocks::All,
                 bounds: Bounds::polygon(&pad.polygon),
                 pad_id: None,
                 pad_contact: None,
@@ -858,7 +910,7 @@ impl<'a> Geometry<'a> {
             }];
         }
         self.layers[layer]
-            .blockers(net, a, b, net.width_nm)
+            .blockers(net, a, b, New::track(net))
             .map(|item| BlockerKey {
                 net: item.net,
                 item_id: item.item_id.or(item.pad_id),
@@ -913,7 +965,7 @@ impl<'a> Geometry<'a> {
             }
             keys.extend(
                 copper
-                    .blockers(net, at, at, net.via_diameter_nm)
+                    .blockers(net, at, at, New::via(self.board, net))
                     .map(|item| BlockerKey {
                         net: item.net,
                         item_id: item.item_id.or(item.pad_id),
@@ -956,7 +1008,7 @@ impl<'a> Geometry<'a> {
     ) -> bool {
         let radius = (net.width_nm + 1) / 2;
         (board_clear || self.on_board(net, a, b, radius))
-            && !self.layers[layer].blocked(net, a, b, net.width_nm)
+            && !self.layers[layer].blocked(net, a, b, New::track(net))
     }
 
     pub fn via_clear(&self, net: &Net, at: Point) -> bool {
@@ -983,7 +1035,7 @@ impl<'a> Geometry<'a> {
         (board_clear || self.on_board(net, at, at, radius))
             && self.layers.iter().all(|layer| {
                 !layer.pad_blocks_via(&self.board.via_in_pad_approved, net, at, radius)
-                    && !layer.blocked(net, at, at, net.via_diameter_nm)
+                    && !layer.blocked(net, at, at, New::via(self.board, net))
             })
     }
 
@@ -1167,6 +1219,37 @@ mod tests {
             assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
             let next = [at[0] + 8 * NM + extra - nearer, at[1]];
             assert_eq!(with_via.via_clear(a, next), clear);
+        }
+    }
+
+    #[test]
+    fn the_hole_of_a_new_via_keeps_its_distance_to_copper_in_both_orders() {
+        let mut request = board();
+        request.min_hole_to_copper_nm = 5 * NM;
+        let [a, b] = [&request.nets[0], &request.nets[1]];
+        let ends = [[10 * NM, 50 * NM], [90 * NM, 50 * NM]];
+        for (nearer, clear) in [(0, true), (1, false)] {
+            // The hole and the track have radii of 0.15 mm and 0.1 mm. The ring is only 0.15 mm wide.
+            let at = [50 * NM, 57 * NM + NM / 2 - nearer];
+            let track = Track {
+                net: b.name.clone(),
+                layer: "F".into(),
+                start: ends[0],
+                end: ends[1],
+                width_nm: b.width_nm,
+            };
+            let mut with_track = Geometry::new(&request);
+            with_track.add_track(&track, b.clearance_nm);
+            assert_eq!(with_track.via_clear(a, at), clear);
+            let via = Via {
+                net: b.name.clone(),
+                at,
+                diameter_nm: b.via_diameter_nm,
+                drill_nm: b.via_drill_nm,
+            };
+            let mut with_via = Geometry::new(&request);
+            with_via.add_via(&via, b.clearance_nm);
+            assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
         }
     }
 

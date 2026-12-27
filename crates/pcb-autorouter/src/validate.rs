@@ -50,6 +50,7 @@ pub(crate) fn validate(request: &Request) -> Result<(), String> {
             .is_some_and(|pitch| pitch.iter().any(|value| !(1..=MAX_COORD).contains(value)))
         || !(0..=MAX_COORD).contains(&request.edge_clearance_nm)
         || !(0..=20_000_000).contains(&request.min_hole_to_hole_nm)
+        || !(0..=20_000_000).contains(&request.min_hole_to_copper_nm)
         || request.max_ripups > 64
     {
         return Err("invalid grid pitch, board edge clearance or rip-up limit".to_owned());

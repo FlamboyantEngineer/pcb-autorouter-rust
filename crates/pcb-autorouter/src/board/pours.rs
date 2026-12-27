@@ -309,8 +309,10 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
         .chain(options.class_rules.values())
         .chain(options.net_rules.values());
     let gap = options.pours.thermal.map_or(0, |thermal| thermal.gap);
-    let reach = rules.map(|rules| rules.clearance).fold(gap, i64::max) + 2 * ROUNDING;
     let obstacles = &planner.request.obstacles;
+    let theirs = obstacles.iter().map(|item| item.clearance_nm);
+    let widest = rules.map(|rules| rules.clearance).chain(theirs);
+    let reach = widest.fold(gap, i64::max) + 2 * ROUNDING;
     let filler = Filler {
         inside: planner.inside(),
         bounds: obstacles
@@ -320,14 +322,19 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
         reach,
         planner: &planner,
     };
-    let mut fills: Vec<(usize, Area)> = Vec::new();
-    for index in order {
-        let zone = &board.zones[index];
-        let area = match planner.indices(zone.layer).as_slice() {
-            &[layer] if !planner.is_negative(zone.layer) => filler.fill(zone, layer, &fills),
-            _ => continue,
-        };
-        fills.push((index, area));
+    let mut out = Vec::new();
+    let mut fills = filler.fill_all(&order, &out);
+    let mut islands = filler.islands(&fills);
+    if !islands.is_empty() {
+        // What was beside them can be larger now.
+        out = islands;
+        fills = filler.fill_all(&order, &out);
+        islands = filler.islands(&fills);
+    }
+    for (index, area) in &mut fills {
+        for (_, island) in islands.iter().filter(|(zone, _)| zone == index) {
+            *area = area.minus(island);
+        }
     }
     let fills: Vec<_> = fills
         .into_iter()
@@ -370,8 +377,110 @@ impl Filler<'_> {
         })
     }
 
-    fn fill(&self, zone: &Zone, layer: usize, before: &[(usize, Area)]) -> Area {
+    /// The fill of each pour, those of a higher priority first. `out` are islands to leave out, with their pours.
+    fn fill_all(&self, order: &[usize], out: &[(usize, Area)]) -> Vec<(usize, Area)> {
+        let mut fills: Vec<(usize, Area)> = Vec::new();
+        for &index in order {
+            let zone = &self.planner.board.zones[index];
+            let mut area = match self.planner.indices(zone.layer).as_slice() {
+                &[layer] if !self.planner.is_negative(zone.layer) => {
+                    self.fill(index, layer, &fills)
+                }
+                _ => continue,
+            };
+            for (_, island) in out.iter().filter(|(zone, _)| *zone == index) {
+                area = area.minus(island);
+            }
+            fills.push((index, area));
+        }
+        fills
+    }
+
+    /// The other pours of the net that share a layer and some room with this one.
+    fn neighbours(&self, index: usize) -> impl Iterator<Item = usize> {
+        let zones = &self.planner.board.zones;
+        let zone = &zones[index];
+        let bounds = Bounds::polygon(&ring(&zone.outline)).grow(1);
+        let named = !self.planner.name(zone.net).is_empty();
+        zones.iter().enumerate().filter_map(move |(at, other)| {
+            let beside = named
+                && at != index
+                && other.layer == zone.layer
+                && other.net == zone.net
+                && is_pour(other)
+                && bounds.intersects(Bounds::polygon(&ring(&other.outline)));
+            beside.then_some(at)
+        })
+    }
+
+    /// The obstacles that are copper of the net of a zone, and its fixed areas.
+    fn contacts(&self, index: usize) -> Vec<Polygon> {
         let board = self.planner.board;
+        let zone = &board.zones[index];
+        let own = self.planner.name(zone.net);
+        let near = Bounds::polygon(&ring(&zone.outline)).grow(self.reach);
+        let layers = self.planner.indices(zone.layer);
+        let on_layer = |item: &Obstacle| {
+            let mut names = layers
+                .iter()
+                .map(|&layer| &self.planner.request.layers[layer]);
+            names.any(|name| *name == item.layer)
+        };
+        let items = self.planner.request.obstacles.iter().zip(&self.bounds);
+        let items = items
+            .filter(|(item, bounds)| {
+                !own.is_empty() && item.net == own && near.intersects(**bounds) && on_layer(item)
+            })
+            .map(|(item, _)| item.polygon.clone());
+        let fixed = board
+            .zones
+            .iter()
+            .filter(|other| other.layer == zone.layer && other.net == zone.net && !is_pour(other));
+        items
+            .chain(fixed.flat_map(|other| other.fill.iter().map(shapes::slit)))
+            .collect()
+    }
+
+    /// Parts of pours that nothing of their net reaches, also not through the pours beside them. A pour that nothing
+    /// reaches at all has none: its vias are still to come.
+    fn islands(&self, fills: &[(usize, Area)]) -> Vec<(usize, Area)> {
+        if self.planner.options.pours.keep_islands {
+            return Vec::new();
+        }
+        let shared: BTreeMap<usize, Vec<usize>> = fills
+            .iter()
+            .map(|(index, _)| (*index, self.neighbours(*index).collect::<Vec<_>>()))
+            .filter(|(_, beside)| !beside.is_empty())
+            .collect();
+        let mut parts: Vec<(usize, Area, bool)> = Vec::new();
+        for (index, area) in fills.iter().filter(|(index, _)| shared.contains_key(index)) {
+            let contacts = self.contacts(*index);
+            for part in area.clone().parts() {
+                let reached = contacts.iter().any(|contact| part.touches(contact));
+                parts.push((*index, part, reached));
+            }
+        }
+        let mut open: Vec<usize> = (0..parts.len()).filter(|&part| parts[part].2).collect();
+        while let Some(from) = open.pop() {
+            let (zone, around) = (parts[from].0, parts[from].1.grow(1));
+            for (at, (other, part, reached)) in parts.iter_mut().enumerate() {
+                if !*reached && shared[&zone].contains(other) && !part.within(&around).is_empty() {
+                    *reached = true;
+                    open.push(at);
+                }
+            }
+        }
+        let alive: BTreeSet<usize> = parts.iter().filter(|row| row.2).map(|row| row.0).collect();
+        parts
+            .into_iter()
+            .filter(|(zone, _, reached)| !reached && alive.contains(zone))
+            .map(|(zone, part, _)| (zone, part))
+            .collect()
+    }
+
+    fn fill(&self, index: usize, layer: usize, before: &[(usize, Area)]) -> Area {
+        let board = self.planner.board;
+        let zone = &board.zones[index];
         let rules = &self.planner.options.pours;
         let own = self.planner.name(zone.net);
         let clearance = self.clearance(zone.net);
@@ -392,7 +501,7 @@ impl Filler<'_> {
             if !own.is_empty() && item.net == own {
                 joined.push(item);
             } else {
-                let theirs = self.clearances(&item.net);
+                let theirs = self.clearances(&item.net).max(item.clearance_nm);
                 away.entry(clearance.max(theirs))
                     .or_default()
                     .push(item.polygon.clone());
@@ -457,17 +566,11 @@ impl Filler<'_> {
         if rules.keep_islands || own.is_empty() {
             return copper;
         }
-        let fixed: Vec<Polygon> = board
-            .zones
-            .iter()
-            .filter(|other| other.layer == zone.layer && other.net == zone.net && !is_pour(other))
-            .flat_map(|other| other.fill.iter().map(shapes::slit))
-            .collect();
-        let contacts: Vec<&Polygon> = joined
-            .iter()
-            .map(|item| &item.polygon)
-            .chain(&fixed)
-            .collect();
+        let contacts = self.contacts(index);
+        if self.neighbours(index).next().is_some() {
+            // One of them can be the way to it. `islands` looks at them together.
+            return copper;
+        }
         let mut kept = Area::default();
         for part in copper.clone().parts() {
             let reached = contacts.iter().any(|contact| part.touches(contact));
