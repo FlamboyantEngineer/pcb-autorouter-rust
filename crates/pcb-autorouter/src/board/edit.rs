@@ -705,6 +705,7 @@ mod tests {
     fn outlines_and_pours_are_found_after_their_lists_changed() {
         let rect = |x: f64| Contour::rect(Point::from_mm(x, 0.0), Point::from_mm(x + 9.0, 9.0));
         let zone = |x: f64| Zone {
+            settings: None,
             layer: Layer::TOP_COPPER,
             net: Some(0),
             outline: rect(x),

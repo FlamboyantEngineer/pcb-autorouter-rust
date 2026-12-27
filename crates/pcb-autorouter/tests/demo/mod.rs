@@ -183,6 +183,7 @@ pub fn board() -> Board {
     for (layer, net) in [(1, "GND"), (2, "+3V3")] {
         let net = b.0.intern_net(net);
         b.0.zones.push(Zone {
+            settings: None,
             layer: Layer::Copper(layer),
             net: Some(net),
             outline: area

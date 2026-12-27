@@ -47,6 +47,7 @@ fn board() -> Board {
         ],
         tracks: tracks.collect(),
         zones: vec![Zone {
+            settings: None,
             layer: Layer::TOP_COPPER,
             net: None,
             outline: Contour::rect(Point::from_mm(6.0, 0.0), Point::from_mm(14.0, 4.7)),

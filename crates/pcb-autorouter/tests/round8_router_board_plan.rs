@@ -84,6 +84,7 @@ fn via(net: usize, x: f64, y: f64) -> Via {
 
 fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(

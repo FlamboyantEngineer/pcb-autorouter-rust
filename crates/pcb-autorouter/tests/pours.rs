@@ -321,6 +321,7 @@ fn keep_outs_for_pours_count_and_those_for_tracks_do_not() {
     let options = BoardOptions::default();
     add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
     let area = |x: f64, keepout| Zone {
+        settings: None,
         layer: Layer::KeepOut,
         net: None,
         outline: Contour::rect(Point::from_mm(x, 2.0), Point::from_mm(x + 2.0, 8.0)),
@@ -632,6 +633,7 @@ fn each_pour_keeps_its_own_settings() {
     // One track of another net through both pours.
     board.tracks = vec![track(1, [0.4, 7.0], [19.6, 7.0])];
     let zone = |from: f64, to: f64| Zone {
+        settings: None,
         layer: Layer::TOP_COPPER,
         net: Some(0),
         outline: Contour::rect(Point::from_mm(from, 0.5), Point::from_mm(to, 9.5)),

@@ -49,6 +49,7 @@ fn panel() -> Board {
 
 fn pour(outline: Contour) -> Zone {
     Zone {
+        settings: None,
         layer: Layer::BOTTOM_COPPER,
         net: Some(1),
         outline,

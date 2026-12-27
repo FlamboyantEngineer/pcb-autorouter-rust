@@ -53,6 +53,7 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
 
 fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(

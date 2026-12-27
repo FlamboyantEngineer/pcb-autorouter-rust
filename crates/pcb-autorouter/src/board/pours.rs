@@ -226,6 +226,7 @@ fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>
             return Err(BoardError::PourArea { net, layer }.into());
         }
         zones.extend(parts.into_iter().map(|part| Zone {
+            settings: None,
             layer: pour.layer,
             net: Some(net),
             outline: part.outline,

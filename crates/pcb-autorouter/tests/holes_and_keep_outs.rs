@@ -50,6 +50,7 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
 
 fn zone(net: Option<usize>, layer: Layer, x: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(Point::from_mm(x[0], 0.3), Point::from_mm(x[1], 9.7)),
