@@ -106,6 +106,7 @@ before its next window, in the second round too, and a pair before the next plac
 | Coarse plans without a result in the second round | 16 for a net, 4 for one of its groups | the net stays open |
 | Searches for the pairs of a net | 8 for each pair and each way to the rail, and 96 more for all; 30,000 grid points each | the second round goes on |
 | Laying all nets at once, each time | 600 million search states, windows of 6 million grid points | the best result so far counts |
+| Grids of the board for that, one for each combination of track and via sizes | 80 million grid points in all | nets of the other sizes only get the space right around them, up to 40 million grid points for the windows of all nets; those without room are routed one by one |
 | Clean-up | 64 ideas for a net, 20,000 for the job; `optimization_budget_ms`, when it is set | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |

@@ -24,7 +24,8 @@ const REACH: [i64; 2] = [40, 120];
 const WINDOW_NODES: usize = 6_000_000;
 /// Nodes of all windows that are kept from round to round.
 const KEPT_NODES: usize = 40_000_000;
-/// Nodes of the whole board, for all combinations of sizes.
+/// Nodes of the whole board, for all combinations of sizes. A net with sizes that have no room here only has the windows
+/// that are kept.
 const BOARD_NODES: usize = 80_000_000;
 /// Columns and rows that one thread checks at a time.
 const TILE: [usize; 2] = [128, 64];
@@ -153,16 +154,14 @@ pub(super) fn negotiate(
     });
     let known = boards.take().unwrap_or_else(|| {
         let area = area(request, bounds, &tasks);
+        let (grids, looked_at) = free(request, geometry, area, &tasks, stop, threads);
+        metrics.grid_nodes = looked_at;
         Boards {
             bounds: area,
-            grids: free(request, geometry, area, &tasks, stop, threads),
+            grids,
         }
     });
-    tasks.retain(|task| known.grids.contains_key(&sizes(task.net)));
     metrics.nets = tasks.len();
-    if tasks.is_empty() {
-        return (None, metrics);
-    }
     let mut field = Field {
         bounds: known.bounds,
         boards: known.grids,
@@ -183,7 +182,7 @@ pub(super) fn negotiate(
             Some(copper)
         })
         .collect();
-    keep(&field, &mut tasks, stop, threads);
+    metrics.grid_nodes += keep(&field, &mut tasks, stop, threads);
     let missing = |tasks: &[Task<'_>], routes: &[Option<Copper>]| -> usize {
         tasks
             .iter()
@@ -543,7 +542,7 @@ fn sizes(net: &Net) -> Sizes {
 }
 
 /// The board as a net without copper of its own sees it, for each combination of sizes that there is room for. Places
-/// that no window of these nets can reach are closed.
+/// that no window of these nets can reach are closed. And the number of nodes that were looked at.
 fn free(
     request: &Request,
     geometry: &Geometry<'_>,
@@ -551,8 +550,9 @@ fn free(
     tasks: &[Task<'_>],
     stop: &Stop,
     threads: usize,
-) -> BTreeMap<Sizes, Grid> {
+) -> (BTreeMap<Sizes, Grid>, usize) {
     let mut boards = BTreeMap::new();
+    let mut looked_at = 0;
     let layers: Vec<usize> = (0..request.layers.len())
         .filter(|&layer| tasks.iter().any(|task| task.layers.contains(&layer)))
         .collect();
@@ -617,12 +617,13 @@ fn free(
         });
         for (corner, grid) in tiles.into_iter().zip(grids) {
             if let Some(grid) = grid {
+                looked_at += grid.edges.len();
                 board.add_tile(&grid, corner);
             }
         }
         boards.insert(key, board);
     }
-    boards
+    (boards, looked_at)
 }
 
 /// Around the copper and the holes of a net on the board.
@@ -646,8 +647,18 @@ fn own_places(request: &Request, net: &Net) -> Vec<Bounds> {
 }
 
 fn cut(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
-    let board = field.boards.get(&sizes(task.net))?;
-    Grid::cut(board, link.range, &task.layers, WINDOW_NODES)
+    match field.boards.get(&sizes(task.net)) {
+        Some(board) => Grid::cut(board, link.range, &task.layers, WINDOW_NODES),
+        None => Grid::build_large(
+            field.bounds,
+            link.range,
+            field.request.grid_nm,
+            &task.layers,
+            field.geometry,
+            task.net,
+            WINDOW_NODES,
+        ),
+    }
 }
 
 fn build(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
@@ -668,12 +679,15 @@ fn changes(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Vec<(u
     Some(grid.changes(&closed))
 }
 
-/// Builds the windows that fit in memory. Of the others it keeps what is not in the grid of the board.
-fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) {
+/// Builds the windows that fit in memory. Of the others it keeps what is not in the grid of the board, or gives them up
+/// when there is none. Returns the number of nodes that it had to look at without such a grid.
+fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) -> usize {
     let mut jobs = Vec::new();
     let mut total = 0;
-    for (index, task) in tasks.iter().enumerate() {
-        for (link, row) in task.links.iter().enumerate() {
+    let mut looked_at = 0;
+    for (index, task) in tasks.iter_mut().enumerate() {
+        let on_board = field.boards.contains_key(&sizes(task.net));
+        for (link, row) in task.links.iter_mut().enumerate() {
             let size = crate::grid::grid_extent(
                 field.bounds,
                 row.range,
@@ -685,15 +699,19 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) 
             if fits {
                 total += size;
             }
+            if !on_board {
+                looked_at += if fits { size } else { 0 };
+                row.given_up = !fits;
+            }
             jobs.push((index, link, fits));
         }
     }
     let kept = parallel(&jobs, threads, |&(task, link, fits)| {
-        if stop.ended() {
-            return (None, None);
-        }
         let task = &tasks[task];
         let link = &task.links[link];
+        if stop.ended() || link.given_up {
+            return (None, None);
+        }
         if fits {
             (build(field, task, link), None)
         } else {
@@ -704,14 +722,16 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) 
         let link = &mut tasks[task].links[link];
         (link.grid, link.changes) = (grid, changes);
     }
+    looked_at
 }
 
 /// Gives the links without a way more room, or gives up those that have had all.
 fn widen(field: &Field<'_>, task: &mut Task<'_>, failed: &[usize]) {
     task.open = false;
+    let on_board = field.boards.contains_key(&sizes(task.net));
     for &index in failed {
         let link = &mut task.links[index];
-        if link.stage + 1 < REACH.len() {
+        if on_board && link.stage + 1 < REACH.len() {
             link.stage += 1;
             let extra = field.request.grid_nm * (REACH[link.stage] - REACH[link.stage - 1]);
             link.range = link.range.grow(extra);
@@ -1227,7 +1247,7 @@ mod tests {
         let window = link.grow(request.grid_nm * (REACH[1] - REACH[0]));
         let board = Bounds::polygon(&request.outline);
         let never = Stop::default();
-        let free = free(&request, &geometry, board, &[task], &never, 2);
+        let (free, _) = free(&request, &geometry, board, &[task], &never, 2);
         let whole = &free[&sizes(net)];
         assert_eq!([whole.width, whole.height], [2001, 2001]);
         assert_eq!(whole.edges[0], 0, "the far corner is not looked at");

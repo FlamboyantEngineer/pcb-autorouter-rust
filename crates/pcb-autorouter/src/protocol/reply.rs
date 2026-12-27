@@ -547,6 +547,8 @@ pub struct Metrics {
 /// Counts of the rounds in which nets give way to each other.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct NegotiationMetrics {
+    /// Grid nodes that were checked against the copper of the board to get ready.
+    pub grid_nodes: usize,
     /// Nets that took part.
     pub nets: usize,
     /// Nets that got their route from it.

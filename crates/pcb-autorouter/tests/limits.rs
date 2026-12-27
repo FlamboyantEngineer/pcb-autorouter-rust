@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use pcb_autorouter::{
-    CancelToken, DifferentialPair, Error, Pass, Progress, Reply, Request, Router,
+    CancelToken, DifferentialPair, Error, Net, Pass, Progress, Reply, Request, Router,
 };
 use round8_router_search_support::{F, MM, board, net, terminal, violations};
 
@@ -195,4 +195,49 @@ fn ar_core_9_nets_that_are_laid_at_once_report_their_rounds_first() {
         .unwrap();
     assert_eq!(rounds[..2], [0, 1]);
     assert_eq!(nets, (1..=20).collect::<Vec<_>>());
+}
+
+/// 200 x 150 mm on 4 layers, with two short nets of each size in opposite corners.
+fn corners(grid_nm: i64, sizes: i64) -> Request {
+    let mut request = board(200 * MM, 150 * MM, 4);
+    request.grid_nm = grid_nm;
+    request.negotiate = true;
+    for size in 0..sizes {
+        for (corner, [x, y]) in [[10, 10], [180, 130]].into_iter().enumerate() {
+            let y = (y + size * 2) * MM;
+            let ends = vec![terminal(x * MM, y, F), terminal((x + 5) * MM, y, F)];
+            request.nets.push(Net {
+                width_nm: 200_000 + size * 10_000,
+                ..net(&format!("N{size}.{corner}"), Pass::Other, ends)
+            });
+        }
+    }
+    request
+}
+
+#[test]
+fn ar_rt_19_short_nets_look_at_little_of_a_large_board() {
+    let reply = Router::new().route(&corners(100_000, 1)).unwrap();
+    assert_eq!(reply.unresolved, []);
+    let work = reply.metrics.negotiation.unwrap();
+    assert_eq!(work.routed, 2);
+    assert!((1..2_000_000).contains(&work.grid_nodes), "{work:?}");
+}
+
+#[test]
+fn ar_rt_19_nets_of_more_sizes_than_there_is_room_for_take_part() {
+    let reply = Router::new().route(&corners(50_000, 3)).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.metrics.negotiation.unwrap().routed, 6);
+}
+
+#[test]
+fn ar_core_5_getting_a_large_board_ready_can_be_cancelled() {
+    let request = corners(50_000, 1);
+    let cancel = CancelToken::new();
+    let reply = Router::new().route_with(&request, &cancel, |event| {
+        assert!(matches!(event, Progress::Negotiating { round: 0, .. }));
+        cancel.cancel();
+    });
+    assert_eq!(reply.unwrap_err(), Error::Cancelled);
 }
