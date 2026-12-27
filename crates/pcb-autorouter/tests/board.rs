@@ -5,7 +5,7 @@ mod demo;
 
 use ecad_model::Point;
 use ecad_model::board::{
-    Board, Graphic, KeepOut, LengthRule, LengthRuleKind, Net, Pad, PadShape, Track, Zone,
+    Board, Drill, Graphic, KeepOut, LengthRule, LengthRuleKind, Net, Pad, PadShape, Track, Zone,
 };
 use ecad_model::geometry::{Contour, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
@@ -17,13 +17,7 @@ fn blank(nets: &[&str]) -> Board {
     Board {
         copper_layer_count: 2,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -475,6 +469,40 @@ fn a_bus_gets_equal_lengths() {
     assert!(spread <= mm(0.2), "{lengths:?}");
 }
 
+/// AR-LEN-2: the top is closed between the pads, but they are plated through.
+#[test]
+fn a_bus_with_a_wall_on_the_top_is_laid_on_the_bottom() {
+    let mut board = bus();
+    for pad in &mut board.pads {
+        pad.drill = Some(Drill {
+            diameter: mm(0.3),
+            slot_length: None,
+            slot_rotation: 0.0,
+            offset: Point::ZERO,
+            plated: true,
+        });
+        pad.copper = Some(LayerSpan::THROUGH);
+    }
+    board.tracks.push(Track {
+        layer: Layer::TOP_COPPER,
+        width: mm(0.2),
+        shape: Shape::Line {
+            start: Point::from_mm(8.0, 0.3),
+            end: Point::from_mm(8.0, 9.7),
+        },
+        net: None,
+        component: None,
+    });
+    board.length_rules = vec![matched(vec![0, 1, 2])];
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    let reply = route(&plan.request).unwrap();
+    assert_eq!(reply.unresolved, []);
+    assert_eq!(reply.vias, []);
+    assert_eq!(reply.length_matches[0].status, "matched");
+    let bottom = board.copper_layers()[1].key();
+    assert!(reply.tracks.iter().all(|track| track.layer == bottom));
+}
+
 #[test]
 fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
     let mut board = bus();
@@ -660,4 +688,16 @@ fn a_capacitor_can_be_named() {
     let reply = route(&plan.request).unwrap();
     assert_eq!(reply.unresolved, []);
     assert_eq!(reply.decoupling.len(), 1);
+}
+
+/// AR-BRD-31
+#[test]
+fn a_board_can_make_a_layer_dearer() {
+    let mut options = BoardOptions::default();
+    let top = Layer::TOP_COPPER.key();
+    options.costs.layers.insert(top.clone(), 2_000);
+    options.costs.via = 100_000;
+    let plan = Plan::new(&bus(), &options).unwrap();
+    assert_eq!(plan.request.costs, options.costs);
+    assert!(plan.request.layers.contains(&top));
 }

@@ -88,10 +88,7 @@ fn pad(net: usize, x: f64, y: f64, layer: Layer) -> Pad {
 /// A ground pour on top joins two pads. A has to cross it on one layer. Two more ground pads, on the bottom, are
 /// open.
 fn board() -> Snapshot {
-    let net = |name: &str| Net {
-        name: name.to_owned(),
-        class: None,
-    };
+    let net = Net::new;
     let (top, bottom) = (Layer::TOP_COPPER, Layer::BOTTOM_COPPER);
     let mut board = Board {
         copper_layer_count: 2,
@@ -368,6 +365,7 @@ fn a_net_that_someone_else_completed_is_not_open() {
         drill: mm(0.3),
         span: LayerSpan::THROUGH,
         net: Some("A".into()),
+        finish: None,
     };
     target.board = target.board.with(&[via]).unwrap();
     assert_eq!(router.again(&target.board, &[conflict("A")]), []);

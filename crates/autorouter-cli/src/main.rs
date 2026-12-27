@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
 };
 
-use pcb_autorouter::{CancelToken, Error, GpuApi, GpuOptions, Reply, Request, Router};
+use pcb_autorouter::{CancelToken, Error, GpuApi, GpuOptions, Progress, Reply, Request, Router};
 
 const MAX_INPUT: u64 = 32 * 1024 * 1024;
 
@@ -67,8 +67,10 @@ fn router() -> Result<Router, String> {
 
 /// Routes and writes a line to stderr for each net it starts.
 fn route(router: &mut Router, request: &Request) -> Result<Reply, Error> {
-    router.route_with(request, &CancelToken::new(), |net, pass| {
-        report(&serde_json::json!({"event": "route_net", "net": net, "pass": pass}));
+    router.route_with(request, &CancelToken::new(), |event| {
+        if let Progress::Net { name, pass, .. } = event {
+            report(&serde_json::json!({"event": "route_net", "net": name, "pass": pass}));
+        }
     })
 }
 

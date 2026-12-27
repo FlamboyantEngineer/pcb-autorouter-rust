@@ -23,13 +23,13 @@ use ecad_model::length::infer_diff_pairs;
 use ecad_model::outline::board_regions;
 
 #[cfg(feature = "edit")]
-pub use edit::Autoroute;
+pub use edit::{Autoroute, OnProgress};
 
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry};
 use crate::protocol::{
-    Backend, Blocks, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point,
-    Polygon, Reply, Request, StraightTrack, Terminal,
+    Backend, Blocks, CornerGuard, Costs, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass,
+    Point, Polygon, Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
@@ -142,12 +142,17 @@ pub struct BoardOptions {
     pub ignore_length_rules: bool,
     /// Where the search runs.
     pub backend: Backend,
+    /// What vias, turns and layers cost. The names of layers are those of [`Layer::key`].
+    pub costs: Costs,
     /// How many times the job may take up its own copper. At most 64.
     pub max_ripups: usize,
     /// Lay the nets at once and let them give way to each other, before what is left is tried one by one.
     pub negotiate: bool,
     /// Look for simpler routes afterwards.
     pub optimize: bool,
+    /// Time for the routing, in milliseconds: see [`Request::time_limit_ms`]. [`route_board`] shares it between its
+    /// jobs, and when it is over it only makes sure that the pours stay whole. `None`: no limit.
+    pub time_limit_ms: Option<u32>,
     /// Keep fast nets on layers beside a ground plane, when the board has one. All tracks of a net use the same
     /// plane, so a via does not change it.
     pub fast_beside_ground: bool,
@@ -181,9 +186,11 @@ impl Default for BoardOptions {
             impedance: BTreeMap::new(),
             ignore_length_rules: false,
             backend: Backend::Auto,
+            costs: Costs::default(),
             max_ripups: 3,
             negotiate: true,
             optimize: true,
+            time_limit_ms: None,
             fast_beside_ground: true,
             pours: PourRules::default(),
         }
@@ -351,6 +358,8 @@ impl<'a> Planner<'a> {
         request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
+        request.costs = options.costs.clone();
+        request.time_limit_ms = options.time_limit_ms;
         request.negotiate = options.negotiate;
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for net in &board.nets {

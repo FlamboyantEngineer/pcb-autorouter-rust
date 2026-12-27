@@ -14,10 +14,7 @@ const TOP: LayerSpan = LayerSpan {
 };
 
 fn blank(nets: &[&str], width: f64, layers: u8) -> Board {
-    let net = |name: &&str| Net {
-        name: (*name).to_owned(),
-        class: None,
-    };
+    let net = |name: &&str| Net::new(*name);
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(width, 10.0))],

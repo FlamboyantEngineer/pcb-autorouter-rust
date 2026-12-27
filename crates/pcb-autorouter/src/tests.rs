@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use crate::protocol::{Reply, Request};
+use crate::protocol::{Net, Obstacle, Reply, Request, Terminal};
 use crate::route::Job;
 
 fn terminal(x: i64, y: i64, layer: &str) -> Value {
@@ -148,7 +148,7 @@ fn run(value: Value) -> Reply {
     crate::validate::validate(&request).unwrap();
     Job::new(request.backend)
         .unwrap()
-        .route(&request, &mut |_, _| {})
+        .route(&request, &mut |_| {})
         .unwrap()
 }
 
@@ -158,7 +158,7 @@ fn simulate_batches(value: Value) -> Reply {
     Job::new(request.backend)
         .unwrap()
         .with_simulated_batches()
-        .route(&request, &mut |_, _| {})
+        .route(&request, &mut |_| {})
         .unwrap()
 }
 
@@ -239,6 +239,31 @@ fn differential_pair_skew_rule_extends_only_the_shorter_member() {
             .filter(|track| track.net == "TX-")
             .count(),
         1
+    );
+}
+
+/// The obstacles are read once for each layer and direction, not for each place that is tried.
+#[test]
+fn a_pair_that_does_not_fit_looks_for_the_end_of_its_pads_once() {
+    let mut input = differential_fixture();
+    input["obstacles"] = ["F.Cu", "B.Cu"]
+        .map(|layer| {
+            json!({"layer": layer, "polygon": [
+                [3_900_000, 0], [4_100_000, 0], [4_100_000, 8_000_000], [3_900_000, 8_000_000]
+            ]})
+        })
+        .into();
+    let before = crate::route::PAST_PADS.get();
+    let reply = run(input);
+    assert_eq!(
+        reply.differential_pairs[0].reason,
+        Some("no_clear_coupled_corridor")
+    );
+    let [layers, directions, rounds] = [2, 2, 2];
+    let count = crate::route::PAST_PADS.get() - before;
+    assert!(
+        (1..=layers * directions * rounds).contains(&count),
+        "{count}"
     );
 }
 
@@ -489,8 +514,13 @@ fn native_foreign_track_allows_exact_positive_clearance() {
         start: [1_000_000, 4_000_000],
         end: [6_000_000, 4_000_000],
     };
-    let mut geometry = Geometry::without_obstacles(&request);
-    geometry.add_track(&provisional, 150_000);
+    let mut geometry = Geometry::new(&request).emptied();
+    let foreign = Net {
+        name: "foreign".to_owned(),
+        clearance_nm: 150_000,
+        ..Net::default()
+    };
+    geometry.add_net(&foreign, &[provisional], &[]);
     assert!(geometry.track_clear(net, 0, [2_000_000, 4_350_000], [2_100_000, 4_350_000]));
     assert!(!geometry.track_clear(net, 0, [2_000_000, 4_349_999], [2_100_000, 4_349_999]));
 }
@@ -2307,12 +2337,17 @@ fn a_cancelled_job_stops_before_its_first_search() {
     let request: Request = serde_json::from_value(input).unwrap();
     let cancel = crate::CancelToken::new();
     let mut started = Vec::new();
-    let result = crate::Router::new().route_with(&request, &cancel, |net, pass| {
-        started.push((net.to_owned(), pass));
-        cancel.cancel();
+    let result = crate::Router::new().route_with(&request, &cancel, |event| {
+        if let crate::Progress::Net {
+            name, done, total, ..
+        } = event
+        {
+            started.push((name.to_owned(), done, total));
+            cancel.cancel();
+        }
     });
     assert_eq!(result.unwrap_err(), crate::Error::Cancelled);
-    assert_eq!(started, [("A".to_owned(), crate::Pass::Other)]);
+    assert_eq!(started, [("A".to_owned(), 1, 1)]);
 }
 
 #[test]
@@ -2587,7 +2622,7 @@ fn a_part_of_the_grid_of_the_board_is_the_same_as_one_made_for_its_window() {
         max: [8_500_000, 5_000_000],
     };
     let net = &request.nets[1];
-    let nobody = crate::protocol::Net {
+    let nobody = Net {
         name: "\0".to_owned(),
         ..net.clone()
     };
@@ -2610,4 +2645,61 @@ fn a_part_of_the_grid_of_the_board_is_the_same_as_one_made_for_its_window() {
     again.apply(&part.changes(&again));
     assert_eq!(again.edges, part.edges);
     assert!(Grid::cut(&whole, window, &layers, 100).is_none());
+}
+
+/// `count` nets from left to right on a board of two layers, 1 mm apart, with a wall on the top across the way of all.
+fn rows(count: i64) -> Request {
+    let mm = 1_000_000;
+    let (width, height) = (30 * mm, (count + 2) * mm);
+    let layers = vec!["F".to_owned(), "B".to_owned()];
+    let mut request = Request::new(
+        vec![[0, 0], [width, 0], [width, height], [0, height]],
+        layers,
+    );
+    request.obstacles.push(Obstacle {
+        layer: "F".to_owned(),
+        net: "wall".to_owned(),
+        polygon: vec![
+            [14 * mm, 0],
+            [15 * mm, 0],
+            [15 * mm, height],
+            [14 * mm, height],
+        ],
+        ..Obstacle::default()
+    });
+    let end = |x, y| {
+        vec![Terminal {
+            x_nm: x * mm,
+            y_nm: y * mm,
+            layers: vec!["F".to_owned()],
+            ..Terminal::default()
+        }]
+    };
+    request.nets = (0..count)
+        .map(|row| Net {
+            name: format!("N{row}"),
+            width_nm: 200_000,
+            clearance_nm: 200_000,
+            via_diameter_nm: 600_000,
+            via_drill_nm: 300_000,
+            groups: vec![end(3, row + 1), end(27, row + 1)],
+            ..Net::default()
+        })
+        .collect();
+    request
+}
+
+#[test]
+fn a_job_indexes_the_copper_of_the_board_once() {
+    for negotiate in [false, true] {
+        let mut request = rows(20);
+        request.negotiate = negotiate;
+        request.optimize = true;
+        // One net has no way at all, so everything is tried.
+        request.nets[7].allowed_layers = Some(vec!["F".to_owned()]);
+        let before = crate::geometry::INDEXED.get();
+        let reply = crate::route(&request).unwrap();
+        assert_eq!(reply.unresolved.len(), 1);
+        assert_eq!(crate::geometry::INDEXED.get() - before, 1);
+    }
 }

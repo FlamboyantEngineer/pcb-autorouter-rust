@@ -22,6 +22,9 @@
 - **AR-CHK-7** `Routed::open` has every chosen net that still has open connections, with the reason. Those that no job can
   take, such as nets that share a name, are among them.
 - **AR-CHK-8** `route_board_with` takes the function that fills the pours. A design tool can fill them itself that way.
+- **AR-CHK-12** It reports each fill, each other way for nets that cut a pour, and each repair, and the progress of the
+  jobs for them. `time_limit_ms` is for all jobs together: when it is over, or after `CancelToken::finish`, no job starts.
+  Copper that cuts a pour is then taken out. The fills for that are not limited by it.
 - **AR-CHK-9** After an error the board is as it was.
 
 ## Desktop checks

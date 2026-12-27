@@ -287,7 +287,8 @@ impl Planner<'_> {
         }
     }
 
-    /// Keeps a net on one layer, so that it becomes one path from pad to pad.
+    /// Keeps a net on this layer, or on those that both pads reach. A net with a length gets no via, so it becomes one
+    /// path from pad to pad.
     fn one_path(&mut self, index: usize, layer: Option<&String>) -> Result<(), String> {
         let net = &self.request.nets[index];
         let own = |piece: &super::Piece| self.name(Some(piece.net)) == net.name;
@@ -305,19 +306,20 @@ impl Planner<'_> {
             group.iter().any(|terminal| terminal.layers.contains(layer))
         };
         let allowed = net.allowed_layers.as_ref();
-        let common = match layer {
-            Some(layer) => Some(layer),
-            None => allowed
-                .unwrap_or(&self.request.routing_layers)
-                .iter()
-                .find(|layer| reaches(from, layer) && reaches(to, layer)),
+        let choice = layer.map(std::slice::from_ref);
+        let common: Vec<String> = choice
+            .or(allowed.map(Vec::as_slice))
+            .unwrap_or(&self.request.routing_layers)
+            .iter()
+            .filter(|layer| reaches(from, layer) && reaches(to, layer))
+            .cloned()
+            .collect();
+        if common.is_empty() {
+            return Err("its pads have no layer for tracks in common".to_owned());
         }
-        .filter(|layer| reaches(from, layer) && reaches(to, layer))
-        .ok_or("its pads have no layer for tracks in common")?
-        .clone();
         let offset = self.length_inside(&net.groups);
         let net = &mut self.request.nets[index];
-        net.allowed_layers = Some(vec![common]);
+        net.allowed_layers = Some(common);
         net.length_offset_nm = offset;
         Ok(())
     }

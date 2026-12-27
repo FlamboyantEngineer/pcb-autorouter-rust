@@ -70,4 +70,4 @@ struct Readme;
 pub use error::Error;
 pub use gpu::{GpuApi, GpuOptions};
 pub use protocol::*;
-pub use router::{CancelToken, Router, route};
+pub use router::{CancelToken, Progress, Router, route};

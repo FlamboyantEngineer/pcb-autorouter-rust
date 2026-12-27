@@ -30,16 +30,11 @@ struct CircuitSearch<'a, 'b> {
     layers: &'b [usize],
     geometry: &'b mut Geometry<'a>,
     copper: &'b mut Copper,
-    deadline: Instant,
     attempts: usize,
     shared_attempts: usize,
 }
 
 impl Job {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the job, the net and the copper it grows"
-    )]
     pub(super) fn prepare_circuit<'a>(
         &mut self,
         request: &'a Request,
@@ -48,7 +43,6 @@ impl Job {
         layers: &[usize],
         geometry: &mut Geometry<'a>,
         copper: &mut Copper,
-        deadline: Instant,
     ) -> Result<Option<Circuit>, Error> {
         if net.decoupling.is_empty() {
             return Ok(None);
@@ -60,7 +54,6 @@ impl Job {
             layers,
             geometry,
             copper,
-            deadline,
             attempts: 0,
             shared_attempts: CIRCUIT_ATTEMPTS_SHARED,
         }
@@ -287,7 +280,7 @@ impl CircuitSearch<'_, '_> {
         if sources.is_empty()
             || targets.is_empty()
             || self.attempts + self.shared_attempts == 0
-            || Instant::now() >= self.deadline
+            || router.stop.finished()
         {
             return Ok(false);
         }

@@ -31,8 +31,8 @@ fn board() -> Board {
     .enumerate()
     {
         board.nets.push(Net {
-            name: name.to_owned(),
             class: class.map(str::to_owned),
+            ..Net::new(name)
         });
         for (part, x) in [3.0, 17.0].into_iter().enumerate() {
             board.pads.push(Pad {

@@ -7,7 +7,7 @@ use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
 use super::{BoardOptions, NetSelect, Pass, Rules, checked, fill_pours, route_board_with};
-use crate::{CancelToken, Error, Router};
+use crate::{CancelToken, Error, Progress, Router};
 
 impl From<&NetRule> for Rules {
     fn from(rule: &NetRule) -> Self {
@@ -33,6 +33,9 @@ impl From<&ecad_edit::Rules> for BoardOptions {
         }
     }
 }
+
+/// What a host does with [`Progress`].
+pub type OnProgress = Box<dyn FnMut(Progress<'_>) + Send>;
 
 /// Routes a board for [`ecad_edit::run`], and routes again what did not fit in the end.
 ///
@@ -75,7 +78,10 @@ pub struct Autoroute {
     /// Nets that [`route`](Self::route) laid as a pair or with matched lengths, for
     /// [`Options::bonded`](ecad_edit::Options::bonded).
     pub bonded: Vec<Vec<String>>,
-    router: Router,
+    /// Gets told how far [`route`](Self::route) and [`again`](Self::again) are. It is called on their thread.
+    pub progress: Option<OnProgress>,
+    /// Runs the jobs. Give it a clock or a number of threads before the first call.
+    pub router: Router,
     named: Option<Named>,
     /// The copper given so far, as changes.
     laid: Vec<Change>,
@@ -311,6 +317,7 @@ impl Autoroute {
                 &options,
                 &mut self.router,
                 &self.cancel,
+                &mut |event| tell(&mut self.progress, event),
             );
             match mended {
                 Ok(nets) => self.mended.extend(nets.iter().map(name)),
@@ -334,7 +341,14 @@ impl Autoroute {
             ..options.clone()
         };
         let mut fill = |board: &mut Board| fill_pours(board, &options);
-        let routed = route_board_with(board, &options, &mut self.router, &self.cancel, &mut fill)?;
+        let routed = route_board_with(
+            board,
+            &options,
+            &mut self.router,
+            &self.cancel,
+            &mut fill,
+            &mut |event| tell(&mut self.progress, event),
+        )?;
         let name = |net: NetId| board.nets[net].name.clone();
         let open = routed.open.into_iter();
         self.open.extend(open.map(|s| (name(s.net), s.reason)));
@@ -343,6 +357,12 @@ impl Autoroute {
         Ok(bonds
             .map(|nets| nets.into_iter().map(name).collect())
             .collect())
+    }
+}
+
+fn tell(progress: &mut Option<OnProgress>, event: Progress<'_>) {
+    if let Some(progress) = progress {
+        progress(event);
     }
 }
 
@@ -387,6 +407,8 @@ mod tests {
     use ecad_model::geometry::{Contour, Point, Shape, Size};
     use ecad_model::layer::Layer;
 
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     struct Memory(Snapshot);
@@ -421,10 +443,7 @@ mod tests {
             ..Board::default()
         };
         for (net, y) in [5.0, 10.0, 15.0].into_iter().enumerate() {
-            board.nets.push(Net {
-                name: format!("N{net}"),
-                class: None,
-            });
+            board.nets.push(Net::new(format!("N{net}")));
             for x in [3.0, 17.0] {
                 board.pads.push(Pad {
                     position: Point::from_mm(x, y),
@@ -506,6 +525,30 @@ mod tests {
 
         router.cancel.cancel();
         assert_eq!(router.route(&board()), Err(Error::Cancelled));
+    }
+
+    /// AR-BRD-30
+    #[test]
+    fn progress_and_an_early_end_reach_the_host() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut router = Autoroute::new(BoardOptions {
+            negotiate: false,
+            ..BoardOptions::default()
+        });
+        let (nets, cancel) = (Arc::clone(&seen), router.cancel.clone());
+        router.progress = Some(Box::new(move |event| {
+            if let Progress::Net { name, done, .. } = event {
+                nets.lock().unwrap().push(name.to_owned());
+                if done == 2 {
+                    cancel.finish();
+                }
+            }
+        }));
+        let changes = router.route(&board()).unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["N0", "N1"]);
+        assert!(changes.iter().all(|change| net_of(change) == Some("N0")));
+        assert_ne!(changes, []);
+        assert_eq!(router.open.keys().collect::<Vec<_>>(), ["N1", "N2"]);
     }
 
     fn across(x: f64, y: [f64; 2]) -> Track {

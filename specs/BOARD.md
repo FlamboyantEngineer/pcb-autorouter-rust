@@ -84,6 +84,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-21** `capacitors` names pairs of a supply pin and a capacitor. They come before those of AR-BRD-10. A pair whose pads
   are not both open on one net is ignored.
 - **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
+- **AR-BRD-31** `costs` go to the [request](ROUTING.md#search), with layers by their `Layer::key`.
 - **AR-BRD-23** `negotiate` is on: nets are [laid at once](ROUTING.md#all-nets-at-once) first. In a plain request it is off.
 - **AR-BRD-32** A net stays open when one of its pads should have copper but has a size of 0 or is more than 2 m from the
   origin. So does `connection` when one of its pads has no copper.
@@ -117,6 +118,8 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   that the copper of the chosen nets parted. When the router fails it gives no changes for the nets, and `errors` has the reason.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
+- **AR-BRD-30** `Autoroute::progress` gets what `route_board` reports, and `cancel` can finish the work. `time_limit_ms` counts
+  for each call of `route` and of `again`.
 - **AR-BRD-29** `again` finds the pads and nets that the options name by index by their part, number and name, since the lists of
   the board can have another order by then. When a pad of `connection` is gone, that is an error.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is

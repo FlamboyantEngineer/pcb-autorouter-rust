@@ -19,13 +19,23 @@ its requirement and its tests in the same pull request.
 ## Conventions
 
 - **AR-CORE-1** Lengths are whole nanometres. The router does not care which way Y points.
-- **AR-CORE-2** The same request gives the same tracks and vias, as long as no time limit is reached.
-  The time limits are in [ROUTING.md](ROUTING.md#limits).
+- **AR-CORE-2** The same request gives the same tracks and vias, however fast the machine is: the
+  [limits](ROUTING.md#limits) count work. Only a time limit that the host sets, and the 15 s after which a GPU counts as
+  failed, look at a clock.
 - **AR-CORE-3** The library opens no file, starts no program, reads no environment variable and uses no
   network. Without the feature `gpu` it builds for `wasm32-unknown-unknown`. There is no clock there:
-  time limits do not end a job, and all times in the metrics are zero.
+  time limits end a job only when `Router::set_clock` got one, and all times in the metrics are zero.
 - **AR-CORE-4** A net that cannot be routed is not an error. It is in `Reply::unresolved`, with what
-  was in its way, and the copper it did get stays in the reply.
+  was in its way and where the search first met that, and with the groups that are joined. The copper it did get stays in
+  the reply.
 - **AR-CORE-5** A `CancelToken` ends a job before its next search window. No partial reply is given.
+  It can be made from a flag that the host has already.
+- **AR-CORE-7** With `time_limit_ms`, and after `CancelToken::finish`, a job comes to an end with what it has. No new search
+  starts. The reply has the copper that is laid, and each net that is not done is in `Reply::unresolved` with the
+  failure `search_budget`. Matched lengths are still checked, so a group with a net that is not done is open.
+- **AR-CORE-8** `Router::set_threads` says how many threads a job may use. With one, all work is on the thread that calls. The
+  copper is the same with any number.
+- **AR-CORE-9** A job reports its `Progress` on the thread that calls: each net once, with the number of nets so far and
+  in all, and before that the rounds in which nets are [laid at once](ROUTING.md#all-nets-at-once).
 - **AR-CORE-6** The router proposes. It does not know every rule of a design
   tool, so the tool's own check has to run on the result.

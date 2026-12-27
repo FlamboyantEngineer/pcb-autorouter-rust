@@ -11,7 +11,7 @@ use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, fill_pours};
 use crate::error::Error;
 use crate::geometry::distance_squared;
 use crate::protocol::{Point, RefillRisk, Reply};
-use crate::router::{CancelToken, Router};
+use crate::router::{CancelToken, Progress, Router, Stop};
 
 /// Attempts to find other ways for tracks that cut a pour.
 const DETOURS: u32 = 3;
@@ -64,11 +64,12 @@ pub fn route_board(board: &mut Board, options: &BoardOptions) -> Result<Routed, 
         &mut Router::new(),
         &CancelToken::new(),
         &mut fill,
+        &mut |_| {},
     )
 }
 
-/// [`route_board`] with a router to keep, a way to stop, and another way to fill the pours, such as the design
-/// tool itself.
+/// [`route_board`] with a router to keep, a way to stop, another way to fill the pours, such as the design
+/// tool itself, and a function that gets told how far the work is.
 ///
 /// # Errors
 ///
@@ -79,12 +80,15 @@ pub fn route_board_with(
     router: &mut Router,
     cancel: &CancelToken,
     fill: &mut dyn FnMut(&mut Board) -> Result<(), Error>,
+    progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<Routed, Error> {
+    let stop = router.stop(cancel, options.time_limit_ms);
     let mut base = board.clone();
+    progress(Progress::FillingPours);
     fill(&mut base)?;
     let start = base.clone();
     let before = Joined::new(&base, options)?;
-    let mut work = Work::new(base, before, options, router, cancel, fill);
+    let mut work = Work::new(base, before, options, router, cancel, stop, fill, progress);
     let (mut copper, mut reply) =
         work.route(&Copper::new(), options.nets.clone(), Job::First, &[], None)?;
     let mut state = work.check(copper.clone())?;
@@ -92,7 +96,7 @@ pub fn route_board_with(
     let mut detours = BTreeSet::new();
     let mut risks: Vec<RefillRisk> = Vec::new();
     for round in 1..=DETOURS {
-        if state.cost.0 == 0 {
+        if state.cost.0 == 0 || work.stop.finished() {
             break;
         }
         // Wider each time, so that the way right beside the last one is not the next try.
@@ -116,6 +120,7 @@ pub fn route_board_with(
         let nets = work.with_bonds(blamed.keys().copied());
         copper = state.copper.clone();
         copper.retain(|net, _| !nets.contains(net));
+        (work.progress)(Progress::Detour { round });
         let (found, _) = work.route(
             &copper,
             NetSelect::Nets(nets.iter().copied().collect()),
@@ -216,13 +221,17 @@ pub(super) fn mend(
     options: &BoardOptions,
     router: &mut Router,
     cancel: &CancelToken,
+    progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<BTreeSet<NetId>, Error> {
+    let stop = router.stop(cancel, options.time_limit_ms);
     let mut fill = |board: &mut Board| fill_pours(board, options);
     let (mut before, mut base) = (before.clone(), board.clone());
     fill(&mut before)?;
     fill(&mut base)?;
     let before = Joined::new(&before, options)?;
-    let mut work = Work::new(base, before, options, router, cancel, &mut fill);
+    let mut work = Work::new(
+        base, before, options, router, cancel, stop, &mut fill, progress,
+    );
     let mut state = work.check(Copper::new())?;
     let mended = work.mend(&mut state, nets, &BTreeSet::new())?;
     if !mended.is_empty() {
@@ -311,7 +320,10 @@ struct Work<'a> {
     options: &'a BoardOptions,
     router: &'a mut Router,
     cancel: &'a CancelToken,
+    /// The end of the whole work.
+    stop: Stop,
     fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
+    progress: &'a mut dyn FnMut(Progress<'_>),
     fills: usize,
     /// Copper of the base is not where it was when the pours were filled.
     shifted: bool,
@@ -324,13 +336,19 @@ struct Work<'a> {
 }
 
 impl<'a> Work<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the board, how to route it, and what limits and watches the work"
+    )]
     fn new(
         base: Board,
         before: Joined,
         options: &'a BoardOptions,
         router: &'a mut Router,
         cancel: &'a CancelToken,
+        stop: Stop,
         fill: &'a mut dyn FnMut(&mut Board) -> Result<(), Error>,
+        progress: &'a mut dyn FnMut(Progress<'_>),
     ) -> Self {
         Self {
             base,
@@ -338,7 +356,9 @@ impl<'a> Work<'a> {
             options,
             router,
             cancel,
+            stop,
             fill,
+            progress,
             fills: 0,
             shifted: false,
             skipped: BTreeSet::new(),
@@ -355,6 +375,7 @@ impl<'a> Work<'a> {
         }
         if self.shifted || !copper.is_empty() {
             self.fills += 1;
+            (self.progress)(Progress::FillingPours);
             (self.fill)(&mut board)?;
         }
         Ok(board)
@@ -378,6 +399,8 @@ impl<'a> Work<'a> {
         };
         let mut plan = Plan::new(&board, &options)?;
         plan.request.refill_risks = risks.to_vec();
+        // Later jobs share what the first one leaves.
+        plan.request.time_limit_ms = self.stop.left_ms();
         for net in &mut plan.request.nets {
             let pads = only.and_then(|only| {
                 only.iter()
@@ -404,9 +427,8 @@ impl<'a> Work<'a> {
                     && ends.contains(pair.capacitor_pad_id.as_str())
             });
         }
-        let reply = self
-            .router
-            .route_with(&plan.request, self.cancel, |_, _| {})?;
+        let reply =
+            (self.router).route_with(&plan.request, self.cancel, |event| (self.progress)(event))?;
         let id = |name: &String| board.nets.iter().position(|net| net.name == *name);
         let bonds = plan.bonds().into_iter();
         self.bonds
@@ -467,9 +489,10 @@ impl<'a> Work<'a> {
                     only.extend(sets.nth(turn).cloned());
                 }
             }
-            if free.is_empty() && only.is_empty() {
+            if free.is_empty() && only.is_empty() || self.stop.finished() {
                 break;
             }
+            (self.progress)(Progress::Mending);
             let nets = free.into_iter().chain(only.keys().copied()).collect();
             let nets = NetSelect::Nets(nets);
             let (found, _) = self.route(&copper, nets, Job::Mend, &[], Some(&only))?;

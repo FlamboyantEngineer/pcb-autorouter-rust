@@ -23,7 +23,9 @@
 ## Search
 
 - **AR-RT-6** A connection is the cheapest path between two groups. A straight step costs 1000, a diagonal one
-  1414, a turn of 45 degrees 500 and a via 6000. A step in a `refill_risks` box costs its penalty more, at
+  1414, a turn of 45 degrees 500 and a via 6000. `costs` can give a turn and a via other prices, and make each step on a layer
+  dearer. Where a via is dearer, the search looks further to the side for a way without one: up to 400 grid steps when all nets are
+  laid at once, and at the widest window first for a net on its own. The clean-up does not move a track to a dearer layer. A GPU only has the prices above. A step in a `refill_risks` box costs its penalty more, at
   most 16,000 for all boxes together.
 - **AR-RT-7** The search looks at a window around the two groups and widens it from 8 to 24 to 64 grid steps
   when it finds nothing.
@@ -93,19 +95,21 @@
 
 ## Limits
 
-The seconds of a net are for both rounds together, the counts for each of its tries. A cancelled job stops before its next
-window, in the second round too.
+The router counts work, not seconds, so that a slow or busy machine gives the same result. The counts are for each try of a
+net. All its tries together may use 60 million grid points before the second round gives it no more. A cancelled job stops
+before its next window, in the second round too, and a pair before the next place it tries.
 
 | What | Limit | When it is reached |
 | --- | --- | --- |
-| Signal net | 90 s, 512 windows, 20 million grid points | the net stays open, `search_budget` |
-| Power net | 60 s, 320 windows, 4 million grid points; in the second round 2 windows and 20,000 points more for each group | the net stays open, `search_budget` |
-| Coarse plan of a connection | 4 s; 48 windows in the first round, 16 more than the plan has pieces in the second | the net stays open |
+| Signal net | 512 windows, 20 million grid points | the net stays open, `search_budget` |
+| Power net | 320 windows, 4 million grid points; in the second round 2 windows and 20,000 points more for each group | the net stays open, `search_budget` |
+| Coarse plans of a connection | 4 million grid points; 48 windows in the first round, 16 more than the plan has pieces in the second | the net stays open |
 | Coarse plans of a signal net in the first round | 4 | the second round goes on |
 | Coarse plans without a result in the second round | 16 for a net, 4 for one of its groups | the net stays open |
 | Searches for the pairs of a net | 8 for each pair and each way to the rail, and 96 more for all; 30,000 grid points each | the second round goes on |
 | Laying all nets at once, each time | 600 million search states, windows of 6 million grid points | the best result so far counts |
-| Clean-up | `optimization_budget_ms`, 250 ms by default | the rest keeps its first version |
+| Grids of the board for that, one for each combination of track and via sizes | 80 million grid points in all | nets of the other sizes only get the space right around them, up to 40 million grid points for the windows of all nets; those without room are routed one by one |
+| Clean-up | 64 ideas for a net, 20,000 for the job; `optimization_budget_ms`, when it is set | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
 | Way of a differential pair to the side | 64 grid steps | the pair stays open |

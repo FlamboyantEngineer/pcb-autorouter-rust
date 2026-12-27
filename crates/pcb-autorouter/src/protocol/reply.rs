@@ -94,7 +94,8 @@ pub struct Via {
 pub struct MovementEdit {
     /// Id of the item.
     pub id: String,
-    /// The fingerprint from the request.
+    /// The fingerprint from the request. An empty one is left out of the JSON.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     /// Why it moves.
     pub reason: &'static str,
@@ -134,6 +135,11 @@ pub struct Unresolved {
     /// What stopped the search, most frequent first. At most 24.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<Blocker>,
+    /// Which groups are joined: each list has the indices of groups in [`Net::groups`](super::Net::groups) that hang
+    /// together with the copper of the reply, and a group that nothing joins is alone in its list. Empty for a net with
+    /// supply pin and capacitor pairs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub islands: Vec<Vec<usize>>,
 }
 
 /// Something in the way of a net.
@@ -141,7 +147,8 @@ pub struct Unresolved {
 pub struct Blocker {
     /// Its net, empty for none.
     pub net: String,
-    /// The [`Obstacle::item_id`](super::Obstacle::item_id).
+    /// The [`Obstacle::item_id`](super::Obstacle::item_id) or [`Obstacle::pad_id`](super::Obstacle::pad_id), or the
+    /// [`Drill::item_id`](super::Drill::item_id) of a hole that is too near.
     pub item_id: Option<String>,
     /// Layer name.
     pub layer: String,
@@ -149,6 +156,8 @@ pub struct Blocker {
     pub reason: &'static str,
     /// How often the search met it.
     pub hits: usize,
+    /// The end of the step, or the place of the via, where the search met it first.
+    pub at: Point,
 }
 
 /// What happened to a supply pin and its capacitor.
@@ -201,8 +210,8 @@ pub struct DifferentialPairResult {
     /// `routed` or `unresolved`.
     pub status: &'static str,
     /// Why it failed: `unsupported_pair_topology`, `existing_pair_copper`, `no_common_pair_layer`,
-    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor` or
-    /// `pair_length_or_skew_unmet`.
+    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor`,
+    /// `pair_length_or_skew_unmet` or `search_budget` (the job ended).
     pub reason: Option<&'static str>,
     /// Layer of both nets.
     pub layer: Option<String>,
@@ -286,7 +295,9 @@ pub struct OptimizationMetrics {
     pub proposed_nets: usize,
     /// Time it took.
     pub elapsed_us: u128,
-    /// It ran out of time.
+    /// Ideas for simpler routes that it checked. A job has at most 20,000.
+    pub probes: usize,
+    /// It ran out of time. Only a job with a time limit can.
     pub deadline_reached: bool,
 }
 
@@ -545,6 +556,8 @@ pub struct Metrics {
 /// Counts of the rounds in which nets give way to each other.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct NegotiationMetrics {
+    /// Grid nodes that were checked against the copper of the board to get ready.
+    pub grid_nodes: usize,
     /// Nets that took part.
     pub nets: usize,
     /// Nets that got their route from it.
