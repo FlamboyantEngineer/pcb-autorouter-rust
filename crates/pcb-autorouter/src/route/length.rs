@@ -38,6 +38,15 @@ pub(super) fn match_lengths(
             group.nets.iter().filter_map(index).collect()
         })
         .collect();
+    let members: BTreeSet<usize> = groups.iter().flatten().copied().collect();
+    let in_pairs: BTreeSet<usize> = pairs.iter().flatten().copied().collect();
+    for &net in members.difference(&in_pairs) {
+        let more = (routes[net].as_ref().filter(|_| unresolved[net].is_none()))
+            .map(|copper| to_the_middle(board, routes, net, copper));
+        if let (Some(copper), Some(more)) = (&mut routes[net], more) {
+            copper.tracks.extend(more);
+        }
+    }
     let measure = |routes: &[Option<Copper>],
                    unresolved: &[Option<String>],
                    pair_lengths: &HashMap<usize, f64>,
@@ -279,6 +288,8 @@ struct Way {
     legs: Vec<(usize, Vec<Point>)>,
     /// The ways inside the pads at both ends, and the heights of the vias.
     rest: f64,
+    /// The terminals at the first and the last point.
+    terminals: [Point; 2],
 }
 
 /// The way of a net that is one path between its two groups, up to the terminals.
@@ -316,8 +327,13 @@ fn way(request: &Request, net: &Net, copper: &Copper) -> Option<Way> {
                             && covers(&item.polygon, at)
                     })
         })
-        .map(|terminal| distance_between(terminal.position(), at))
-        .min_by(f64::total_cmp)
+        .map(|terminal| {
+            (
+                distance_between(terminal.position(), at),
+                terminal.position(),
+            )
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
     };
     let mut loose: Vec<(usize, Point)> = ends
         .iter()
@@ -331,9 +347,11 @@ fn way(request: &Request, net: &Net, copper: &Copper) -> Option<Way> {
     if first.0 == usize::MAX || last.0 == usize::MAX || ends.values().any(|at| at.len() > 2) {
         return None;
     }
-    let both =
-        |a: (usize, Point), b: (usize, Point)| Some(rest(from, a.0, a.1)? + rest(to, b.0, b.1)?);
-    let mut rest = both(first, last).or_else(|| both(last, first))?;
+    let both = |from: &[Terminal], to: &[Terminal]| {
+        let (a, b) = (rest(from, first.0, first.1)?, rest(to, last.0, last.1)?);
+        Some((a.0 + b.0, [a.1, b.1]))
+    };
+    let (mut rest, terminals) = both(from, to).or_else(|| both(to, from))?;
     let height = |layer: usize| {
         let heights = &request.layer_heights_nm;
         heights.get(layer).copied().unwrap_or_default()
@@ -357,7 +375,11 @@ fn way(request: &Request, net: &Net, copper: &Copper) -> Option<Way> {
             return None;
         }
     }
-    (steps == tracks.len()).then_some(Way { legs, rest })
+    (steps == tracks.len()).then_some(Way {
+        legs,
+        rest,
+        terminals,
+    })
 }
 
 /// The length of a net that is one path between its two groups, up to the terminals.
@@ -371,6 +393,69 @@ fn path_length(request: &Request, net: &Net, copper: &Copper) -> Option<f64> {
                 .map(|(_, points)| length(points))
                 .sum::<f64>(),
     )
+}
+
+/// What a net needs to end at its terminals. ECAD tools count no more than the tracks, so a track that ends at the edge
+/// of a pad is shorter there.
+fn to_the_middle(
+    board: &Prepared<'_>,
+    routes: &[Option<Copper>],
+    index: usize,
+    copper: &Copper,
+) -> Vec<Track> {
+    let request = board.request;
+    let net = &request.nets[index];
+    let Some(way) = way(request, net, copper) else {
+        return Vec::new();
+    };
+    let (Some((first, start)), Some((last, end))) = (way.legs.first(), way.legs.last()) else {
+        return Vec::new();
+    };
+    let ends = [(*first, start.first()), (*last, end.last())];
+    if ends
+        .iter()
+        .zip(way.terminals)
+        .all(|((_, at), to)| *at == Some(&to))
+    {
+        return Vec::new();
+    }
+    let mut geometry = board.geometry();
+    let others = routes.iter().enumerate();
+    add_accepted(
+        request,
+        &mut geometry,
+        others.filter(|(other, _)| *other != index),
+    );
+    let mut out = Vec::new();
+    for ((layer, at), to) in ends.into_iter().zip(way.terminals) {
+        let Some(&at) = at.filter(|at| **at != to) else {
+            continue;
+        };
+        let [dx, dy] = [to[0] - at[0], to[1] - at[1]];
+        let both = dx.abs().min(dy.abs());
+        let diagonal = [both * dx.signum(), both * dy.signum()];
+        let corners = [
+            [at[0] + diagonal[0], at[1] + diagonal[1]],
+            [to[0] - diagonal[0], to[1] - diagonal[1]],
+        ];
+        let clear = |[a, b]: [Point; 2]| a == b || geometry.track_clear(net, layer, a, b);
+        let legs = corners.map(|corner| [[at, corner], [corner, to]]);
+        let Some(legs) = legs.into_iter().find(|legs| legs.iter().all(|&l| clear(l))) else {
+            continue;
+        };
+        out.extend(
+            legs.into_iter()
+                .filter(|[a, b]| a != b)
+                .map(|[start, end]| Track {
+                    net: net.name.clone(),
+                    layer: request.layers[layer].clone(),
+                    start,
+                    end,
+                    width_nm: net.width_nm,
+                }),
+        );
+    }
+    out
 }
 
 /// The tracks of a net with teeth, so that its length is within the limits.
