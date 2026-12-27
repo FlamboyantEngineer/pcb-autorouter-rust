@@ -11,6 +11,7 @@
 - **AR-GEO-4** The wall of a new hole keeps `min_hole_to_hole_nm` to the wall of every other hole, also on
   its own net. A slot counts as the circle around it. `drills` keep only new holes away: a hole that tracks have
   to avoid also needs an obstacle.
+- **AR-GEO-12** The wall of the hole of a new via keeps `min_hole_to_copper_nm` to copper of other nets.
 - **AR-GEO-5** The whole land of a new via stays off every pad, also of its own net, unless the pad is in
   `via_in_pad_approved`.
 
@@ -29,4 +30,4 @@
   net, or of several that lie on each other, and one straight segment joins it to a point of the track grid no further than the diagonal of a
   grid cell.
 - **AR-GEO-11** The search runs on the square grid of `grid_nm`. With a finer `track_grid_nm`, the way out of
-  a pad can use the points between.
+  a pad can use the points between, when those of `grid_nm` give none.

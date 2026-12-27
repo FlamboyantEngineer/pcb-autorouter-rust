@@ -2598,9 +2598,16 @@ fn a_part_of_the_grid_of_the_board_is_the_same_as_one_made_for_its_window() {
         max: [7_400_000, 2_400_000],
     }
     .grow(net.width_nm + net.clearance_nm)];
-    let part = Grid::cut(&whole, window, &layers, &geometry, net, &own, 1_000_000).unwrap();
+    let cut = || Grid::cut(&whole, window, &layers, 1_000_000).unwrap();
+    let mut part = cut();
+    part.check_own(&geometry, net, &own);
     let made = Grid::build(board, window, pitch, &layers, &geometry, net).unwrap();
     assert_eq!(part.edges, made.edges);
     let foreign = Grid::build(board, window, pitch, &layers, &geometry, &nobody).unwrap();
     assert_ne!(part.edges, foreign.edges);
+    assert_eq!(cut().edges, foreign.edges);
+    let mut again = cut();
+    again.apply(&part.changes(&again));
+    assert_eq!(again.edges, part.edges);
+    assert!(Grid::cut(&whole, window, &layers, 100).is_none());
 }

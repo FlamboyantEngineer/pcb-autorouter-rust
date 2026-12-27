@@ -96,15 +96,12 @@ impl Grid {
             .map(|(grid, _)| grid)
     }
 
-    /// A part of `whole`, a grid of the board for a net that owns no copper. Only what touches `own` is checked
-    /// again: the places with copper of this net, with the distance that other nets keep from it.
+    /// A part of `whole`, a grid of the board for a net that owns no copper. The places with copper of a net are as
+    /// closed as for any other until [`check_own`](Self::check_own) or [`apply`](Self::apply) opens them.
     pub(crate) fn cut(
         whole: &Self,
         window: Bounds,
         layers: &[usize],
-        geometry: &Geometry<'_>,
-        net: &Net,
-        own: &[Bounds],
         limit: usize,
     ) -> Option<Self> {
         let pitch = whole.pitch;
@@ -160,9 +157,16 @@ impl Grid {
                 grid.edges[row + width - 1] &= !east;
             }
         }
-        let extent = grid.extent();
-        let board_clear = geometry.board_window_clear(net, extent, layers.len() > 1);
-        let mut seen = vec![false; grid.plane()];
+        Some(grid)
+    }
+
+    /// Checks again what touches `own`: the places with copper of this net, with the distance that other nets keep
+    /// from it.
+    pub(crate) fn check_own(&mut self, geometry: &Geometry<'_>, net: &Net, own: &[Bounds]) {
+        let (pitch, origin, width, height) = (self.pitch, self.origin, self.width, self.height);
+        let extent = self.extent();
+        let board_clear = geometry.board_window_clear(net, extent, self.layers.len() > 1);
+        let mut seen = vec![false; self.plane()];
         for place in own.iter().filter(|place| place.intersects(extent)) {
             let place = place.grow(pitch);
             let steps = |axis: usize, count: usize| {
@@ -174,12 +178,27 @@ impl Grid {
                 for x in steps(0, width) {
                     let (x, y) = (x as usize, y as usize);
                     if !std::mem::replace(&mut seen[y * width + x], true) {
-                        grid.check(x, y, geometry, net, board_clear);
+                        self.check(x, y, geometry, net, board_clear);
                     }
                 }
             }
         }
-        Some(grid)
+    }
+
+    /// The nodes that differ from those of `other`, a grid of the same size, as they are here.
+    pub(crate) fn changes(&self, other: &Self) -> Vec<(u32, u32)> {
+        let pairs = self.edges.iter().zip(&other.edges).enumerate();
+        pairs
+            .filter(|(_, (own, old))| own != old)
+            .map(|(node, (own, _))| (node as u32, *own))
+            .collect()
+    }
+
+    /// Puts [`changes`](Self::changes) into a grid like the one they were compared with.
+    pub(crate) fn apply(&mut self, changes: &[(u32, u32)]) {
+        for &(node, edges) in changes {
+            self.edges[node as usize] = edges;
+        }
     }
 
     /// Finds out again where one can go from a node, and by a via.

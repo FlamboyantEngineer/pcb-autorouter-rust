@@ -35,25 +35,25 @@ impl Copper {
     }
 
     pub(super) fn separate_branch(&self, branch: usize) -> (Self, Self) {
-        let mut retained = Copper::default();
-        let mut removed = Copper::default();
-        for (index, row) in self.branches.iter().enumerate() {
-            let output = if index == branch {
-                &mut removed
-            } else {
-                &mut retained
-            };
-            let start = output.sizes();
-            output
-                .tracks
+        (
+            self.with_branches(|index| index != branch),
+            self.with_branches(|index| index == branch),
+        )
+    }
+
+    /// The copper of some of the branches.
+    pub(super) fn with_branches(&self, keep: impl Fn(usize) -> bool) -> Self {
+        let mut kept = Self::default();
+        for (_, row) in self.branches.iter().enumerate().filter(|row| keep(row.0)) {
+            let start = kept.sizes();
+            kept.tracks
                 .extend_from_slice(&self.tracks[row.tracks.clone()]);
-            output.vias.extend_from_slice(&self.vias[row.vias.clone()]);
-            output
-                .breakouts
+            kept.vias.extend_from_slice(&self.vias[row.vias.clone()]);
+            kept.breakouts
                 .extend_from_slice(&self.breakouts[row.breakouts.clone()]);
-            output.record_branch(row.groups, start);
+            kept.record_branch(row.groups, start);
         }
-        (retained, removed)
+        kept
     }
 }
 

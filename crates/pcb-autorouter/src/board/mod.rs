@@ -28,8 +28,8 @@ pub use edit::Autoroute;
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry};
 use crate::protocol::{
-    Backend, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point, Polygon,
-    Reply, Request, StraightTrack, Terminal,
+    Backend, Blocks, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point,
+    Polygon, Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
@@ -124,6 +124,8 @@ pub struct BoardOptions {
     pub edge_clearance: i64,
     /// Least distance between the walls of two holes.
     pub hole_to_hole: i64,
+    /// Least distance from the wall of a hole to copper of other nets, also where the hole has no copper of its own.
+    pub hole_to_copper: i64,
     /// Pads that may take a via, as indices into [`Board::pads`], such as the one under a power part. All
     /// others keep vias out.
     pub vias_in_pads: Vec<usize>,
@@ -154,7 +156,8 @@ pub struct BoardOptions {
 }
 
 impl Default for BoardOptions {
-    /// [`Rules::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes, no pairs.
+    /// [`Rules::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes and from holes to
+    /// copper, no pairs.
     fn default() -> Self {
         Self {
             rules: Rules::default(),
@@ -170,6 +173,7 @@ impl Default for BoardOptions {
             grid_origin: ecad_model::Point::ZERO,
             edge_clearance: 300_000,
             hole_to_hole: 250_000,
+            hole_to_copper: 250_000,
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
             capacitors: Vec::new(),
@@ -319,9 +323,9 @@ impl<'a> Planner<'a> {
             )));
         };
         let outline = &board.outlines[region.outline];
-        let cutouts: Vec<_> = region
-            .cutouts
-            .iter()
+        // A notch is a cut-out that crosses the edge.
+        let cutouts: Vec<_> = (region.cutouts.iter())
+            .chain(&region.notches)
             .map(|&index| &board.cutouts[index])
             .collect();
         let edge = shapes::ring(outline);
@@ -334,12 +338,17 @@ impl<'a> Planner<'a> {
         request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
         request.backend = options.backend;
         request.grid_nm = options.grid;
+        if options.grid % 10 == 0 {
+            // For pads beside each other that have their middle off the grid.
+            request.track_grid_nm = Some([options.grid / 10; 2]);
+        }
         request.grid_origin_nm = point(options.grid_origin);
         request.edge_clearance_nm = options.edge_clearance;
         if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
             request.edge_clearance_nm = options.edge_clearance.saturating_add(shapes::TOLERANCE);
         }
         request.min_hole_to_hole_nm = options.hole_to_hole;
+        request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
         request.negotiate = options.negotiate;
@@ -437,6 +446,14 @@ impl<'a> Planner<'a> {
         self.request.obstacles.last_mut()
     }
 
+    /// The wall of a hole, which may have no copper around it.
+    fn hole(&mut self, id: &str, layer: usize, net: Option<NetId>, wall: Polygon) {
+        let least = self.options.hole_to_copper;
+        if let Some(obstacle) = self.obstacle(id, layer, net, wall) {
+            obstacle.clearance_nm = obstacle.clearance_nm.max(least);
+        }
+    }
+
     fn piece(&mut self, net: Option<NetId>, piece: Piece) {
         if let Some(net) = net.filter(|&net| !self.name(Some(net)).is_empty())
             && !piece.copper.is_empty()
@@ -479,32 +496,38 @@ impl<'a> Planner<'a> {
                 .map(|drill| shapes::hole(drill, pad.position, pad.rotation));
             for layer in 0..self.layers.len() {
                 if let Some(shape) = pad.copper_on(self.layers[layer]) {
-                    let (polygons, contact) = shapes::pad(pad, &shape);
-                    let single = polygons.len() == 1;
+                    let polygons = shapes::pad(pad, &shape);
                     full &= pad.drill.is_none_or(|drill| !shape.within_hole(&drill));
                     // A hole that is not all in its land is in the way by itself. Tracks do not end there.
-                    let beside = hole
-                        .as_ref()
-                        .filter(|hole| !polygons.iter().any(|land| shapes::contains(land, hole)));
+                    let beside = hole.as_ref().filter(|hole| {
+                        !polygons
+                            .iter()
+                            .any(|(land, _)| shapes::contains(land, hole))
+                    });
                     if let Some(hole) = beside {
-                        self.obstacle(&id, layer, pad.net.filter(|_| barrel), hole.clone());
+                        self.hole(&id, layer, pad.net.filter(|_| barrel), hole.clone());
                         if barrel {
                             copper.push((layer, hole.clone()));
                         }
                     }
-                    for polygon in polygons {
+                    let least = self.options.hole_to_copper;
+                    for (polygon, contact) in polygons {
+                        let ring = hole.as_ref().map(|hole| shapes::ring_width(&polygon, hole));
                         if let Some(obstacle) = self.obstacle(&id, layer, pad.net, polygon.clone())
                         {
+                            if let Some(ring) = ring {
+                                let around_hole = least.saturating_sub(ring);
+                                obstacle.clearance_nm = obstacle.clearance_nm.max(around_hole);
+                            }
                             obstacle.pad_id = Some(id.clone());
-                            obstacle.pad_contact =
-                                Some(contact.clone().filter(|_| single).unwrap_or_default());
+                            obstacle.pad_contact = Some(contact.unwrap_or_default());
                             copper.push((layer, polygon));
                         }
                     }
                 } else {
                     full = false;
                     if let Some(hole) = &hole {
-                        self.obstacle(&id, layer, pad.net.filter(|_| barrel), hole.clone());
+                        self.hole(&id, layer, pad.net.filter(|_| barrel), hole.clone());
                         if barrel {
                             copper.push((layer, hole.clone()));
                         }
@@ -607,7 +630,11 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let polygon = shapes::capsule(at, at, diameter as f64 / 2.0);
-                self.obstacle(&id, layer, via.net, polygon.clone());
+                let around_hole =
+                    (self.options.hole_to_copper).saturating_sub((diameter - via.drill) / 2);
+                if let Some(obstacle) = self.obstacle(&id, layer, via.net, polygon.clone()) {
+                    obstacle.clearance_nm = obstacle.clearance_nm.max(around_hole);
+                }
                 copper.push((layer, polygon));
                 lands.extend(land.map(|_| layer));
             }
@@ -643,8 +670,10 @@ impl<'a> Planner<'a> {
             };
             for layer in self.indices(zone.layer) {
                 if let Some(keepout) = zone.keepout {
-                    if keepout.tracks || keepout.vias {
-                        self.obstacle(&id, layer, None, shapes::slit(&drawn()));
+                    if let Some(blocks) = blocks(keepout)
+                        && let Some(area) = self.obstacle(&id, layer, None, shapes::slit(&drawn()))
+                    {
+                        area.blocks = blocks;
                     }
                     continue;
                 }
@@ -696,21 +725,24 @@ impl<'a> Planner<'a> {
 
     fn drawings(&mut self) {
         for (index, graphic) in self.board.graphics.iter().enumerate() {
-            let on_board = match graphic.keepout {
-                Some(keepout) => keepout.tracks || keepout.vias,
-                None => {
-                    graphic.layer.is_copper() && !graphic.clear && !self.is_negative(graphic.layer)
-                }
+            let blocks = if let Some(keepout) = graphic.keepout {
+                blocks(keepout)
+            } else {
+                let copper =
+                    graphic.layer.is_copper() && !graphic.clear && !self.is_negative(graphic.layer);
+                copper.then_some(Blocks::All)
             };
-            if !on_board {
+            let Some(blocks) = blocks else {
                 continue;
-            }
+            };
             let id = format!("graphic:{index}");
             let net = graphic.net.filter(|_| graphic.keepout.is_none());
             let polygons = shapes::graphic(graphic);
             for layer in self.indices(graphic.layer) {
                 for polygon in &polygons {
-                    self.obstacle(&id, layer, net, polygon.clone());
+                    if let Some(obstacle) = self.obstacle(&id, layer, net, polygon.clone()) {
+                        obstacle.blocks = blocks;
+                    }
                 }
                 self.piece(
                     net,
@@ -745,7 +777,7 @@ impl<'a> Planner<'a> {
                     .span
                     .is_none_or(|span| span.contains(self.layers[layer]))
                 {
-                    self.obstacle(&format!("hole:{index}"), layer, None, polygon.clone());
+                    self.hole(&format!("hole:{index}"), layer, None, polygon.clone());
                 }
             }
             self.drill(
@@ -1343,6 +1375,16 @@ fn regions<P: AsRef<[Point]>>(
 
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.into_iter().chain(b).min()
+}
+
+/// What a keep-out is for. `None`: neither tracks nor vias.
+fn blocks(keepout: ecad_model::board::KeepOut) -> Option<Blocks> {
+    match (keepout.tracks, keepout.vias) {
+        (true, true) => Some(Blocks::All),
+        (true, false) => Some(Blocks::Tracks),
+        (false, true) => Some(Blocks::Vias),
+        (false, false) => None,
+    }
 }
 
 /// Whether a zone is a pour that gives way to new tracks. A fixed area of copper is stored as a zone

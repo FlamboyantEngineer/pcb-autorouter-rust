@@ -3,7 +3,9 @@
 ## Order
 
 - **AR-RT-1** Nets are routed in three passes: power, fast, other. Within a pass, nets with
-  supply pin and capacitor pairs come first. Differential pairs go at the start of the fast pass.
+  supply pin and capacitor pairs come first. Differential pairs go at the start of the fast pass, whatever
+  their pass. With `negotiate`, the
+  nets of AR-RT-17 that are supplies come after those with capacitors and the pairs, then the other fast nets, then the rest.
 - **AR-RT-2** Within a pass the order is `netclass_order`, then pads of packages with an edge to leave
   by, then pads inside a ball grid. When every net of the pass has two groups, the nets with the fewest
   ways out of their pads come next, then those that cross the most others.
@@ -15,6 +17,8 @@
 - **AR-RT-4** With `Fanout::BgaInterior` a short track goes to a via in one of the four gaps around the ball.
 - **AR-RT-5** Any other clear way out costs more, so it is taken only when the ones above are blocked or lead
   to a longer route. `Reply::pad_breakouts` says which was taken.
+- **AR-RT-22** When a pad gives no way to the grid and `track_grid_nm` is finer, a track goes straight on from the middle of
+  the pad for up to 3 mm, to where it can turn to the grid. So pads in a narrow row need not be on the grid.
 
 ## Search
 
@@ -33,21 +37,26 @@
 
 ## All nets at once
 
-- **AR-RT-17** With `negotiate`, all nets that are not power, not in a pair and have no capacitor pairs are laid
-  together before the first of them is tried alone. A net may cross another at a price. Each round, nets that cross are
+- **AR-RT-17** With `negotiate`, all nets that are not in a pair and have no capacitor pairs are laid together, supplies too,
+  before the first of them is tried alone. A net may cross another at a price. Each round, nets that cross are
   laid again. The price of a crossing goes up by 35% per round, and places where nets crossed cost more from then on,
-  so a net with another way takes it and leaves the place to one that has none.
-- **AR-RT-18** It ends when no nets cross, after 40 rounds, or after 10 rounds without a better result. Then nets
-  are left out, the one with the most crossings first, until none cross. What remains is checked with exact distances
-  and laid. The nets left out are routed one by one like any other, and can take up what was laid.
+  so a net with another way takes it and leaves the place to one that has none. Of a net with eight links or more only
+  the links that cross are laid again.
+- **AR-RT-18** It ends when no nets cross, after 40 rounds, or after 10 rounds without a better result. Then links between
+  two groups are left out, the one with the most crossings first, until none cross. The other links of the net stay. What
+  remains is checked with exact distances and laid. The links left out are routed one by one, and can take up what was laid.
 - **AR-RT-19** `Metrics::negotiation` counts nets, rounds and crossings. A single net and a job with a GPU skip all this.
+- **AR-RT-23** When links are open at the end, all these nets are laid once more in the same way, on from the copper they have
+  and with crossings dear from the start, until 20 rounds bring nothing better. That stays only when fewer links are
+  open afterwards, so another net than before can be open. A single net has this too. A complete net in `protected_nets`,
+  pairs and nets with capacitors do not move. `max_ripups` 0 turns it off. `Metrics::rescue` has the counts.
 
 ## A second round
 
 - **AR-RT-20** Every net that `negotiate` did not lay is tried once with little effort. Then the nets that are open get a
   second round: coarse plans for short nets and for power nets, with a way from a pad to the coarse grid on the fine
   one, and as many pieces as a plan has. So a hard net does not take the room of one that is easy, and a net
-  that the first round completes stays complete. What a net got in the first round is only replaced by more.
+  that the first round completes stays complete, until the last look of AR-RT-23. What a net got in the first round is only replaced by more.
 - **AR-RT-21** A path with two holes that are too close to each other is searched again with the places around
   one of them closed.
 
@@ -60,7 +69,7 @@
 
 ## Making room
 
-- **AR-RT-13** When a net has no path, the router takes up copper that this job laid and that was in the way,
+- **AR-RT-13** When a net has no path, the router takes up copper that this job laid and that was in the way, of any pass,
   routes the net, and lays the other again. It tries one net or branch, then two together. If one of
   them cannot be connected again, everything goes back to what it was. `max_ripups` counts attempts. A power
   net with more than two groups does so in the second round. A net with supply pin and capacitor pairs never does.
@@ -92,6 +101,7 @@ window, in the second round too.
 | Coarse plans of a signal net in the first round | 4 | the second round goes on |
 | Coarse plans without a result in the second round | 16 for a net, 4 for one of its groups | the net stays open |
 | Searches for the pairs of a net | 8 for each pair and each way to the rail, and 96 more for all; 30,000 grid points each | the second round goes on |
+| Laying all nets at once, each time | 600 million search states, windows of 6 million grid points | the best result so far counts |
 | Clean-up | `optimization_budget_ms`, 250 ms by default | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |

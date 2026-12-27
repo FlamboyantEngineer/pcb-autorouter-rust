@@ -2,7 +2,7 @@
 
 mod round8_router_search_support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -119,49 +119,67 @@ fn boards() -> Vec<(String, Request)> {
     boards
 }
 
-/// Routes the boards. Returns the open nets that `before` does not have, how many are open, and how many were.
-fn compare(boards: &[(String, Request)], before: &[(&str, &str)]) -> (Vec<String>, usize, usize) {
-    let before: BTreeMap<_, _> = before.iter().copied().collect();
+/// The open nets of each board that has any.
+fn open_nets(boards: &[(String, Request)]) -> BTreeMap<String, BTreeSet<String>> {
     let next = AtomicUsize::new(0);
-    let open = AtomicUsize::new(0);
-    let lost = Mutex::new(Vec::new());
+    let open = Mutex::new(BTreeMap::new());
     thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let Some((name, request)) = boards.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let known = before.get(name.as_str()).copied().unwrap_or_default();
-                    for row in routed(request).unresolved {
-                        open.fetch_add(1, Ordering::Relaxed);
-                        if known.split(' ').all(|net| net != row.net) {
-                            lost.lock().unwrap().push(format!("{name}: {}", row.net));
-                        }
+                    let nets = routed(request).unresolved.into_iter().map(|row| row.net);
+                    let nets: BTreeSet<_> = nets.collect();
+                    if !nets.is_empty() {
+                        open.lock().unwrap().insert(name.clone(), nets);
                     }
                 }
             });
         }
     });
-    let before = before.values().map(|nets| nets.split(' ').count()).sum();
-    (lost.into_inner().unwrap(), open.into_inner(), before)
+    open.into_inner().unwrap()
+}
+
+fn known(before: &[(&str, &str)]) -> BTreeMap<String, BTreeSet<String>> {
+    let nets = |nets: &str| nets.split(' ').map(str::to_owned).collect();
+    let rows = before.iter();
+    rows.map(|(name, open)| ((*name).to_owned(), nets(open)))
+        .collect()
+}
+
+fn count(open: &BTreeMap<String, BTreeSet<String>>) -> usize {
+    open.values().map(BTreeSet::len).sum()
 }
 
 #[test]
 fn ar_rt_20_no_net_that_was_complete_is_lost() {
-    let (lost, open, before) = compare(&boards(), OPEN_BEFORE);
-    assert!(lost.is_empty(), "{lost:?}");
+    let (open, before) = (open_nets(&boards()), known(OPEN_BEFORE));
+    for (name, nets) in &open {
+        let known = before.get(name).cloned().unwrap_or_default();
+        assert!(nets.is_subset(&known), "{name}: {nets:?}, before {known:?}");
+    }
+    let (open, before) = (count(&open), count(&before));
     assert!(
         open * 5 < before * 4,
         "{open} nets are open, {before} before"
     );
 }
 
+/// The nets give way to each other, so another net than before can be open, but never more of them.
 #[test]
-fn ar_rt_20_no_net_is_lost_when_all_are_laid_at_once() {
+fn ar_rt_20_no_board_has_more_open_nets_when_all_are_laid_at_once() {
     let mut boards = boards();
     boards.truncate(60);
     for (_, request) in &mut boards {
         request.negotiate = true;
     }
-    let (lost, open, before) = compare(&boards, OPEN_BEFORE_AT_ONCE);
-    assert!(lost.is_empty(), "{lost:?}");
-    assert!(open <= before, "{open} nets are open, {before} before");
+    let (open, before) = (open_nets(&boards), known(OPEN_BEFORE_AT_ONCE));
+    for (name, nets) in &open {
+        let known = before.get(name).cloned().unwrap_or_default();
+        assert!(
+            nets.len() <= known.len(),
+            "{name}: {nets:?}, before {known:?}"
+        );
+    }
+    let (open, before) = (count(&open), count(&before));
+    assert!(open < before, "{open} nets are open, {before} before");
 }

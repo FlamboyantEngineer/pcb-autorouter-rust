@@ -537,6 +537,9 @@ pub struct Metrics {
     /// What [`Request::negotiate`](super::Request::negotiate) did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub negotiation: Option<NegotiationMetrics>,
+    /// What the last look at the open nets did, when some were open. `routed` counts all complete nets then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rescue: Option<NegotiationMetrics>,
 }
 
 /// Counts of the rounds in which nets give way to each other.

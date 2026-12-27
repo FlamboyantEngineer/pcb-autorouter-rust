@@ -347,11 +347,13 @@ const UNSEEN: Seen = Seen {
 };
 
 /// A search like [`Search::cpu`] for large windows. It keeps one heading for each node, not all nine, and so it can
-/// miss a path or find one that is a little longer. It returns the number of expanded nodes too.
+/// miss a path or find one that is a little longer. `via_price` is what each via costs more than usual. It returns the
+/// number of expanded nodes too.
 pub(crate) fn quick(
     grid: &Grid,
     sources: &[Anchor],
     targets: &[Anchor],
+    via_price: u32,
     scratch: &mut Scratch,
 ) -> (Option<Path>, u64) {
     let mut goals: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -377,12 +379,13 @@ pub(crate) fn quick(
         [1, 1]
     };
     let estimate = |x: usize, y: usize, layer: usize| {
-        heuristic(
+        let there = layers & (1 << layer) != 0;
+        let way = heuristic(
             x.abs_diff(x.clamp(min_x, max_x)) as u32,
             y.abs_diff(y.clamp(min_y, max_y)) as u32,
-            layers & (1 << layer) != 0,
-        ) / below
-            * above
+            there,
+        );
+        way / below * above + if there { 0 } else { via_price }
     };
     let Scratch { nodes, touched } = scratch;
     for node in touched.drain(..) {
@@ -427,7 +430,9 @@ pub(crate) fn quick(
         }
         expanded += 1;
         let heading = usize::from(seen.heading);
-        for &goal in goals.get(&node).into_iter().flatten() {
+        let (x, y, layer) = grid.xyz(node);
+        let near = (min_x..=max_x).contains(&x) && (min_y..=max_y).contains(&y);
+        for &goal in goals.get(&node).filter(|_| near).into_iter().flatten() {
             let anchor = &targets[goal];
             let fits = anchor.heading == NO_HEADING
                 || step_cost(heading, (anchor.heading + 4) % 8).is_some();
@@ -436,7 +441,6 @@ pub(crate) fn quick(
                 best = Some((total, node, goal));
             }
         }
-        let (x, y, layer) = grid.xyz(node);
         grid.successors(node * HEADINGS + heading, |next, step| {
             let (next, heading) = (next / HEADINGS, next % HEADINGS);
             let total = cost + step;
@@ -677,6 +681,76 @@ fn package_sites(
     }
 }
 
+/// Ways out of a pad on the points of a finer grid for tracks, when those of the search grid gave none.
+#[derive(Clone, Copy)]
+enum Finer {
+    /// [`long_exits`].
+    Long,
+    /// From around its middle and its corners.
+    Corners,
+}
+
+/// How far a track may go straight on from a pad before it turns to the grid.
+const LONG_EXIT: i64 = 3_000_000;
+
+/// Ways out of a pad with neighbours so near that only the line through its middle is free, and that is not on the
+/// grid: straight on along the fine grid for tracks until the next point of the grid is in reach.
+fn long_exits(
+    request: &Request,
+    geometry: &Geometry<'_>,
+    net: &Net,
+    grid: &Grid,
+    polygon: &[Point],
+    at: Point,
+    local: usize,
+) -> Vec<(usize, Vec<Point>)> {
+    let pitch = request.track_pitch();
+    let start = [0, 1].map(|axis| {
+        let past = at[axis] - request.grid_origin_nm[axis] + pitch[axis] / 2;
+        at[axis] + pitch[axis] / 2 - past.rem_euclid(pitch[axis])
+    });
+    let layer = grid.layers[local];
+    let clear = |a: Point, b: Point| geometry.track_clear(net, layer, a, b);
+    if !covers(polygon, start) {
+        return Vec::new();
+    }
+    let mut exits = Vec::new();
+    for (dx, dy) in DIRECTIONS {
+        for step in 0..=LONG_EXIT / request.grid_nm {
+            let way = step * request.grid_nm;
+            let tip = [
+                start[0] + i64::from(dx) * way,
+                start[1] + i64::from(dy) * way,
+            ];
+            if !clear(start, tip) {
+                break;
+            }
+            let reached = exits.len();
+            for node in grid.nodes_near(tip, local) {
+                for lead in grid_leads(request, tip, grid.point(node)) {
+                    let mut points: Vec<Point> = std::iter::once(start).chain(lead).collect();
+                    points.dedup();
+                    let smooth = points
+                        .windows(3)
+                        .all(|p| step_cost(heading(p[0], p[1]), heading(p[1], p[2])).is_some());
+                    let on_grid = points.iter().all(|&point| request.on_grid(point));
+                    if grid.edges[node] != 0
+                        && smooth
+                        && on_grid
+                        && points.windows(2).all(|p| clear(p[0], p[1]))
+                    {
+                        exits.push((node, points));
+                    }
+                }
+            }
+            if exits.len() > reached {
+                break;
+            }
+        }
+    }
+    exits
+}
+
 pub fn anchors(
     request: &Request,
     geometry: &Geometry<'_>,
@@ -685,6 +759,7 @@ pub fn anchors(
     terminals: &[&Terminal],
 ) -> Vec<Anchor> {
     let mut anchors = Vec::new();
+    let finer = request.track_pitch() != [request.grid_nm; 2];
     for (terminal_index, terminal) in terminals.iter().enumerate() {
         let at = terminal.position();
         if terminal.via_only && !geometry.terminal_via_clear(net, at) {
@@ -767,19 +842,8 @@ pub fn anchors(
                     }
                 }
             }
-            for polygon in polygons {
-                let nodes: HashSet<_> = std::iter::once(at)
-                    .chain(polygon.iter().copied())
-                    .flat_map(|point| grid.nodes_near(point, local))
-                    .collect();
-                let mut nodes: Vec<_> = nodes.into_iter().collect();
-                nodes.sort_unstable();
-                let mut vertices: Vec<_> = nodes.into_iter().map(|node| grid.point(node)).collect();
-                if request.track_pitch() != [request.grid_nm; 2] {
-                    vertices.extend(pad_vertices(request, at, polygon));
-                    vertices.sort_unstable();
-                    vertices.dedup();
-                }
+            let contact_leads = |vertices: Vec<Point>, polygon: &[Point]| {
+                let mut candidates = Vec::new();
                 for vertex in vertices {
                     let contacts = pad_contacts(request, at, vertex, polygon);
                     if contacts.is_empty() {
@@ -822,80 +886,112 @@ pub fn anchors(
                         }
                     }
                 }
+                candidates
+            };
+            for &polygon in &polygons {
+                let nodes: HashSet<_> = std::iter::once(at)
+                    .chain(polygon.iter().copied())
+                    .flat_map(|point| grid.nodes_near(point, local))
+                    .collect();
+                let mut nodes: Vec<_> = nodes.into_iter().collect();
+                nodes.sort_unstable();
+                let vertices = nodes.into_iter().map(|node| grid.point(node)).collect();
+                candidates.extend(contact_leads(vertices, polygon));
             }
-            for (node, points, access, penalty) in candidates {
-                let corner_directions = geometry.corner_directions(net, layer, points[0]);
-                if let (Access::Peripheral, Some(Fanout::Peripheral { direction })) =
-                    (access, terminal.fanout)
-                {
-                    let [x, y] = direction.map(|n| n as f64);
-                    let dx = (points[1][0] - points[0][0]) as f64;
-                    let dy = (points[1][1] - points[0][1]) as f64;
-                    if dx * x + dy * y < (dx * y - dy * x).abs() {
+            let found = anchors.len();
+            for next in [Some(Finer::Long), Some(Finer::Corners), None] {
+                for (node, points, access, penalty) in std::mem::take(&mut candidates) {
+                    let corner_directions = geometry.corner_directions(net, layer, points[0]);
+                    if let (Access::Peripheral, Some(Fanout::Peripheral { direction })) =
+                        (access, terminal.fanout)
+                    {
+                        let [x, y] = direction.map(|n| n as f64);
+                        let dx = (points[1][0] - points[0][0]) as f64;
+                        let dy = (points[1][1] - points[0][1]) as f64;
+                        if dx * x + dy * y < (dx * y - dy * x).abs() {
+                            continue;
+                        }
+                    }
+                    if points.iter().skip(1).any(|&point| !request.on_grid(point))
+                        || !legal_corner_departure(&corner_directions, &points)
+                        || !points
+                            .windows(3)
+                            .all(|p| step_cost(heading(p[0], p[1]), heading(p[1], p[2])).is_some())
+                        || !points.windows(2).all(|p| {
+                            is_segment(p[0], p[1]) && geometry.track_clear(net, layer, p[0], p[1])
+                        })
+                        || (points.len() == 1
+                            && grid.edges[node] == 0
+                            && !geometry.track_clear(net, layer, points[0], points[0]))
+                    {
                         continue;
                     }
+                    let cost = points
+                        .windows(2)
+                        .map(|p| {
+                            let dx = p[1][0].abs_diff(p[0][0]) as f64;
+                            let dy = p[1][1].abs_diff(p[0][1]) as f64;
+                            (dx.hypot(dy) * 1000.0 / grid.lead_pitch as f64).ceil() as u32
+                        })
+                        .sum::<u32>()
+                        + if terminal.via_only { VIA_COST } else { 0 }
+                        // A penalty is a detour in steps of the fine grid.
+                        + (i64::from(penalty) * request.grid_nm / grid.lead_pitch) as u32;
+                    let heading = if points.len() == 1 {
+                        NO_HEADING
+                    } else {
+                        heading(points[points.len() - 2], points[points.len() - 1])
+                    };
+                    let breakout = terminal
+                        .pad_id
+                        .as_ref()
+                        .filter(|_| axis.is_some() || terminal.fanout.is_some())
+                        .map(|pad| (pad.clone(), access.status()));
+                    let anchor = Anchor {
+                        terminal_index,
+                        node,
+                        heading,
+                        points,
+                        cost,
+                        via_at: terminal.via_only.then_some(at),
+                        breakout,
+                        lead_layer: None,
+                    };
+                    if access == Access::Dogbone {
+                        grid.successors(node * HEADINGS + heading, |state, transition_cost| {
+                            let to = state / HEADINGS;
+                            if grid.xyz(to).2 != local && grid.has_via(to) {
+                                anchors.push(Anchor {
+                                    node: to,
+                                    heading: NO_HEADING,
+                                    cost: cost + transition_cost,
+                                    via_at: Some(grid.point(node)),
+                                    lead_layer: Some(local),
+                                    ..anchor.clone()
+                                });
+                            }
+                        });
+                    } else {
+                        anchors.push(anchor);
+                    }
                 }
-                if points.iter().skip(1).any(|&point| !request.on_grid(point))
-                    || !legal_corner_departure(&corner_directions, &points)
-                    || !points
-                        .windows(3)
-                        .all(|p| step_cost(heading(p[0], p[1]), heading(p[1], p[2])).is_some())
-                    || !points.windows(2).all(|p| {
-                        is_segment(p[0], p[1]) && geometry.track_clear(net, layer, p[0], p[1])
-                    })
-                    || (points.len() == 1
-                        && grid.edges[node] == 0
-                        && !geometry.track_clear(net, layer, points[0], points[0]))
-                {
-                    continue;
-                }
-                let cost = points
-                    .windows(2)
-                    .map(|p| {
-                        let dx = p[1][0].abs_diff(p[0][0]) as f64;
-                        let dy = p[1][1].abs_diff(p[0][1]) as f64;
-                        (dx.hypot(dy) * 1000.0 / grid.lead_pitch as f64).ceil() as u32
-                    })
-                    .sum::<u32>()
-                    + if terminal.via_only { VIA_COST } else { 0 }
-                    // A penalty is a detour in steps of the fine grid.
-                    + (i64::from(penalty) * request.grid_nm / grid.lead_pitch) as u32;
-                let heading = if points.len() == 1 {
-                    NO_HEADING
-                } else {
-                    heading(points[points.len() - 2], points[points.len() - 1])
+                let Some(next) = next.filter(|_| anchors.len() == found && finer) else {
+                    break;
                 };
-                let breakout = terminal
-                    .pad_id
-                    .as_ref()
-                    .filter(|_| axis.is_some() || terminal.fanout.is_some())
-                    .map(|pad| (pad.clone(), access.status()));
-                let anchor = Anchor {
-                    terminal_index,
-                    node,
-                    heading,
-                    points,
-                    cost,
-                    via_at: terminal.via_only.then_some(at),
-                    breakout,
-                    lead_layer: None,
-                };
-                if access == Access::Dogbone {
-                    grid.successors(node * HEADINGS + heading, |state, transition_cost| {
-                        let to = state / HEADINGS;
-                        if grid.xyz(to).2 != local && grid.has_via(to) {
-                            anchors.push(Anchor {
-                                node: to,
-                                heading: NO_HEADING,
-                                cost: cost + transition_cost,
-                                via_at: Some(grid.point(node)),
-                                lead_layer: Some(local),
-                                ..anchor.clone()
-                            });
+                for &polygon in &polygons {
+                    match next {
+                        Finer::Long => {
+                            let exits =
+                                long_exits(request, geometry, net, grid, polygon, at, local);
+                            candidates.extend(exits.into_iter().map(|(node, points)| {
+                                (node, points, Access::Fallback, fallback_penalty + 1_000)
+                            }));
                         }
-                    });
-                } else {
-                    anchors.push(anchor);
+                        Finer::Corners => {
+                            let vertices = pad_vertices(request, at, polygon);
+                            candidates.extend(contact_leads(vertices, polygon));
+                        }
+                    }
                 }
             }
         }

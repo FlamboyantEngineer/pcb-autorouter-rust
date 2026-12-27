@@ -14,6 +14,7 @@
   difference stays within `max_skew_nm`.
 - **AR-DP-6** A track that is too short gets one wide bump away from the other, with corners of 45 degrees. It
   keeps the clearance to the pads of its own net.
+- **AR-DP-10** A pair with a bump can have a step to the side at a pad that is smaller than the distance of AR-DP-2.
 - **AR-DP-7** Of all pairs that fit, the one with the least length outside the common part wins. The common
   part is looked for up to 8 steps of the track grid beside the pads and the middle between them. When none
   fits there, whatever its length, up to 24 and then 64 steps of `grid_nm`. When both tracks go aside to

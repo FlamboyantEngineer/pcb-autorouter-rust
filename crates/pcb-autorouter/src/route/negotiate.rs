@@ -3,12 +3,13 @@
 //! This is negotiated congestion, from "`PathFinder`: A Negotiation-Based Performance-Driven Router for FPGAs" (1995),
 //! on windows of the exact routing grid.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::thread;
 
 use super::{
     Copper, Geometry, Net, Pass, Point, Request, Terminal, Track, Via, component, copper_clear,
-    emit_checked, group_distance, new_drills_clear, power_forest, route_window, routing_layers,
+    emit_checked, group_distance, new_drills_clear, route_window, routing_layers, usable_groups,
 };
 use crate::geometry::{Bounds, distance_squared};
 use crate::grid::Grid;
@@ -29,8 +30,12 @@ const STRIP: usize = 64;
 /// The largest window for a second look with the full search.
 const EXACT_NODES: usize = 180_000;
 const ROUNDS: usize = 40;
-/// Rounds without fewer crossings before it stops.
-const PATIENCE: usize = 10;
+/// Rounds without fewer crossings before it stops, for a first go and for one that goes on from laid copper.
+const PATIENCE: [usize; 2] = [10, 20];
+/// Where a go on from laid copper starts, in rounds: there, crossings are dear from the start.
+const LATE: usize = 8;
+/// A net with this many links, such as a supply, moves only those that cross others.
+const MANY_LINKS: usize = 8;
 /// Expanded search states of all rounds.
 const EXPANSIONS: u64 = 600_000_000;
 /// Nets searched at the same time. It is fixed, so that the result does not depend on the machine.
@@ -42,7 +47,7 @@ const MAX_CROSSING: f64 = 30_000.0;
 /// Extra cost of a via, which takes room on all layers. With it, boards got a third fewer.
 const VIA: u32 = 8_000;
 /// Extra cost of a step where nets crossed before, for each time.
-const MEMORY: u32 = 350;
+const MEMORY: u32 = 700;
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
@@ -59,7 +64,11 @@ struct Link<'a> {
     range: Bounds,
     /// What fixed copper allows, if it is kept.
     grid: Option<Grid>,
+    /// Where that differs from the grid of the board, if only this is kept.
+    changes: Option<Vec<(u32, u32)>>,
     stage: usize,
+    /// It found no way in its largest window.
+    given_up: bool,
 }
 
 struct Task<'a> {
@@ -70,16 +79,21 @@ struct Task<'a> {
     window: Bounds,
     /// Where it has copper on the board.
     own: Vec<Bounds>,
+    /// Whether a link is not laid and can still be tried.
+    open: bool,
 }
 
 /// Pairs of nets that cross, the lower one first.
 type Conflicts = BTreeSet<(usize, usize)>;
 
+#[derive(Default)]
 struct Found {
     copper: Copper,
     expanded: u64,
     /// Where it crosses others: layer and place.
     crossings: Vec<(usize, Point)>,
+    /// Links without a way.
+    failed: Vec<usize>,
 }
 
 struct Field<'a> {
@@ -91,50 +105,84 @@ struct Field<'a> {
     crossing: u32,
 }
 
-/// Lays the nets of `order` that have two or more groups and none of which another part of the router takes care of.
-/// The result has only nets that are complete and clear of each other.
+/// The copper of the nets that took part, by their index in the request.
+type Laid = Vec<(usize, Option<Copper>)>;
+
+/// Lays the nets of `order` that [`takes_part`] lets in. With `laid`, the copper of each net of the request, it goes on
+/// from there. The result has only copper that is clear of all other, for a net that is not complete some of its links.
+/// `None`: with fewer than two nets, or when it leaves no fewer links open than `laid`.
 pub(super) fn negotiate(
     request: &Request,
     geometry: &Geometry<'_>,
     bounds: Bounds,
     order: &[usize],
+    laid: Option<&[Option<Copper>]>,
     cancel: &CancelToken,
-) -> (Vec<(usize, Copper)>, NegotiationMetrics) {
+) -> (Option<Laid>, NegotiationMetrics) {
     let started = crate::clock::Instant::now();
     let mut metrics = NegotiationMetrics::default();
-    let mut tasks: Vec<Task<'_>> = order
+    let groups: Vec<_> = order
         .iter()
-        .filter_map(|&index| task(request, index))
+        .filter(|&&index| takes_part(request, &request.nets[index]))
+        .map(|&index| (index, places(&request.nets[index], geometry)))
         .collect();
-    metrics.nets = tasks.len();
-    if tasks.len() < 2 {
-        return (Vec::new(), metrics);
+    let mut tasks: Vec<Task<'_>> = groups
+        .iter()
+        .map(|(index, groups)| task(request, *index, groups))
+        .collect();
+    if tasks.len() < if laid.is_some() { 1 } else { 2 } {
+        return (None, metrics);
     }
-    let Some(boards) = boards(request, geometry, bounds, &tasks) else {
-        return (Vec::new(), metrics);
-    };
+    let area = area(request, bounds, &tasks);
+    let boards = boards(request, geometry, area, &tasks, cancel);
+    tasks.retain(|task| boards.contains_key(&sizes(task.net)));
+    metrics.nets = tasks.len();
+    if tasks.is_empty() {
+        return (None, metrics);
+    }
     let mut field = Field {
         boards,
         request,
         geometry,
-        bounds,
+        bounds: area,
         memory: HashMap::new(),
         crossing: CROSSING as u32,
     };
-    keep(&field, &mut tasks);
-    let mut routes: Vec<Option<Copper>> = tasks.iter().map(|_| None).collect();
+    let mut routes: Vec<Option<Copper>> = tasks
+        .iter_mut()
+        .map(|task| {
+            let copper = laid?.get(task.index)?.clone()?;
+            for track in &copper.tracks {
+                task.window = task.window.union(Bounds::between(track.start, track.end));
+            }
+            task.open = copper.incomplete;
+            Some(copper)
+        })
+        .collect();
+    keep(&field, &mut tasks, cancel);
+    let missing = |tasks: &[Task<'_>], routes: &[Option<Copper>]| -> usize {
+        tasks
+            .iter()
+            .zip(routes)
+            .map(|row| row.0.missing(row.1.as_ref()))
+            .sum()
+    };
+    let before = missing(&tasks, &routes);
     let mut conflicts: Conflicts = BTreeSet::new();
-    let mut best: Option<(usize, Vec<Option<Copper>>, Conflicts)> = None;
+    let mut best = (before, routes.clone(), conflicts.clone());
     let mut since_best = 0;
-    let mut hopeless = vec![false; tasks.len()];
+    let (first_round, patience) = if laid.is_some() {
+        (LATE, PATIENCE[1])
+    } else {
+        (0, PATIENCE[0])
+    };
     for round in 0..ROUNDS {
-        field.crossing = (CROSSING * GROWTH.powi(round as i32)).min(MAX_CROSSING) as u32;
+        field.crossing =
+            (CROSSING * GROWTH.powi((first_round + round) as i32)).min(MAX_CROSSING) as u32;
+        let crosses =
+            |conflicts: &Conflicts, task| conflicts.iter().any(|&(a, b)| a == task || b == task);
         let mut waiting: Vec<usize> = (0..tasks.len())
-            .filter(|&task| {
-                !hopeless[task]
-                    && (routes[task].is_none()
-                        || conflicts.iter().any(|&(a, b)| a == task || b == task))
-            })
+            .filter(|&task| tasks[task].open || crosses(&conflicts, task))
             .collect();
         if waiting.is_empty() || cancel.is_cancelled() || metrics.expanded > EXPANSIONS {
             break;
@@ -153,27 +201,28 @@ pub(super) fn negotiate(
                 }
                 !take
             });
-            batch.retain(|&task| {
-                routes[task].is_none() || conflicts.iter().any(|&(a, b)| a == task || b == task)
-            });
+            batch.retain(|&task| tasks[task].open || crosses(&conflicts, task));
             let results = parallel(&batch, |&task| {
-                search(&field, &tasks[task], &tasks, &routes, task)
+                let kept = kept(request, &tasks, &routes, &conflicts, task);
+                search(&field, &tasks[task], &tasks, &routes, task, &kept)
             });
             for (&task, found) in batch.iter().zip(results) {
                 conflicts.retain(|&(a, b)| a != task && b != task);
-                let Some(found) = found else {
-                    routes[task] = None;
-                    hopeless[task] = !widen(&field, &mut tasks[task]);
-                    continue;
-                };
                 metrics.expanded += found.expanded;
                 for place in found.crossings {
                     *field.memory.entry(place).or_default() += MEMORY;
                 }
+                widen(&field, &mut tasks[task], &found.failed);
                 for (other, route) in routes.iter().enumerate() {
                     if other != task
                         && let Some(route) = route
-                        && meet(request, &tasks[task], &found.copper, &tasks[other], route)
+                        && meet(
+                            request,
+                            &tasks[task],
+                            whole(&found.copper),
+                            &tasks[other],
+                            whole(route),
+                        )
                     {
                         conflicts.insert((task.min(other), task.max(other)));
                     }
@@ -181,42 +230,178 @@ pub(super) fn negotiate(
                 routes[task] = Some(found.copper);
             }
         }
-        let open = routes.iter().filter(|route| route.is_none()).count();
-        let score = conflicts.len() + open;
-        if best.as_ref().is_none_or(|(least, ..)| score < *least) {
-            best = Some((score, routes.clone(), conflicts.clone()));
+        let score = conflicts.len() + missing(&tasks, &routes);
+        if score < best.0 {
+            best = (score, routes.clone(), conflicts.clone());
             since_best = 0;
         } else {
             since_best += 1;
         }
-        if conflicts.is_empty() && open == hopeless.iter().filter(|&&no| no).count()
-            || since_best >= PATIENCE
-        {
+        if conflicts.is_empty() && !tasks.iter().any(|task| task.open) || since_best >= patience {
             break;
         }
     }
-    let Some((_, mut routes, mut conflicts)) = best else {
-        return (Vec::new(), metrics);
-    };
+    let (_, mut routes, conflicts) = best;
     metrics.crossings = conflicts.len();
-    // Of nets that still cross, the one with the most crossings goes first.
-    while !conflicts.is_empty() {
-        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for &(a, b) in &conflicts {
-            *counts.entry(a).or_default() += 1;
-            *counts.entry(b).or_default() += 1;
-        }
-        let (&worst, _) = counts
-            .iter()
-            .max_by_key(|&(&task, &count)| (count, task))
-            .expect("nets that cross");
-        routes[worst] = None;
-        conflicts.retain(|&(a, b)| a != worst && b != worst);
+    part(request, &tasks, &mut routes, &conflicts);
+    let routes = exact(request, geometry, &tasks, routes);
+    let improved = missing(&tasks, &routes) < before;
+    if improved {
+        let complete =
+            |route: &&Option<Copper>| route.as_ref().is_some_and(|copper| !copper.incomplete);
+        metrics.routed = routes.iter().filter(complete).count();
     }
-    let accepted = exact(request, geometry, &tasks, routes);
-    metrics.routed = accepted.len();
     metrics.elapsed_us = started.elapsed().as_micros();
-    (accepted, metrics)
+    let indices = tasks.iter().map(|task| task.index);
+    (improved.then(|| indices.zip(routes).collect()), metrics)
+}
+
+/// Whether a net can be laid together with others. One with supply pins and capacitors has an order of its own.
+pub(super) fn takes_part(request: &Request, net: &Net) -> bool {
+    net.groups.len() > 1
+        && net.decoupling.is_empty()
+        && !net.groups.iter().any(Vec::is_empty)
+        && !routing_layers(request, net).is_empty()
+}
+
+/// The groups of a net without the via places that are blocked. A group with no other keeps them.
+fn places<'a>(net: &'a Net, geometry: &Geometry<'_>) -> Cow<'a, [Vec<Terminal>]> {
+    if !net
+        .groups
+        .iter()
+        .flatten()
+        .any(|terminal| terminal.via_only)
+    {
+        return Cow::Borrowed(&net.groups);
+    }
+    let usable = usable_groups(net, &net.groups, geometry);
+    Cow::Owned(
+        usable
+            .into_iter()
+            .zip(&net.groups)
+            .map(|(usable, all)| {
+                if usable.is_empty() {
+                    all.clone()
+                } else {
+                    usable
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Everything that the largest windows of the nets can reach.
+fn area(request: &Request, bounds: Bounds, tasks: &[Task<'_>]) -> Bounds {
+    let more = request.grid_nm * (REACH[REACH.len() - 1] - REACH[0]);
+    let all = tasks
+        .iter()
+        .map(|task| task.window)
+        .reduce(Bounds::union)
+        .map_or(bounds, |window| window.grow(more));
+    Bounds {
+        min: [0, 1].map(|axis| all.min[axis].max(bounds.min[axis])),
+        max: [0, 1].map(|axis| all.max[axis].min(bounds.max[axis])),
+    }
+}
+
+/// The tracks and vias of a net, or of one of its branches.
+type Pieces<'a> = (&'a [Track], &'a [Via]);
+
+fn whole(copper: &Copper) -> Pieces<'_> {
+    (&copper.tracks, &copper.vias)
+}
+
+/// Its branches. Copper that has none counts as one.
+fn branches(copper: &Copper) -> Vec<Pieces<'_>> {
+    if copper.branches.is_empty() {
+        return vec![whole(copper)];
+    }
+    let rows = copper.branches.iter();
+    rows.map(|row| {
+        (
+            &copper.tracks[row.tracks.clone()],
+            &copper.vias[row.vias.clone()],
+        )
+    })
+    .collect()
+}
+
+/// The links of a net with many that can stay when it is laid again: those that cross no other net. Of a net with few,
+/// all move, so that it can take another way as a whole.
+fn kept(
+    request: &Request,
+    tasks: &[Task<'_>],
+    routes: &[Option<Copper>],
+    conflicts: &Conflicts,
+    task: usize,
+) -> Copper {
+    let Some(copper) = routes[task]
+        .as_ref()
+        .filter(|copper| copper.branches.len() >= MANY_LINKS)
+    else {
+        return Copper::default();
+    };
+    let rivals: Vec<usize> = conflicts
+        .iter()
+        .filter(|&&(a, b)| a == task || b == task)
+        .map(|&(a, b)| if a == task { b } else { a })
+        .collect();
+    let pieces = branches(copper);
+    let clear = |branch: usize| {
+        !rivals.iter().any(|&rival| {
+            routes[rival].as_ref().is_some_and(|other| {
+                meet(
+                    request,
+                    &tasks[task],
+                    pieces[branch],
+                    &tasks[rival],
+                    whole(other),
+                )
+            })
+        })
+    };
+    copper.with_branches(clear)
+}
+
+/// Takes out links until none cross, the one with the most crossings first.
+fn part(
+    request: &Request,
+    tasks: &[Task<'_>],
+    routes: &mut [Option<Copper>],
+    conflicts: &Conflicts,
+) {
+    let mut crossings = Vec::new();
+    for &(a, b) in conflicts {
+        let (Some(first), Some(second)) = (&routes[a], &routes[b]) else {
+            continue;
+        };
+        for (i, &one) in branches(first).iter().enumerate() {
+            for (j, &other) in branches(second).iter().enumerate() {
+                if meet(request, &tasks[a], one, &tasks[b], other) {
+                    crossings.push([(a, i), (b, j)]);
+                }
+            }
+        }
+    }
+    let mut dropped = BTreeSet::new();
+    loop {
+        let mut counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for link in crossings.iter().flatten() {
+            *counts.entry(*link).or_default() += 1;
+        }
+        let Some((&worst, _)) = counts.iter().max_by_key(|&(&link, &count)| (count, link)) else {
+            break;
+        };
+        crossings.retain(|pair| !pair.contains(&worst));
+        dropped.insert(worst);
+    }
+    let nets: BTreeSet<usize> = dropped.iter().map(|link| link.0).collect();
+    for net in nets {
+        routes[net] = routes[net].take().map(|copper| Copper {
+            incomplete: true,
+            ..copper.with_branches(|branch| !dropped.contains(&(net, branch)))
+        });
+    }
 }
 
 /// Runs a function for each item, on as many threads as there are.
@@ -252,61 +437,66 @@ fn parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-fn task(request: &Request, index: usize) -> Option<Task<'_>> {
+impl Task<'_> {
+    /// How many links have no copper.
+    fn missing(&self, route: Option<&Copper>) -> usize {
+        route.map_or(self.links.len(), |copper| {
+            if copper.incomplete {
+                self.links.len().saturating_sub(copper.branches.len())
+            } else {
+                0
+            }
+        })
+    }
+}
+
+fn task<'a>(request: &'a Request, index: usize, groups: &'a [Vec<Terminal>]) -> Task<'a> {
     let net = &request.nets[index];
-    if net.groups.len() < 2
-        || power_forest(net)
-        || !net.decoupling.is_empty()
-        || net.groups.iter().any(Vec::is_empty)
-    {
-        return None;
-    }
     let layers = routing_layers(request, net);
-    if layers.is_empty() {
-        return None;
-    }
     // The shortest tree over the groups.
-    let mut pairs: Vec<_> = (0..net.groups.len())
-        .flat_map(|a| (a + 1..net.groups.len()).map(move |b| (a, b)))
-        .map(|(a, b)| (group_distance(&net.groups[a], &net.groups[b]), a, b))
+    let mut pairs: Vec<_> = (0..groups.len())
+        .flat_map(|a| (a + 1..groups.len()).map(move |b| (a, b)))
+        .map(|(a, b)| (group_distance(&groups[a], &groups[b]), a, b))
         .collect();
     pairs.sort_unstable();
-    let mut parents: Vec<usize> = (0..net.groups.len()).collect();
+    let mut parents: Vec<usize> = (0..groups.len()).collect();
     let mut links = Vec::new();
     for (_, a, b) in pairs {
         let (first, second) = (component(&mut parents, a), component(&mut parents, b));
         if first != second {
             parents[second] = first;
             let (range, start, end) =
-                route_window(&net.groups[a], &net.groups[b], request.grid_nm * REACH[0]);
+                route_window(&groups[a], &groups[b], request.grid_nm * REACH[0]);
             links.push(Link {
                 groups: [a, b],
                 start,
                 end,
                 range,
                 grid: None,
+                changes: None,
                 stage: 0,
+                given_up: false,
             });
         }
     }
     let window = around(&links);
-    Some(Task {
+    Task {
         index,
         net,
         layers,
         links,
         window,
         own: own_places(request, net),
-    })
+        open: true,
+    }
 }
 
 fn around(links: &[Link<'_>]) -> Bounds {
-    let mut links = links.iter().map(|link| link.range);
-    let first = links.next().expect("a net has a link");
-    links.fold(first, |all, range| Bounds {
-        min: [all.min[0].min(range.min[0]), all.min[1].min(range.min[1])],
-        max: [all.max[0].max(range.max[0]), all.max[1].max(range.max[1])],
-    })
+    links
+        .iter()
+        .map(|link| link.range)
+        .reduce(Bounds::union)
+        .expect("a net has a link")
 }
 
 /// Sizes that make a difference for where a net fits: width, clearance, via and hole.
@@ -321,13 +511,14 @@ fn sizes(net: &Net) -> Sizes {
     ]
 }
 
-/// The board as a net without copper of its own sees it, for each combination of sizes.
+/// The board as a net without copper of its own sees it, for each combination of sizes that there is room for.
 fn boards(
     request: &Request,
     geometry: &Geometry<'_>,
     bounds: Bounds,
     tasks: &[Task<'_>],
-) -> Option<BTreeMap<Sizes, Grid>> {
+    cancel: &CancelToken,
+) -> BTreeMap<Sizes, Grid> {
     let mut boards = BTreeMap::new();
     let layers: Vec<usize> = (0..request.layers.len())
         .filter(|&layer| tasks.iter().any(|task| task.layers.contains(&layer)))
@@ -343,18 +534,23 @@ fn boards(
             groups: Vec::new(),
             ..task.net.clone()
         };
-        let mut board = Grid::closed(
+        let Some(mut board) = Grid::closed(
             bounds,
             request.grid_nm,
             &layers,
             request.grid_origin_nm,
             room,
-        )?;
+        ) else {
+            continue;
+        };
         room -= board.edges.len();
         let height = board.height;
         let strips: Vec<usize> = (0..height).step_by(STRIP).collect();
         let extent = board.extent();
         let grids = parallel(&strips, |&first| {
+            if cancel.is_cancelled() {
+                return None;
+            }
             // One row more, for the steps into the next strip.
             let y = |row: usize| extent.min[1] + row as i64 * request.grid_nm;
             let rows = Bounds {
@@ -372,11 +568,13 @@ fn boards(
             )
         });
         for (first, rows) in strips.into_iter().zip(grids) {
-            board.add_rows(&rows?, first);
+            if let Some(rows) = rows {
+                board.add_rows(&rows, first);
+            }
         }
         boards.insert(key, board);
     }
-    Some(boards)
+    boards
 }
 
 /// Around the copper and the holes of a net on the board.
@@ -384,7 +582,8 @@ fn own_places(request: &Request, net: &Net) -> Vec<Bounds> {
     let reach = net.width_nm.max(net.via_diameter_nm)
         + net.clearance_nm
         + net.via_drill_nm
-        + request.min_hole_to_hole_nm;
+        + request.min_hole_to_hole_nm
+        + request.min_hole_to_copper_nm;
     let copper = request
         .obstacles
         .iter()
@@ -398,22 +597,31 @@ fn own_places(request: &Request, net: &Net) -> Vec<Bounds> {
     copper.chain(holes).collect()
 }
 
-fn build(field: &Field<'_>, task: &Task<'_>, range: Bounds) -> Option<Grid> {
-    let mut grid = Grid::cut(
-        &field.boards[&sizes(task.net)],
-        range,
-        &task.layers,
-        field.geometry,
-        task.net,
-        &task.own,
-        WINDOW_NODES,
-    )?;
+fn cut(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
+    let board = field.boards.get(&sizes(task.net))?;
+    Grid::cut(board, link.range, &task.layers, WINDOW_NODES)
+}
+
+fn build(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
+    let mut grid = cut(field, task, link)?;
+    match &link.changes {
+        Some(changes) => grid.apply(changes),
+        None => grid.check_own(field.geometry, task.net, &task.own),
+    }
     grid.price_refill_risks(field.request, task.net);
     Some(grid)
 }
 
-/// Builds the windows that fit in memory. The others are built each time.
-fn keep(field: &Field<'_>, tasks: &mut [Task<'_>]) {
+/// What the copper of the net itself changes in its window.
+fn changes(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Vec<(u32, u32)>> {
+    let closed = cut(field, task, link)?;
+    let mut grid = cut(field, task, link)?;
+    grid.check_own(field.geometry, task.net, &task.own);
+    Some(grid.changes(&closed))
+}
+
+/// Builds the windows that fit in memory. Of the others it keeps what is not in the grid of the board.
+fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], cancel: &CancelToken) {
     let mut jobs = Vec::new();
     let mut total = 0;
     for (index, task) in tasks.iter().enumerate() {
@@ -425,34 +633,50 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>]) {
                 field.request.grid_origin_nm,
             )
             .map_or(0, |(_, width, height)| width * height * task.layers.len());
-            if total + size <= KEPT_NODES {
+            let fits = total + size <= KEPT_NODES;
+            if fits {
                 total += size;
-                jobs.push((index, link));
             }
+            jobs.push((index, link, fits));
         }
     }
-    let grids = parallel(&jobs, |&(task, link)| {
-        build(field, &tasks[task], tasks[task].links[link].range)
+    let kept = parallel(&jobs, |&(task, link, fits)| {
+        if cancel.is_cancelled() {
+            return (None, None);
+        }
+        let task = &tasks[task];
+        let link = &task.links[link];
+        if fits {
+            (build(field, task, link), None)
+        } else {
+            (None, changes(field, task, link))
+        }
     });
-    for ((task, link), grid) in jobs.into_iter().zip(grids) {
-        tasks[task].links[link].grid = grid;
+    for ((task, link, _), (grid, changes)) in jobs.into_iter().zip(kept) {
+        let link = &mut tasks[task].links[link];
+        (link.grid, link.changes) = (grid, changes);
     }
 }
 
-/// Gives a net more room. False when it has had all.
-fn widen(field: &Field<'_>, task: &mut Task<'_>) -> bool {
-    let mut wider = false;
-    for link in &mut task.links {
+/// Gives the links without a way more room, or gives up those that have had all.
+fn widen(field: &Field<'_>, task: &mut Task<'_>, failed: &[usize]) {
+    task.open = false;
+    for &index in failed {
+        let link = &mut task.links[index];
         if link.stage + 1 < REACH.len() {
             link.stage += 1;
             let extra = field.request.grid_nm * (REACH[link.stage] - REACH[link.stage - 1]);
             link.range = link.range.grow(extra);
             link.grid = None;
-            wider = true;
+            link.changes = None;
+            let known = changes(field, task, &task.links[index]);
+            task.links[index].changes = known;
+            task.open = true;
+        } else {
+            link.given_up = true;
         }
     }
     task.window = around(&task.links);
-    wider
 }
 
 fn search(
@@ -461,20 +685,20 @@ fn search(
     tasks: &[Task<'_>],
     routes: &[Option<Copper>],
     own: usize,
-) -> Option<Found> {
+    kept: &Copper,
+) -> Found {
     let mut expanded = 0;
-    let mut last = None;
+    let mut last = Found::default();
     for own_price in OWN_PRICES {
-        let mut found = search_apart(field, task, tasks, routes, own, own_price)?;
-        expanded += found.expanded;
-        found.expanded = expanded;
-        let clear = own_branches_clear(field.request, task.net, &found.copper)
-            && new_drills_clear(field.request, &found.copper.vias);
-        last = Some(found);
-        if clear {
+        last = search_apart(field, task, tasks, routes, own, kept, own_price);
+        expanded += last.expanded;
+        if own_branches_clear(field.request, task.net, &last.copper)
+            && new_drills_clear(field.request, &last.copper.vias)
+        {
             break;
         }
     }
+    last.expanded = expanded;
     last
 }
 
@@ -485,69 +709,97 @@ fn search_apart(
     tasks: &[Task<'_>],
     routes: &[Option<Copper>],
     own: usize,
+    kept: &Copper,
     own_price: u32,
-) -> Option<Found> {
+) -> Found {
     let mut found = Found {
-        copper: Copper::default(),
-        expanded: 0,
-        crossings: Vec::new(),
+        copper: kept.clone(),
+        ..Found::default()
     };
-    for link in &task.links {
-        let built;
-        let fixed = if let Some(grid) = &link.grid {
-            grid
-        } else {
-            built = build(field, task, link.range)?;
-            &built
-        };
-        let [(entry, crossed), (via, crossed_by_via)] = prices(
-            field,
-            task,
-            fixed,
-            tasks,
-            routes,
-            own,
-            &found.copper,
-            own_price,
-        );
-        let grid = fixed.priced(&entry, &via);
-        let sources = anchors(field.request, field.geometry, task.net, &grid, &link.start);
-        let targets = anchors(field.request, field.geometry, task.net, &grid, &link.end);
-        let (path, expanded) =
-            SCRATCH.with_borrow_mut(|scratch| quick(&grid, &sources, &targets, scratch));
-        found.expanded += expanded;
-        let path = match path {
-            Some(path) => path,
-            // The quick search can miss one.
-            None if grid.edges.len() <= EXACT_NODES => {
-                Search::new(&grid, sources, targets).cpu().0?
-            }
-            None => return None,
-        };
-        for pair in path.nodes.windows(2) {
-            let (_, _, layer) = grid.xyz(pair[1]);
-            let changes = grid.xyz(pair[0]).2 != layer;
-            let taken = crossed[pair[1]] || changes && crossed_by_via[pair[1] % grid.plane()];
-            if taken {
-                found
-                    .crossings
-                    .push((grid.layers[layer], grid.point(pair[1])));
-            }
-        }
-        let sizes = found.copper.sizes();
-        if !emit_checked(
-            field.request,
-            task.net,
-            &grid,
-            path,
-            &mut found.copper,
-            field.geometry,
-        ) {
-            return None;
-        }
-        found.copper.record_branch(link.groups, sizes);
+    let mut parents: Vec<usize> = (0..=task.links.len()).collect();
+    for branch in &kept.branches {
+        let [a, b] = branch.groups.map(|group| component(&mut parents, group));
+        parents[b] = a;
     }
-    Some(found)
+    for (index, link) in task.links.iter().enumerate() {
+        let [a, b] = link.groups.map(|group| component(&mut parents, group));
+        if link.given_up || a == b {
+            continue;
+        }
+        match lay(field, task, link, tasks, routes, own, own_price, &mut found) {
+            Some(()) => parents[b] = a,
+            None => found.failed.push(index),
+        }
+    }
+    found.copper.incomplete = found.copper.branches.len() < task.links.len();
+    found
+}
+
+/// Lays one link beside the others that are found. `None`: there is no way.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the link, its net and what is laid"
+)]
+fn lay(
+    field: &Field<'_>,
+    task: &Task<'_>,
+    link: &Link<'_>,
+    tasks: &[Task<'_>],
+    routes: &[Option<Copper>],
+    own: usize,
+    own_price: u32,
+    found: &mut Found,
+) -> Option<()> {
+    let built;
+    let fixed = if let Some(grid) = &link.grid {
+        grid
+    } else {
+        built = build(field, task, link)?;
+        &built
+    };
+    let [(entry, crossed), (via, crossed_by_via)] = prices(
+        field,
+        task,
+        fixed,
+        tasks,
+        routes,
+        own,
+        &found.copper,
+        own_price,
+    );
+    let grid = fixed.priced(&entry, &via);
+    let sources = anchors(field.request, field.geometry, task.net, &grid, &link.start);
+    let targets = anchors(field.request, field.geometry, task.net, &grid, &link.end);
+    let (path, expanded) =
+        SCRATCH.with_borrow_mut(|scratch| quick(&grid, &sources, &targets, VIA, scratch));
+    found.expanded += expanded;
+    let path = match path {
+        Some(path) => path,
+        // The quick search can miss one.
+        None if grid.edges.len() <= EXACT_NODES => Search::new(&grid, sources, targets).cpu().0?,
+        None => return None,
+    };
+    let mut crossings = Vec::new();
+    for pair in path.nodes.windows(2) {
+        let (_, _, layer) = grid.xyz(pair[1]);
+        let changes = grid.xyz(pair[0]).2 != layer;
+        if crossed[pair[1]] || changes && crossed_by_via[pair[1] % grid.plane()] {
+            crossings.push((grid.layers[layer], grid.point(pair[1])));
+        }
+    }
+    let sizes = found.copper.sizes();
+    let laid = emit_checked(
+        field.request,
+        task.net,
+        &grid,
+        path,
+        &mut found.copper,
+        field.geometry,
+    );
+    laid.then(|| {
+        found.crossings.append(&mut crossings);
+        found.copper.record_branch(link.groups, sizes);
+    })
 }
 
 /// What it costs to enter each node and whether it is taken, and the same for placing a via there: for the copper of the other nets and what was
@@ -579,7 +831,9 @@ fn prices(
     let mut add = |copper: &Copper, other: &Net, price: u32| {
         let clearance = net.clearance_nm.max(other.clearance_nm);
         let half = half_of(net.width_nm) + clearance;
-        let half_via = half_of(net.via_diameter_nm) + clearance;
+        let around_via = |diameter, drill| field.request.via_clearance(clearance, diameter, drill);
+        let own_via = around_via(net.via_diameter_nm, net.via_drill_nm);
+        let half_via = half_of(net.via_diameter_nm) + own_via;
         for track in &copper.tracks {
             let reach = half_of(track.width_nm);
             let around = Bounds::between(track.start, track.end);
@@ -600,6 +854,9 @@ fn prices(
             let around = Bounds::between(via.at, via.at);
             let holes =
                 half_of(net.via_drill_nm + via.drill_nm) + field.request.min_hole_to_hole_nm;
+            let their_via = around_via(via.diameter_nm, via.drill_nm);
+            let half = half_of(net.width_nm) + their_via;
+            let half_via = half_of(net.via_diameter_nm) + own_via.max(their_via);
             let far = (reach + half_via).max(holes);
             if !window.intersects(around.grow(far.max(reach + half))) {
                 continue;
@@ -619,13 +876,18 @@ fn prices(
             add(route, tasks[other].net, field.crossing);
         }
     }
+    // Only the copper of others is worth remembering, not what a via or a second link costs anywhere.
+    let taken = |prices: &[u32]| prices.iter().map(|&price| price > 0).collect();
+    let (crossed, crossed_by_via) = (taken(&entry), taken(&vias));
     for price in &mut vias {
         *price += VIA;
     }
-    // The links of a net only meet at its pads.
+    // The links of a net only meet at its pads. Those of a supply may meet anywhere.
     let width = net.width_nm;
     for track in &laid.tracks {
-        if let Some(layer) = local(&track.layer) {
+        if net.pass != Pass::Power
+            && let Some(layer) = local(&track.layer)
+        {
             grid.visit_near(track.start, track.end, width, |node| {
                 entry[layer * plane + node] += own_price;
             });
@@ -640,8 +902,6 @@ fn prices(
             vias[node] = 0;
         }
     }
-    let taken = |prices: &[u32]| prices.iter().map(|&price| price > 0).collect();
-    let (crossed, crossed_by_via) = (taken(&entry), taken(&vias));
     for (&(layer, at), &price) in &field.memory {
         if window.contains(at)
             && let Some(layer) = grid.layers.iter().position(|&own| own == layer)
@@ -660,7 +920,13 @@ fn half_of(width: i64) -> i64 {
 }
 
 /// Whether the copper of two nets comes too near.
-fn meet(request: &Request, a: &Task<'_>, first: &Copper, b: &Task<'_>, second: &Copper) -> bool {
+fn meet(
+    request: &Request,
+    a: &Task<'_>,
+    (tracks_a, vias_a): Pieces<'_>,
+    b: &Task<'_>,
+    (tracks_b, vias_b): Pieces<'_>,
+) -> bool {
     if !a.window.grow(2_000_000).intersects(b.window) {
         return false;
     }
@@ -681,50 +947,72 @@ fn meet(request: &Request, a: &Task<'_>, first: &Copper, b: &Task<'_>, second: &
                 half_of(x.width_nm + y.width_nm) + clearance,
             )
     };
+    let around = |via: &Via| request.via_clearance(clearance, via.diameter_nm, via.drill_nm);
     let mixed = |via: &Via, track: &Track| {
-        let distance = half_of(via.diameter_nm + track.width_nm) + clearance;
+        let distance = half_of(via.diameter_nm + track.width_nm) + around(via);
         near(via.at, via.at, track.start, track.end, distance)
     };
     let vias = |x: &Via, y: &Via| {
-        let copper = half_of(x.diameter_nm + y.diameter_nm) + clearance;
+        let copper = half_of(x.diameter_nm + y.diameter_nm) + around(x).max(around(y));
         let holes = half_of(x.drill_nm + y.drill_nm) + request.min_hole_to_hole_nm;
         near(x.at, x.at, y.at, y.at, copper.max(holes))
     };
-    first.tracks.iter().any(|x| {
-        second.tracks.iter().any(|y| tracks(x, y)) || second.vias.iter().any(|via| mixed(via, x))
-    }) || first.vias.iter().any(|x| {
-        second.vias.iter().any(|y| vias(x, y)) || second.tracks.iter().any(|y| mixed(x, y))
-    })
+    tracks_a
+        .iter()
+        .any(|x| tracks_b.iter().any(|y| tracks(x, y)) || vias_b.iter().any(|via| mixed(via, x)))
+        || vias_a
+            .iter()
+            .any(|x| vias_b.iter().any(|y| vias(x, y)) || tracks_b.iter().any(|y| mixed(x, y)))
 }
 
-/// Keeps the routes that pass the exact check of the router, one after the other.
+/// Keeps what passes the exact check of the router, one net after the other. Of a net that does not, it keeps the
+/// links that do.
 fn exact(
     request: &Request,
     fixed: &Geometry<'_>,
     tasks: &[Task<'_>],
     routes: Vec<Option<Copper>>,
-) -> Vec<(usize, Copper)> {
-    let mut accepted: Vec<(usize, Copper)> = Vec::new();
+) -> Vec<Option<Copper>> {
+    let mut accepted: Vec<Option<Copper>> = Vec::with_capacity(tasks.len());
     for (task, copper) in tasks.iter().zip(routes) {
-        let Some(copper) = copper else { continue };
+        let Some(copper) = copper else {
+            accepted.push(None);
+            continue;
+        };
         let mut peers = Geometry::without_obstacles(request);
-        for (index, other) in &accepted {
-            let clearance = request.nets[*index].clearance_nm;
-            for track in &other.tracks {
-                peers.add_track(track, clearance);
+        for (other, laid) in tasks.iter().zip(&accepted) {
+            let Some(laid) = laid else { continue };
+            for track in &laid.tracks {
+                peers.add_track(track, other.net.clearance_nm);
             }
-            for via in &other.vias {
-                peers.add_via(via, clearance);
+            for via in &laid.vias {
+                peers.add_via(via, other.net.clearance_nm);
             }
         }
-        if copper_clear(request, task.net, fixed, &copper)
-            && copper_clear(request, task.net, &peers, &copper)
-            && new_drills_clear(request, &copper.vias)
-            && own_branches_clear(request, task.net, &copper)
-        {
-            drop(peers);
-            accepted.push((task.index, copper));
-        }
+        let passes = |copper: &Copper| {
+            copper_clear(request, task.net, fixed, copper)
+                && copper_clear(request, task.net, &peers, copper)
+                && new_drills_clear(request, &copper.vias)
+                && own_branches_clear(request, task.net, copper)
+        };
+        let kept = if passes(&copper) {
+            copper
+        } else {
+            let mut good: Vec<usize> = Vec::new();
+            for branch in 0..copper.branches.len() {
+                good.push(branch);
+                if !passes(&copper.with_branches(|index| good.contains(&index))) {
+                    good.pop();
+                }
+            }
+            Copper {
+                incomplete: copper.incomplete || good.len() < copper.branches.len().max(1),
+                ..copper.with_branches(|index| good.contains(&index))
+            }
+        };
+        drop(peers);
+        let empty = kept.tracks.is_empty() && kept.vias.is_empty();
+        accepted.push((!kept.incomplete || !empty).then_some(kept));
     }
     accepted
 }

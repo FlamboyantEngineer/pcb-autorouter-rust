@@ -507,20 +507,27 @@ pub(super) fn hole(drill: &Drill, position: model::Point, rotation: f64) -> Poly
     ring(&around.contour(position, rotation))
 }
 
-/// The copper of a pad on one layer, and the part of it where a track may end.
-pub(super) fn pad(pad: &Pad, copper: &PadCopper) -> (Vec<Polygon>, Option<Polygon>) {
+/// The copper of a pad on one layer, each part with the piece of it where a track may end.
+pub(super) fn pad(pad: &Pad, copper: &PadCopper) -> Vec<(Polygon, Option<Polygon>)> {
     let placed = |margin| pad.placed_polygons(copper, margin);
     let exact = placed(0);
     let round = exact
         .iter()
         .any(|polygon| has_arcs(&polygon.outline) || polygon.holes.iter().any(has_arcs));
+    let contacts: Vec<Polygon> = placed(-CONTACT_INSET)
+        .iter()
+        .filter(|contact| contact.holes.is_empty())
+        .map(|contact| ring(&contact.outline))
+        .collect();
     let covering = if round { placed(TOLERANCE) } else { exact };
-    let polygons: Vec<_> = covering.iter().map(slit).collect();
-    let contact = match placed(-CONTACT_INSET).as_slice() {
-        [single] if single.holes.is_empty() => Some(ring(&single.outline)),
-        _ => None,
-    };
-    (polygons, contact)
+    covering
+        .iter()
+        .map(|part| {
+            let part = slit(part);
+            let contact = contacts.iter().find(|contact| contains(&part, contact));
+            (part, contact.cloned())
+        })
+        .collect()
 }
 
 /// Whether a polygon lies inside another one without touching its edge.
@@ -530,6 +537,16 @@ pub(super) fn contains(outer: &[Point], inner: &[Point]) -> bool {
         && !edges(outer)
             .filter(|&(c, d)| bounds.intersects(Bounds::between(c, d)))
             .any(|(c, d)| edges(inner).any(|(a, b)| lines_meet(a, b, c, d)))
+}
+
+/// The least copper between a hole in a land and the edge of that land. `hole` is as [`hole`] gives it. A land that is
+/// beside the hole has its distance to it.
+pub(super) fn ring_width(land: &[Point], hole: &[Point]) -> i64 {
+    let least = edges(land)
+        .flat_map(|(a, b)| edges(hole).map(move |(c, d)| distance_squared(a, b, c, d)))
+        .fold(f64::INFINITY, f64::min);
+    // A distance fits: coordinates are below `FAR`.
+    least.sqrt().floor() as i64 + TOLERANCE
 }
 
 /// The long axis of a rectangular pad, 1000 long.

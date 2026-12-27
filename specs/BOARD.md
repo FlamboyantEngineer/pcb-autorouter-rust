@@ -5,7 +5,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Board
 
-- **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out.
+- **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out, also
+  one that crosses the edge.
   Arcs become lines that are at most 0.5 µm off, and clearances make up for it.
 - **AR-BRD-2** Pads, tracks, vias, holes, copper drawings and copper texts are obstacles with their own shape
   on each layer. A text counts as a box, where it is drawn: one with a frame at its place in the frame. A drawing that erases copper is not used. A pad's hole that is not all
@@ -14,7 +15,14 @@ The module `board` (feature `board`, on by default) makes a request from a board
   negative, or an inner layer with a pour of a net and no tracks. `routing_layers` replaces this choice.
 - **AR-BRD-4** A pour is no obstacle: it is filled again after routing. A zone whose one fill is its outline with the
   same holes, and a zone of a component, is a fixed area and stays in the way.
-- **AR-BRD-5** A keep-out for tracks or for vias keeps both away. Other keep-outs do not count.
+- **AR-BRD-5** A keep-out for tracks keeps tracks away, and one for vias keeps vias away. A via can stand in one that is only
+  for tracks, and a track can cross one that is only for vias. Other keep-outs do not count.
+- **AR-BRD-39** New copper keeps `hole_to_copper`, 0.25 mm by default, to the wall of every hole of another net or of none. A
+  plated hole counts with the width of its ring, so it only matters where the ring is narrow. The rules of an
+  `ecad_edit::Snapshot` do not have this distance.
+- **AR-BRD-40** A pad of several shapes is an obstacle for each of them, and a track can end on each.
+- **AR-BRD-41** Track corners are on a grid ten times finer than `grid`, when that divides it. Only the ways out of pads use
+  the points between ([AR-RT-22](ROUTING.md#ways-out-of-a-pad)).
 - **AR-BRD-30** The direction in which an outline or a hole is drawn has no meaning.
 - **AR-BRD-31** One odd item does not refuse the board. A hole of size 0 is no hole. Copper more than 2 m from the
   origin is cut off there. A net number that the board does not have counts as no net. A capacitor pair that is
