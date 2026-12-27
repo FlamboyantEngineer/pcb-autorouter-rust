@@ -91,43 +91,6 @@ class RoutingBuild(unittest.TestCase):
         self.assertIn("redirected", result.stderr)
         self.assertNotIn("ran untrusted code", result.stderr)
 
-    @unittest.skipUnless((VIEWER / "pcb_test_scratch.py").is_file(), "older standalone viewer")
-    def test_only_idle_owned_spool_files_are_recovered(self):
-        helper = VIEWER / "pcb_test_scratch.py"
-        self.assertEqual(helper.resolve(strict=True), helper)
-        scratch = runpy.run_path(str(helper))
-
-        def session():
-            return scratch["test_fixtures"](self.root, {}, self.api)
-
-        def write_job(env):
-            folder = Path(env["PCB_TEST_TMPDIR"])
-            job = folder / "job-1-0"
-            job.mkdir()
-            for name in ("request.json", "result.json", "result.json.part"):
-                (job / name).write_bytes(b"{}")
-            return folder, job
-
-        with self.api["workspace_lease"](self.root, False):
-            for failure in (RuntimeError, KeyboardInterrupt):
-                with self.assertRaises(failure), session() as env:
-                    folder, _ = write_job(env)
-                    raise failure()
-                self.assertFalse(folder.exists())
-            with session() as env:
-                kept, job = write_job(env)
-                report = job / "bench.csv"
-                report.write_bytes(b"history")
-            with session() as env:
-                busy, job = write_job(env)
-                for locked in (busy / ".lease", job / "request.json"):
-                    with self.api["exclusive"](locked):
-                        scratch["discard"](self.api, busy)
-                        self.assertTrue((job / "request.json").is_file())
-            self.assertFalse(busy.exists())
-            self.assertTrue(kept.exists())
-            self.assertEqual(report.read_bytes(), b"history")
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

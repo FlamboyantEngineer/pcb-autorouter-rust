@@ -19,7 +19,8 @@ doc = false
 gpu = ["pcb-autorouter/gpu"]
 
 [dependencies]
-pcb-autorouter = { workspace = true }
+ecad-model = { workspace = true, features = ["serde"] }
+pcb-autorouter = { workspace = true, features = ["board"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

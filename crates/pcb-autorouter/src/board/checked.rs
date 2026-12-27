@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::board::{Board, NetId, Track, Via};
+use serde::{Deserialize, Serialize};
 
 use super::islands::islands;
 use super::movable;
@@ -27,7 +28,7 @@ const PAD_REACH: f64 = 1_250_000.0;
 const SLACK: f64 = 50_000.0;
 
 /// What [`route_board`] did.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Routed {
     /// The reply of the first job. Later jobs replaced part of its copper: what counts is on the board. Its
     /// `moves` are the tracks and vias that were shifted. There are none when all new copper was taken back.

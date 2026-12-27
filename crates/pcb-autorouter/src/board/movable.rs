@@ -2,6 +2,7 @@
 
 use ecad_model::board::{Board, NetId};
 use ecad_model::geometry::Shape;
+use serde::{Deserialize, Serialize};
 
 use super::{NetSelect, Planner, shapes};
 use crate::octilinear::is_segment;
@@ -14,7 +15,8 @@ const MAX_ITEMS: usize = 512;
 
 /// Which tracks and vias may shift to make room, and how far. They keep their joints. Copper of the nets that
 /// are routed, of parts, and with another shape than a straight track or a plain through via stays.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Movable {
     /// Nets of the copper that may shift.
     pub nets: NetSelect,

@@ -1,101 +1,236 @@
-//! The program when its caller does not read everything it writes (`specs/PROGRAM.md`).
+//! The program as its caller drives it (`specs/PROGRAM.md`).
 
-mod fixture;
+#[path = "../../pcb-autorouter/tests/demo/mod.rs"]
+mod demo;
 
 use std::{
-    fs,
     io::{BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    thread,
 };
 
+use ecad_model::board::{Track, Via};
+use pcb_autorouter::board::{BoardOptions, NetSelect, add_pours, route_board, suggest_pours};
 use serde_json::{Value, json};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_pcb-autorouter");
 
-fn request() -> Vec<u8> {
-    let end = |x: i64| json!([{"x_nm": x, "y_nm": 3_000_000, "layers": ["F.Cu"]}]);
-    serde_json::to_vec(&json!({
-        "version": 1, "backend": "cpu", "grid_nm": 250_000,
+fn start(args: &[&str]) -> Child {
+    Command::new(WORKER)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Runs the program on one input to its end.
+fn run(args: &[&str], input: Vec<u8>) -> Output {
+    let mut child = start(args);
+    let mut pipe = child.stdin.take().unwrap();
+    let writer = thread::spawn(move || pipe.write_all(&input));
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    output
+}
+
+fn job(backend: &str, net: &str, y: i64) -> Value {
+    let end = |x: i64| json!([{"x_nm": x, "y_nm": y, "layers": ["F.Cu"]}]);
+    json!({
+        "version": 1, "backend": backend, "grid_nm": 250_000,
         "layers": ["F.Cu"], "routing_layers": ["F.Cu"],
         "outline": [[0, 0], [10_000_000, 0], [10_000_000, 8_000_000], [0, 8_000_000]],
-        "nets": [{"name": "A", "pass": "other", "width_nm": 200_000, "clearance_nm": 150_000,
+        "nets": [{"name": net, "pass": "other", "width_nm": 200_000, "clearance_nm": 150_000,
             "via_diameter_nm": 650_000, "via_drill_nm": 300_000,
             "groups": [end(1_000_000), end(8_000_000)]}]
-    }))
-    .unwrap()
+    })
+}
+
+fn request() -> Vec<u8> {
+    serde_json::to_vec(&job("cpu", "A", 3_000_000)).unwrap()
+}
+
+/// The program with `--lines`.
+struct Lines {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Lines {
+    /// Nobody reads its progress.
+    fn start() -> Self {
+        let mut child = start(&["--lines"]);
+        drop(child.stderr.take());
+        Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+
+    fn ask(&mut self, line: &str) -> Value {
+        writeln!(self.input, "{line}").unwrap();
+        let mut answer = String::new();
+        self.output.read_line(&mut answer).unwrap();
+        assert!(answer.ends_with('\n'), "{answer}");
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    fn route(&mut self, backend: &str, net: &str, y: i64) -> Value {
+        let reply = self.ask(&job(backend, net, y).to_string());
+        assert_eq!(reply["tracks"][0]["net"], net);
+        assert_eq!(reply["unresolved"], json!([]));
+        assert_eq!(reply["metrics"]["net_attempts"], 1);
+        reply
+    }
+
+    fn finish(mut self) {
+        drop(self.input);
+        let mut rest = String::new();
+        self.output.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "");
+        assert_eq!(self.child.wait().unwrap().code(), Some(0));
+    }
 }
 
 /// AR-PRG-2
 #[test]
 fn a_reply_comes_when_nobody_reads_the_progress() {
-    let mut child = Command::new(WORKER)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = start(&[]);
     drop(child.stderr.take());
     child.stdin.take().unwrap().write_all(&request()).unwrap();
-    let mut reply = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut reply)
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["metrics"]["routed_nets"], 1);
 }
 
-/// AR-PRG-2, AR-PRG-3
+/// AR-PRG-1
 #[test]
-fn a_session_goes_on_when_nobody_reads_the_progress() {
-    let directory = fixture::Fixture::new();
-    let mut child = Command::new(WORKER)
-        .arg("--session")
-        .current_dir(&directory)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(child.stderr.take());
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut answer = || output.next().unwrap().unwrap();
-    assert_eq!(answer(), "ready");
-    for (content, expected) in [
-        (request(), "ok"),
-        (b"{".to_vec(), "error"),
-        (request(), "ok"),
-    ] {
-        fs::write(directory.join("request.json"), content).unwrap();
-        input.write_all(b"route\n").unwrap();
-        assert_eq!(answer(), expected);
-        fs::remove_file(directory.join("result.json")).unwrap();
-    }
-    drop(input);
-    assert!(child.wait().unwrap().success());
+fn a_request_of_40_mib_is_read() {
+    let mut input = request();
+    let text = |index: usize| {
+        let x = 9_000_000 + index as i64 % 9 * 100_000;
+        let polygon = json!([[x, 100], [x + 50_000, 100], [x + 50_000, 50_000]]);
+        json!({"layer": "F.Cu", "net": "B", "clearance_nm": 0, "polygon": polygon}).to_string()
+    };
+    assert_eq!(input.pop(), Some(b'}'));
+    input.extend(b",\"obstacles\":[");
+    input.extend((0..1_000).map(text).collect::<Vec<_>>().join(",").bytes());
+    input.extend(b"]");
+    input.resize(40 * 1024 * 1024, b' ');
+    input.extend(b"}");
+    let output = run(&[], input);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["metrics"]["routed_nets"], 1);
 }
 
 /// AR-PRG-3
 #[test]
-fn an_error_without_a_reader_ends_with_code_1() {
-    let mut child = Command::new(WORKER)
-        .arg("--nothing")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+fn an_error_is_a_line_with_a_code_and_ends_with_code_1() {
+    let error = |args: &[&str], input: &str| {
+        let mut child = start(args);
+        // A wrong argument is told before anything is read.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["event"], "error");
+        [&error["code"], &error["message"]].map(|text| text.as_str().unwrap().to_owned())
+    };
+    let usage = "usage: pcb-autorouter [--lines | --board]";
+    assert_eq!(error(&["--nothing"], ""), ["usage", usage]);
+    assert_eq!(error(&["--lines", "extra"], ""), ["usage", usage]);
+    assert_eq!(error(&[], "{ incomplete")[0], "json");
+    let mut wrong = job("cpu", "A", 3_000_000);
+    wrong["grid_nm"] = json!(0);
+    assert_eq!(error(&[], &wrong.to_string())[0], "invalid");
+    assert_eq!(error(&["--board"], r#"{"board": {}}"#)[0], "board");
+    assert_eq!(
+        error(&["--board"], r#"{"board": {}, "options": {"gird": 1}}"#)[0],
+        "json"
+    );
+
+    let mut child = start(&["--nothing"]);
     drop(child.stderr.take());
     assert_eq!(child.wait().unwrap().code(), Some(1));
-    // The probe line itself is a result: without a reader it is an error, not a panic.
-    let mut child = Command::new(WORKER)
-        .arg("--session-probe")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    drop(child.stdout.take());
-    assert_ne!(child.wait().unwrap().code(), Some(101));
+}
+
+/// AR-PRG-6, AR-PRG-7
+#[test]
+fn each_line_has_its_answer_and_a_broken_one_ends_nothing() {
+    let mut lines = Lines::start();
+    let first = lines.route("cpu", "First", 3_000_000);
+    assert_eq!(first["metrics"]["gpu_device_reused"], false);
+    let error = lines.ask("{ incomplete");
+    assert_eq!(error["version"], 1);
+    assert_eq!(error["code"], "json");
+    assert!(error["error"].as_str().unwrap().contains("key"), "{error}");
+    let mut wrong = job("cpu", "A", 3_000_000);
+    wrong["version"] = json!(2);
+    assert_eq!(lines.ask(&wrong.to_string())["code"], "invalid");
+    writeln!(lines.input).unwrap();
+    let second = lines.route("auto", "Second", 4_000_000);
+    assert_eq!(second["backend"], "cpu");
+    assert_ne!(first["tracks"][0]["start"], second["tracks"][0]["start"]);
+    lines.finish();
+}
+
+/// AR-PRG-6
+#[test]
+#[ignore = "requires a DX12 or Vulkan hardware adapter"]
+fn lines_keep_the_gpu_open_and_the_results_apart() {
+    let mut lines = Lines::start();
+    let first = lines.route("gpu", "GpuFirst", 3_000_000);
+    assert_eq!(first["metrics"]["gpu_device_reused"], false);
+    assert!(first["metrics"]["gpu_dispatches"].as_u64().unwrap() > 0);
+    let cpu = lines.route("cpu", "CpuMiddle", 3_500_000);
+    assert_eq!(cpu["metrics"]["gpu_device_reused"], false);
+    assert_eq!(cpu["metrics"]["gpu_dispatches"], 0);
+    let second = lines.route("gpu", "GpuSecond", 4_000_000);
+    assert_eq!(second["metrics"]["gpu_device_reused"], true);
+    assert_eq!(second["metrics"]["gpu_init_ms"], 0);
+    assert_eq!(first["metrics"]["adapter"], second["metrics"]["adapter"]);
+    assert_ne!(first["tracks"][0]["start"], second["tracks"][0]["start"]);
+    lines.finish();
+}
+
+/// AR-PRG-8, AR-PRG-9
+#[test]
+fn a_board_gets_the_copper_that_the_library_gives_it() {
+    let mut board = demo::board();
+    let options = BoardOptions {
+        nets: NetSelect::names(["D?", "SCL", "NONE*"]),
+        ..demo::options()
+    };
+    let pours = suggest_pours(&board, &options);
+    add_pours(&mut board, &pours, &options).unwrap();
+    let input = serde_json::to_vec(&json!({"board": board, "options": options})).unwrap();
+    let output = run(&["--board"], input);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let routed = route_board(&mut board, &options).unwrap();
+    let tracks: Vec<Track> = serde_json::from_value(answer["tracks"].clone()).unwrap();
+    let vias: Vec<Via> = serde_json::from_value(answer["vias"].clone()).unwrap();
+    assert_ne!(tracks, []);
+    assert_eq!(tracks, board.tracks[routed.first_track..]);
+    assert_eq!(vias, board.vias[routed.first_via..]);
+    let open: Vec<_> = answer["open"].as_array().unwrap().iter().collect();
+    assert_eq!(open.len(), routed.open.len());
+    let fills = answer["fills"].as_array().unwrap();
+    assert_eq!(fills.len(), board.zones.len());
+    for fill in fills {
+        let zone = &board.zones[fill["zone"].as_u64().unwrap() as usize];
+        assert_eq!(fill["fill"], serde_json::to_value(&zone.fill).unwrap());
+    }
+    assert_eq!(answer["unmatched"][0]["name"], "NONE*");
+    assert_eq!(answer["moves"], json!([]));
+    assert_eq!(answer["mended"], json!(routed.mended));
 }

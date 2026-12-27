@@ -96,7 +96,7 @@ fn each_pair_has_the_gap_of_its_class_unless_one_is_given_for_all() {
 /// AR-BRD-45
 #[test]
 fn a_gap_off_the_grid_is_told_with_those_that_fit_and_a_finer_grid_takes_it() {
-    let board = pairs([0.1524, 0.1524]);
+    let mut board = pairs([0.1524, 0.1524]);
     let mut options = BoardOptions {
         nets: NetSelect::Class("Usb".into()),
         pairs: Pairs::Coupled { gap: Some(152_400) },
@@ -115,7 +115,7 @@ fn a_gap_off_the_grid_is_told_with_those_that_fit_and_a_finer_grid_takes_it() {
     assert!(text.ends_with("0.15 mm and 0.16 mm"), "{text}");
 
     options.track_grid = Some([400, 400]);
-    let routed = route_board(&mut board.clone(), &options).unwrap();
+    let routed = route_board(&mut board, &options).unwrap();
     assert_eq!(routed.open, []);
 }
 

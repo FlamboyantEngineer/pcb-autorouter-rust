@@ -210,7 +210,8 @@ impl NetSelect {
 }
 
 /// What a pattern of a [`NetSelect`] is compared with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnmatchedKind {
     /// Names of nets, by [`NetSelect::Name`].
     Name,
@@ -221,7 +222,8 @@ pub enum UnmatchedKind {
 }
 
 /// The field of [`BoardOptions`] that a name is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum UnmatchedIn {
     /// [`BoardOptions::nets`], or any other [`NetSelect`].
@@ -241,7 +243,7 @@ pub enum UnmatchedIn {
 }
 
 /// A name or pattern in the options that no net of the board fits. Its text says so: `no net is called DDR_X*`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Unmatched {
     /// What the pattern is for.
     pub what: UnmatchedKind,

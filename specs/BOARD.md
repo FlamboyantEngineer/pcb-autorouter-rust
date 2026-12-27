@@ -116,6 +116,12 @@ The module `board` (feature `board`, on by default) makes a request from a board
   says it for a part where that is wrong. Their pads leave as in
   [AR-RT-3 and AR-RT-4](ROUTING.md#ways-out-of-a-pad).
 
+## As JSON
+
+- **AR-BRD-47** `BoardOptions` is read from an object with only the fields that differ from the default, so `{}` is the
+  default. A field with an unknown name is an error. Nets, pads and parts are their numbers in the lists of the board, and
+  a choice of nets is written as in AR-BRD-37. `Plan` and `Routed` are written and read too.
+
 ## Result
 
 - **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found

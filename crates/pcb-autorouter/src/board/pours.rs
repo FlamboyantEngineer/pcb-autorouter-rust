@@ -6,6 +6,7 @@ use ecad_model::Point as ModelPoint;
 use ecad_model::board::{Board, NetId, Zone};
 use ecad_model::geometry::Contour;
 use ecad_model::layer::Layer;
+use serde::{Deserialize, Serialize};
 
 use super::areas::{Area, ROUNDING};
 use super::shapes::{self, point, ring};
@@ -18,7 +19,8 @@ use crate::protocol::{Obstacle, Point, Polygon};
 const TEARDROP: u128 = 3;
 
 /// How pours are filled.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PourRules {
     /// How pads of the net are connected. `None`: the pour covers them. Vias are always covered.
     pub thermal: Option<Thermal>,
@@ -40,7 +42,8 @@ impl Default for PourRules {
 }
 
 /// A gap around a pad with up to four bridges, so that the pad can be soldered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Thermal {
     /// Width of the gap, in nanometres.
     pub gap: i64,

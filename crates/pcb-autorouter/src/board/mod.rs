@@ -63,7 +63,8 @@ const LIMIT: Bounds = Bounds {
 
 /// What to do with differential pairs. They come from [`Board::diff_pairs`], or from the net names when
 /// that is empty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Pairs {
     /// Leave them open. [`Plan::skipped`] names them.
     #[default]
@@ -80,7 +81,10 @@ pub enum Pairs {
 }
 
 /// How to route a board.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// As JSON it is an object with these fields. One that is not there has its default, and an unknown one is an error.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BoardOptions {
     /// Sizes for nets without their own. The board model has none, so they come from you or from the
     /// [`Rules`](ecad_model::rules::Rules) of a reader.
@@ -238,7 +242,7 @@ pub struct Skipped {
 ///
 /// Ids in the request say what an item is: `pad:4`, `track:0`, `via:2`, `zone:1`, `graphic:7`, `text:3` and
 /// `hole:5` are indices into the lists of the board.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Plan {
     /// The job. Change it as you like before you route it.
     pub request: Request,

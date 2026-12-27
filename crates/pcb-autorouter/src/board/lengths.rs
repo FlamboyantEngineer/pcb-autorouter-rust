@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ecad_model::board::{Board, LengthRule, LengthRuleKind, NetId};
 use ecad_model::layer::Layer;
 use ecad_model::length;
+use serde::{Deserialize, Serialize};
 
 use super::islands::islands;
 use super::{LengthRuleProblem, MAX_TRACK, OpenReason, PathProblem, Planner, least, select};
@@ -12,7 +13,8 @@ use crate::protocol::{LengthMatch, Pass, Terminal};
 
 /// A track that keeps its impedance: one width on one layer beside a ground plane, without a branch.
 /// The width for a number of ohms comes from the board maker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Impedance {
     /// The layer of the track.
     pub layer: Layer,

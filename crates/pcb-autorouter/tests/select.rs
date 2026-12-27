@@ -5,7 +5,7 @@ use ecad_model::Point;
 use ecad_model::board::{Board, Component, Net, Pad};
 use ecad_model::geometry::{Contour, Size, mm};
 use pcb_autorouter::board::{
-    BoardOptions, NetKind, NetRule, NetSelect, Plan, Unmatched, UnmatchedIn, UnmatchedKind,
+    BoardOptions, NetKind, NetRule, NetSelect, Pairs, Plan, Unmatched, UnmatchedIn, UnmatchedKind,
     route_board,
 };
 
@@ -264,4 +264,28 @@ fn sizes_that_no_copper_can_have_leave_open_only_their_own_nets() {
     single.copper_layer_count = 1;
     let plan = Plan::new(&single, &with(none)).unwrap();
     assert_eq!((plan.skipped, plan.request.nets.len()), (vec![], 3));
+}
+
+/// AR-BRD-47
+#[test]
+fn options_are_read_from_the_fields_that_are_there() {
+    let read = serde_json::from_str::<BoardOptions>;
+    assert_eq!(read("{}").unwrap(), BoardOptions::default());
+    let options = read(
+        r#"{"nets": {"name": "D*"}, "kinds": {"3": "ground"}, "pairs": {"coupled": {}},
+            "net_rules": {"CLK": {"track_width": 300000}}, "pours": {"thermal": null}}"#,
+    )
+    .unwrap();
+    assert_eq!(options.nets, NetSelect::prefix("D"));
+    assert_eq!(options.kinds[&3], NetKind::Ground);
+    assert_eq!(options.pairs, Pairs::Coupled { gap: None });
+    let clock = options.net_rules["CLK"];
+    assert_eq!(clock.track_width, 300_000);
+    assert_eq!(clock.clearance, NetRule::default().clearance);
+    assert_eq!(options.pours.thermal, None);
+    assert_eq!(options.pours.min_width, 200_000);
+    let text = serde_json::to_string(&options).unwrap();
+    assert_eq!(read(&text).unwrap(), options);
+    let error = read(r#"{"gird": 100000}"#).unwrap_err().to_string();
+    assert!(error.contains("gird"), "{error}");
 }

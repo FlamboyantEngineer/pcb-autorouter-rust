@@ -188,7 +188,8 @@ From another language, write the same request as JSON to the program:
 python3 ../pcb-dev.py autorouter run --release --bin pcb-autorouter < request.json
 ```
 
-[specs/PROGRAM.md](specs/PROGRAM.md) describes it, with a mode for many jobs in one process.
+With `--board` it takes a whole board and its options and gives back tracks, vias and fills. With `--lines` it takes
+many requests, one on each line. [specs/PROGRAM.md](specs/PROGRAM.md) describes it.
 
 ## Documentation
 
@@ -224,20 +225,11 @@ below. Resolve safety errors before retrying.
 
 Repeat the same check to measure warm reuse. Both the Cargo target and intermediate
 directory should stay under the shared cache. The standalone tests route made-up
-boards and exercise the JSON worker. The benchmark command compiles the Cargo test
+boards and run the program. The benchmark command compiles the Cargo test
 harnesses in the bench profile. Keep PCBWorld data,
 input boards, reference routes, measurement histories and exported replies outside
 `target`. The corpus test writes a report only if `CORPUS_OUT` names a destination.
 Choose a new path for each report.
-
-The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
-tests. Tests hold a shared file lock. The runner removes known outputs on
-success or failure and checks interrupted runs again on the next test.
-Busy, redirected, unmarked or unexpected files stay in place. Only synthetic
-`request.json`, `result.json` and `result.json.part` belong in a job directory.
-On older runners, each test creates its own marked folder in the OS temporary
-directory and checks the files before removing them on exit. An interrupted
-legacy test can leave an unclaimed folder. Preserve it for inspection.
 
 ### Cold verification and CI
 
