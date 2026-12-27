@@ -8,7 +8,7 @@ use super::{
     Bounds, Copper, Geometry, Net, Point, Request, Terminal, Track, Via, add_accepted,
     distance_between, drills_separate, routing_layers,
 };
-use crate::geometry::distance_squared;
+use crate::geometry::{distance_squared, trace_clearance_violated};
 use crate::protocol::{DifferentialPair, Obstacle, PairFailure};
 use crate::router::Stop;
 
@@ -96,6 +96,9 @@ struct Size {
     widths: [i64; 2],
     /// Between the two middle lines.
     spacing: i64,
+    /// To the other net's pads and copper, and to the land of its via.
+    clearance: i64,
+    via_clearance: i64,
 }
 
 /// What one of the two nets has to keep away from.
@@ -112,7 +115,10 @@ impl Side<'_> {
     fn track(&self, layer: usize, a: Point, b: Point) -> bool {
         a == b
             || self.others.track_clear(&self.nets[layer], layer, a, b)
-                && self.pair.track_clear(&self.in_pair[layer], layer, a, b)
+                // Only the first check uses the net's own clearance to the board edge.
+                && self
+                    .pair
+                    .grid_track_clear(&self.in_pair[layer], layer, a, b, true)
     }
 
     fn line(&self, layer: usize, points: &[Point]) -> bool {
@@ -122,7 +128,13 @@ impl Side<'_> {
     }
 
     fn via(&self, at: Point) -> bool {
-        self.others.via_clear(&self.nets[0], at) && self.pair.via_clear(&self.in_pair[0], at)
+        // A pair emits a via even at a reusable drill, where the copper checks return early.
+        let net = &self.nets[0];
+        self.others.via_on_board(net, at)
+            && self.others.grid_via_clear(net, at, true)
+            && self
+                .pair
+                .via_clear_by_layer(net, at, true, |layer| &self.in_pair[layer])
     }
 }
 
@@ -187,6 +199,8 @@ struct Search<'a> {
     /// Between the middles of the two vias of a change of layer.
     via_spacing: i64,
     clearance: i64,
+    /// Through vias face each other on every copper layer.
+    via_clearance: i64,
 }
 
 /// About how far it is from each place to the end, around what is in the way.
@@ -701,8 +715,9 @@ impl Search<'_> {
         let radius = self.sides[0].nets[0].via_diameter_nm as f64 / 2.0;
         let off_vias = |vias: [Point; 2], tracks: [[Point; 2]; 2], layer: u8| {
             (0..2).all(|net| {
-                let width = self.sizes[usize::from(layer)].widths[1 - net];
-                let least = radius + width as f64 / 2.0 + self.clearance as f64;
+                let size = self.sizes[usize::from(layer)];
+                let width = size.widths[1 - net];
+                let least = radius + width as f64 / 2.0 + size.via_clearance as f64;
                 let [a, b] = tracks[1 - net];
                 distance_squared(a, b, vias[net], vias[net]).sqrt() + 2.0 >= least
             })
@@ -1027,16 +1042,22 @@ impl Search<'_> {
 
     /// Whether the two tracks keep off each other and off everything else.
     fn clear(&self, lines: &[Lines], vias: &[[Point; 2]]) -> bool {
-        lines.iter().all(|line| {
+        lines.iter().enumerate().all(|(index, line)| {
             let limit = (self.sizes[line.layer].spacing - ROUNDING) as f64;
-            let half = |net: usize| self.sizes[line.layer].widths[net] as f64 / 2.0;
-            let radius = self.sides[0].nets[0].via_diameter_nm as f64 / 2.0;
             let off_vias = |net: usize| {
-                let least = radius + half(net) + self.clearance as f64;
+                let width = self.sizes[line.layer].widths[net]
+                    + self.sides[1 - net].nets[0].via_diameter_nm;
                 vias.iter().all(|via| {
                     let at = via[1 - net];
                     line.points[net].windows(2).all(|ends| {
-                        distance_squared(ends[0], ends[1], at, at).sqrt() + 1.5 >= least
+                        !trace_clearance_violated(
+                            ends[0],
+                            ends[1],
+                            at,
+                            at,
+                            width,
+                            self.sizes[line.layer].via_clearance,
+                        )
                     })
                 })
             };
@@ -1047,9 +1068,21 @@ impl Search<'_> {
                     x * u + y * v >= -0.01 * x.hypot(y) * u.hypot(v)
                 })
             };
+            // Legs that return to this layer do not share the rounding of a common bend.
+            let off_previous = |net: usize| {
+                lines[..index]
+                    .iter()
+                    .filter(|other| other.layer == line.layer)
+                    .all(|other| {
+                        other.points[1 - net]
+                            .windows(2)
+                            .all(|ends| off(&line.points[net], ends, limit))
+                    })
+            };
             apart(&line.points[0], &line.points[1], limit)
                 && (0..2).all(|net| {
-                    self.sides[net].line(line.layer, &line.points[net])
+                    off_previous(net)
+                        && self.sides[net].line(line.layer, &line.points[net])
                         && off_vias(net)
                         && turns(&line.points[net])
                 })
@@ -1061,15 +1094,23 @@ impl Search<'_> {
 
     fn holes(&self, vias: &[[Point; 2]]) -> bool {
         let net = &self.sides[0].nets[0];
-        let all: Vec<Point> = vias.iter().flatten().copied().collect();
-        let apart = |a: Point, b: Point| {
+        let all: Vec<_> = vias
+            .iter()
+            .flat_map(|pair| pair.iter().copied().enumerate())
+            .collect();
+        let apart = |(first, a): (usize, Point), (second, b): (usize, Point)| {
+            let clearance = if first == second {
+                self.clearance
+            } else {
+                self.via_clearance
+            };
             drills_separate(
                 a,
                 net.via_drill_nm,
                 b,
                 net.via_drill_nm,
                 self.request.min_hole_to_hole_nm,
-            ) && distance_between(a, b) + 1.5 >= (net.via_diameter_nm + self.clearance) as f64
+            ) && !trace_clearance_violated(a, a, b, b, 2 * net.via_diameter_nm, clearance)
         };
         (all.iter().enumerate()).all(|(index, &a)| all[index + 1..].iter().all(|&b| apart(a, b)))
     }
@@ -1320,7 +1361,14 @@ fn sites(nets: [&Net; 2]) -> (Vec<[usize; 2]>, [Vec<usize>; 2]) {
 }
 
 /// The size of both tracks on a layer.
-fn size(pair: &DifferentialPair, nets: [&Net; 2], layer: &str) -> (Size, i64) {
+fn size(
+    request: &Request,
+    pair: &DifferentialPair,
+    nets: [&Net; 2],
+    layer: &str,
+    diameter: i64,
+    drill: i64,
+) -> Size {
     let widths = nets.map(|net| net.width_on(layer));
     let gap = pair
         .layer_gaps_nm
@@ -1330,7 +1378,13 @@ fn size(pair: &DifferentialPair, nets: [&Net; 2], layer: &str) -> (Size, i64) {
     let spacing = gap + widths.iter().map(|width| (width + 1) / 2).sum::<i64>() + ROUNDING;
     // Halves of it are whole numbers.
     let spacing = spacing + spacing % 2;
-    (Size { widths, spacing }, gap)
+    let clearance = nets[0].clearance_nm.max(nets[1].clearance_nm).min(gap);
+    Size {
+        widths,
+        spacing,
+        clearance,
+        via_clearance: request.via_clearance(clearance, diameter, drill),
+    }
 }
 
 /// Lays a pair with bends and changes of layer. The reason says why it does not fit.
@@ -1373,28 +1427,38 @@ pub(super) fn route(
     if !layers.any(common) {
         return Err(PairFailure::NoCommonPairLayer);
     }
-    let sized: Vec<(Size, i64)> = request
+    let diameter = nets[0].via_diameter_nm.max(nets[1].via_diameter_nm);
+    let drill = nets[0].via_drill_nm.max(nets[1].via_drill_nm);
+    let sized: Vec<Size> = request
         .layers
         .iter()
-        .map(|name| size(pair, nets, name))
+        .map(|name| size(request, pair, nets, name, diameter, drill))
         .collect();
-    let gap = sized
+    // The new copper supplies the clearance of its layer against earlier links and pads.
+    let clearance = sized.iter().map(|size| size.clearance).min().unwrap_or(0);
+    let via_clearance = sized
+        .iter()
+        .map(|size| size.via_clearance)
+        .max()
+        .unwrap_or(0);
+    let between_holes = drill + request.min_hole_to_hole_nm;
+    let to_hole = diameter + via_clearance;
+    let widest = sized
         .iter()
         .zip(&prices)
         .filter(|(_, price)| **price > 0)
-        .map(|((_, gap), _)| *gap)
-        .min()
-        .unwrap_or(pair.gap_nm);
-    let own_clearance = nets[0].clearance_nm.max(nets[1].clearance_nm);
-    let clearance = own_clearance.min(gap);
-    let diameter = nets[0].via_diameter_nm.max(nets[1].via_diameter_nm);
-    let drill = nets[0].via_drill_nm.max(nets[1].via_drill_nm);
-    let hole = (diameter - drill) / 2;
-    let between_holes = drill + request.min_hole_to_hole_nm;
-    let to_hole = diameter + clearance.max(request.min_hole_to_copper_nm - hole);
-    let widest = sized
-        .iter()
-        .map(|(size, _)| size.spacing)
+        .map(|(size, _)| {
+            // At the 45 degree bend, the squared distance to the opposite via is
+            // (via spacing squared + track spacing squared) / 2.
+            let width = size.widths[0].max(size.widths[1]);
+            let least = (diameter + width) as f64 / 2.0 + size.via_clearance as f64;
+            let spacing = size.spacing as f64;
+            if least > spacing {
+                (2.0 * least.powi(2) - spacing.powi(2)).sqrt().ceil() as i64 + ROUNDING
+            } else {
+                size.spacing
+            }
+        })
         .max()
         .unwrap_or(0);
     let via_spacing = to_hole.max(between_holes).max(widest) + ROUNDING;
@@ -1458,11 +1522,16 @@ pub(super) fn route(
         });
         let result = {
             let sides = [0, 1].map(|net| {
-                let clone = |clearance: i64| -> Vec<Net> {
-                    (request.layers.iter())
-                        .map(|layer| Net {
-                            width_nm: nets[net].width_on(layer),
-                            clearance_nm: clearance,
+                let clone = |in_pair: bool| -> Vec<Net> {
+                    sized
+                        .iter()
+                        .map(|size| Net {
+                            width_nm: size.widths[net],
+                            clearance_nm: if in_pair {
+                                size.clearance
+                            } else {
+                                nets[net].clearance_nm
+                            },
                             via_diameter_nm: diameter,
                             via_drill_nm: drill,
                             groups: Vec::new(),
@@ -1484,19 +1553,20 @@ pub(super) fn route(
                     own.add_net(net, &copper.tracks, &copper.vias);
                 }
                 Side {
-                    nets: clone(nets[net].clearance_nm),
+                    nets: clone(false),
                     others,
                     pair: own,
-                    in_pair: clone(clearance),
+                    in_pair: clone(true),
                 }
             });
             let search = Search {
                 request,
                 sides,
-                sizes: sized.iter().map(|(size, _)| *size).collect(),
+                sizes: sized.clone(),
                 prices: prices.clone(),
                 via_spacing,
                 clearance,
+                via_clearance,
             };
             let limits = if done {
                 Lengths {
@@ -1658,4 +1728,125 @@ fn link(
     } else {
         reason
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn board() -> Request {
+        let outline = vec![
+            [-5_000_000, -5_000_000],
+            [5_000_000, -5_000_000],
+            [5_000_000, 5_000_000],
+            [-5_000_000, 5_000_000],
+        ];
+        let mut request = Request::new(outline, vec!["Top".to_owned(), "Bottom".to_owned()]);
+        request.min_hole_to_copper_nm = 400_000;
+        request
+    }
+
+    fn search(request: &Request) -> Search<'_> {
+        let sides = ["P", "N"].map(|name| {
+            let net = Net {
+                name: name.to_owned(),
+                width_nm: 200_000,
+                clearance_nm: 150_000,
+                via_diameter_nm: 600_000,
+                via_drill_nm: 300_000,
+                ..Net::default()
+            };
+            Side {
+                nets: vec![net.clone(); 2],
+                in_pair: vec![net; 2],
+                others: Geometry::new(request),
+                pair: Geometry::new(request),
+            }
+        });
+        Search {
+            request,
+            sides,
+            sizes: vec![
+                Size {
+                    widths: [200_000; 2],
+                    spacing: 350_000 + ROUNDING,
+                    clearance: 150_000,
+                    via_clearance: 250_000,
+                };
+                2
+            ],
+            prices: vec![1; 2],
+            via_spacing: 850_000 + ROUNDING,
+            clearance: 150_000,
+            via_clearance: 250_000,
+        }
+    }
+
+    fn horizontal(layer: usize, y: i64) -> Lines {
+        Lines {
+            layer,
+            points: [y, y + 350_000].map(|y| vec![[-1_000_000, y], [1_000_000, y]]),
+        }
+    }
+
+    /// AR-DP-12, AR-GEO-2
+    #[test]
+    fn the_partner_gap_does_not_change_the_board_edge_clearance() {
+        let mut request = board();
+        request.routing_layers = vec!["Bottom".to_owned()];
+        let reused = [-4_550_001, 0];
+        request.drills.push(crate::protocol::Drill {
+            at: reused,
+            diameter_nm: 300_000,
+            net: "P".to_owned(),
+            reusable: true,
+            ..Default::default()
+        });
+        let mut search = search(&request);
+        let side = &mut search.sides[0];
+        // The partner needs 200 um even on the inactive first layer. P needs 150 um at the edge.
+        side.in_pair[0].clearance_nm = 200_000;
+        assert!(side.via([4_550_000, 0]));
+        assert!(!side.via([4_550_001, 0]));
+        assert!(!side.via(reused));
+
+        side.in_pair[1].clearance_nm = 200_000;
+        let track = |x| side.track(1, [x, 0], [x, 1_000_000]);
+        assert!(track(4_750_000));
+        assert!(!track(4_750_001));
+    }
+
+    /// AR-DP-11
+    #[test]
+    fn returning_to_a_layer_keeps_the_gap_to_the_first_leg() {
+        let request = board();
+        let search = search(&request);
+        for sign in [-1, 1] {
+            let mut lines = [
+                horizontal(0, 0),
+                horizontal(1, 0),
+                horizontal(0, sign * 700_000),
+            ];
+            assert!(search.clear(&lines, &[]));
+            for y in [699_999, 350_000] {
+                lines[2] = horizontal(0, sign * y);
+                assert!(!search.clear(&lines, &[]));
+            }
+        }
+    }
+
+    /// AR-DP-3, AR-GEO-12
+    #[test]
+    fn a_via_hole_keeps_clear_of_the_other_track_and_vias() {
+        let request = board();
+        let search = search(&request);
+        let lines = [horizontal(0, 0)];
+        // From the hole centre to the other track: 150 um of drill, 400 um of space and 100 um of track.
+        let vias = |y| [[[0, -1_000_000], [0, y]]];
+        assert!(search.clear(&lines, &vias(650_000)));
+        assert!(!search.clear(&lines, &vias(649_999)));
+        let changes = |x| [[[0, 0], [0, 1_000_000]], [[x, 1_000_000], [x, 0]]];
+        assert!(search.holes(&changes(850_000)));
+        assert!(!search.holes(&changes(849_999)));
+    }
 }

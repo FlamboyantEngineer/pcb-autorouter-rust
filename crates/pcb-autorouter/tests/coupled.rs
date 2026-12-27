@@ -329,6 +329,54 @@ fn a_pair_changes_layer_where_the_way_is_blocked() {
     assert_eq!(reply.vias.len(), 4);
 }
 
+fn through_pair() -> Request {
+    let mut request = board(&["Top", "Bottom"]);
+    let ends = [
+        ([[5_000_000, 20_000_000], [5_000_000, 20_500_000]], "Top"),
+        (
+            [[35_000_000, 20_000_000], [35_000_000, 20_500_000]],
+            "Bottom",
+        ),
+    ];
+    pair(&mut request, "CLK", &ends);
+    request
+}
+
+/// AR-DP-3, AR-GEO-12
+#[test]
+fn the_bend_before_a_via_keeps_away_from_the_other_hole() {
+    let mut request = through_pair();
+    request.min_hole_to_copper_nm = 500_000;
+    let reply = run(&request);
+    assert_eq!(reply.vias.len(), 2);
+    for via in &reply.vias {
+        for track in reply.tracks.iter().filter(|track| track.net != via.net) {
+            let distance = segment_distance([track.start, track.end], [via.at; 2]);
+            let space = distance - (track.width_nm + via.drill_nm) as f64 / 2.0;
+            assert!(
+                space >= request.min_hole_to_copper_nm as f64,
+                "{space} nm beside {track:?}"
+            );
+        }
+    }
+}
+
+/// AR-DP-3, AR-DP-12, AR-GEO-3
+#[test]
+fn a_change_of_layer_keeps_both_gaps_to_the_other_via() {
+    let mut request = through_pair();
+    request.differential_pairs[0].layer_gaps_nm =
+        [("Top".to_owned(), 100_000), ("Bottom".to_owned(), 200_000)].into();
+    // run checks each track against the opposite via on the track's layer.
+    let reply = run(&request);
+    assert_eq!(reply.vias.len(), 2);
+    let a = &reply.vias[0];
+    let b = &reply.vias[1];
+    let space =
+        segment_distance([a.at; 2], [b.at; 2]) - (a.diameter_nm + b.diameter_nm) as f64 / 2.0;
+    assert!(space >= 200_000.0, "{space} nm between the via lands");
+}
+
 /// AR-DP-11
 #[test]
 fn a_pair_with_its_ends_the_other_way_round() {

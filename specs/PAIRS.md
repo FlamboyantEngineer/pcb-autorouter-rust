@@ -7,7 +7,8 @@
 - **AR-DP-2** The distance between the two centre lines is the gap plus half of each width, each rounded up to
   a whole nanometre. It has to be a multiple of the track grid. Nowhere are the two closer than that.
 - **AR-DP-3** For the straight part the gap is at least the clearance of both nets. With turns the gap can be below it: it
-  is then the distance that the two nets keep from each other, also at their pads and vias.
+  is then the distance that the two nets keep from each other, also at their pads and vias. A via hole still keeps
+  `min_hole_to_copper_nm` from the other net's tracks and via lands, including at other changes of layer.
 - **AR-DP-4** The common part is straight, horizontal or vertical. At both ends each track goes to its pad at 45
   degrees. From a pad that is off the track grid it starts at a grid point on the pad, or with the one short
   segment of [AR-GEO-10](GEOMETRY.md). Without such a place the reason is `pair_pad_off_grid`.
@@ -27,9 +28,12 @@
 - **AR-DP-9** Later nets cannot take up a pair that was laid.
 - **AR-DP-11** A pair turns in steps of 45 degrees and keeps the distance of its two centre lines there. Both nets change
   layer at one place, with their vias side by side. After that they go straight on, or back below themselves, which
-  changes their sides: that is how a pair gets to pads in the opposite order.
+  changes their sides: that is how a pair gets to pads in the opposite order. When the pair returns to a layer,
+  each track keeps the gap to every part of the other track on that layer.
 - **AR-DP-12** `Net::layer_widths_nm` and `DifferentialPair::layer_gaps_nm` give the width and the gap on each layer, for
-  one impedance on layers at different heights above their plane. The straight part is not tried then.
+  one impedance on layers at different heights above their plane. The straight part is not tried then. The clearance
+  of AR-DP-3 to the other net's pads and vias uses the gap on that layer. Two through vias must meet it on every layer.
+  At the outline and cut-outs, each track and via uses its own net's clearance under AR-GEO-2.
 - **AR-DP-13** The common part begins where both tracks have come from their pads without touching anything else, as near
   as that is possible. A pad on a layer that the nets may not use can be left there, at four times the cost.
 - **AR-DP-14** Nets with more than two groups are parted into places with one group of each net, the nearest together. The
