@@ -205,6 +205,7 @@ impl Grid {
     fn check(&mut self, x: usize, y: usize, geometry: &Geometry<'_>, net: &Net, board_clear: bool) {
         let at = self.point_xy(x, y);
         let can_via = self.layers.len() > 1
+            && geometry.takes_vias(net)
             && geometry.routing_via_at(net, at)
             && geometry.grid_via_clear(net, at, board_clear);
         for local in 0..self.layers.len() {
@@ -417,7 +418,8 @@ impl Grid {
         });
         let mut reused = GridReuse::default();
         let extent = Bounds::between(origin, grid.point_xy(width - 1, height - 1));
-        let board_clear = geometry.board_window_clear(net, extent, layers.len() > 1);
+        let takes_vias = layers.len() > 1 && geometry.takes_vias(net);
+        let board_clear = geometry.board_window_clear(net, extent, takes_vias);
         for y in 0..height {
             for x in 0..width {
                 let at = grid.point_xy(x, y);
@@ -428,7 +430,7 @@ impl Grid {
                         .node_if_in_grid(old_x, old_y, 0)
                         .map(|node| (cached, node))
                 });
-                let can_via = layers.len() > 1
+                let can_via = takes_vias
                     && match overlap {
                         Some((cached, node)) => {
                             reused.vias += 1;

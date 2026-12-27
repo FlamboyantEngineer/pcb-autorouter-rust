@@ -1165,6 +1165,11 @@ impl<'a> Geometry<'a> {
         (self.board.on_grid(at) && self.board.on_via_grid(at)) || self.reuses_drill(net, at)
     }
 
+    /// A net with a length to keep has to be one path on one layer.
+    pub(crate) fn takes_vias(&self, net: &Net) -> bool {
+        !self.board.has_length(&net.name)
+    }
+
     pub fn terminal_via_clear(&self, net: &Net, at: Point) -> bool {
         self.routing_via_at(net, at) && self.via_clear(net, at)
     }

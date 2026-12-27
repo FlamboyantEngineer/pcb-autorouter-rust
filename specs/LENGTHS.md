@@ -6,7 +6,7 @@
 - **AR-LEN-2** The length is measured along the centre line, from terminal to terminal. Where a track ends elsewhere
   in a pad, the rest of the way inside it counts too, and so does the `length_offset_nm` of
   the net, for the way inside the parts. The net has to be one path between two groups, on one layer, without a
-  via or a branch. With only `min_length_nm` 0, a group asks for nothing else than that.
+  via or a branch, so the search gives it no via and takes the layer where both ends can be joined best. With only `min_length_nm` 0, a group asks for nothing else than that.
 - **AR-LEN-3** After all nets are routed, nets that are too short get bumps: out at 45 degrees, along, and back. A bump
   is made on the longest tracks first, on either side, where it keeps all clearances. High bumps are tried
   before low ones, and one net gets at most 32. Its flat top is wide and it starts away from the ends of the track.

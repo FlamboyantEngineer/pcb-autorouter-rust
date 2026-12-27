@@ -667,6 +667,10 @@ fn build(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
         Some(changes) => grid.apply(changes),
         None => grid.check_own(field.geometry, task.net, &task.own),
     }
+    if !field.geometry.takes_vias(task.net) {
+        // The grid of the board is for all nets of these sizes.
+        grid.block_vias(|_| true);
+    }
     grid.price_refill_risks(field.request, task.net);
     Some(grid)
 }
