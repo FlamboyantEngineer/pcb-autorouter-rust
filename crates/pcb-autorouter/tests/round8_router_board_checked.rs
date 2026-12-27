@@ -364,7 +364,7 @@ fn random_holes_keep_their_distances() {
             max_ripups: 1,
             ..BoardOptions::default()
         };
-        let pours = suggest_pours(&board);
+        let pours = suggest_pours(&board, &options);
         add_pours(&mut board, &pours, &options).unwrap();
         let routed = route_board(&mut board, &options).unwrap();
         nets_done += 4 - routed.open.len();

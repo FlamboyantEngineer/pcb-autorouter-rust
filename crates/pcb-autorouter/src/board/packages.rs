@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use ecad_model::board::{Board, Component, NetId, PadKind};
 use ecad_model::layer::Layer;
-use ecad_model::nets::is_ground;
 
 use super::shapes::{long_axis, point, squared};
 use crate::protocol::{Fanout, Point};
@@ -199,16 +198,17 @@ fn designated(component: Option<&Component>, letter: char) -> bool {
 }
 
 /// Supply pins with the one capacitor that is clearly theirs, as pad indices.
-pub(super) fn capacitors(board: &Board, rail: impl Fn(NetId) -> bool) -> Vec<(usize, usize)> {
+pub(super) fn capacitors(
+    board: &Board,
+    rail: impl Fn(NetId) -> bool,
+    is_ground: impl Fn(NetId) -> bool,
+) -> Vec<(usize, usize)> {
     let part = |pad: usize| {
         board.pads[pad]
             .component
             .and_then(|component| board.components.get(component))
     };
-    let ground = |net: Option<NetId>| {
-        net.and_then(|net| board.nets.get(net))
-            .is_some_and(|net| is_ground(&net.name))
-    };
+    let ground = |net: Option<NetId>| net.is_some_and(&is_ground);
     let by_component = pads_by_component(board);
     let mut capacitors = Vec::new();
     for pads in by_component.values() {

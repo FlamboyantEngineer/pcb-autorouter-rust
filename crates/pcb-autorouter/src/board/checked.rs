@@ -137,7 +137,7 @@ pub fn route_board_with(
 
     let chosen = match options.connection {
         Some(_) => BTreeSet::new(),
-        None => options.nets.nets(&work.base).into_iter().collect(),
+        None => options.chosen(&work.base).into_iter().collect(),
     };
     let lost = state.lost.clone();
     let mut mended = work.mend(&mut state, &lost, &chosen)?;
@@ -167,7 +167,7 @@ pub fn route_board_with(
                 .into_iter()
                 .collect()
         }
-        None => options.nets.nets(&state.board),
+        None => options.chosen(&state.board),
     };
     if options.connection.is_none() {
         let parted = |net: &NetId| state.after.parts.get(net).is_some_and(|parts| *parts > 1);

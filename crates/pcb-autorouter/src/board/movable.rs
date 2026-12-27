@@ -1,7 +1,5 @@
 //! Tracks and vias of the board that may shift.
 
-use std::collections::BTreeSet;
-
 use ecad_model::board::{Board, NetId};
 use ecad_model::geometry::Shape;
 
@@ -42,7 +40,7 @@ impl Planner<'_> {
             let radius = width / 2 + width % 2;
             (0..2).all(|axis| (min[axis] + radius..=max[axis] - radius).contains(&at[axis]))
         };
-        let nets: BTreeSet<NetId> = movable.nets.nets(board).into_iter().collect();
+        let nets = movable.nets.find(board, &self.kinds);
         let own = |net: Option<NetId>| {
             let id = net.filter(|net| nets.contains(net))?;
             let name = self.name(Some(id));

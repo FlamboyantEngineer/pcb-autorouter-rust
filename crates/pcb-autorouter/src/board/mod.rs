@@ -97,7 +97,10 @@ pub struct BoardOptions {
     pub connection: Option<[usize; 2]>,
     /// Tracks and vias on the board that may shift to make room.
     pub movable: Option<Movable>,
-    /// The pass of nets where the choice by name is wrong.
+    /// What nets are for, where their names do not say it, such as a ground with a name of its own. It counts for
+    /// everything that looks at the kind: the passes, planes, capacitors, [`NetSelect::Kind`] and [`suggest_pours`].
+    pub kinds: BTreeMap<NetId, NetKind>,
+    /// The pass of nets where that of their kind is wrong.
     pub passes: BTreeMap<NetId, Pass>,
     /// Layers for new tracks. `None`: all without a plane. An inner layer with a pour and no tracks is a plane.
     pub routing_layers: Option<Vec<Layer>>,
@@ -136,6 +139,10 @@ pub struct BoardOptions {
     /// Keep fast nets on layers beside a ground plane, when the board has one. All tracks of a net use the same
     /// plane, so a via does not change it.
     pub fast_beside_ground: bool,
+    /// The solder mask over new vias, on top and at the bottom.
+    pub via_mask: [ViaMask; 2],
+    /// How the holes of new vias are closed.
+    pub via_protection: ViaProtection,
     /// How [`fill_pours`] fills pours.
     pub pours: PourRules,
 }
@@ -152,6 +159,7 @@ impl Default for BoardOptions {
             nets: NetSelect::All,
             connection: None,
             movable: None,
+            kinds: BTreeMap::new(),
             passes: BTreeMap::new(),
             routing_layers: None,
             grid: 100_000,
@@ -170,6 +178,8 @@ impl Default for BoardOptions {
             negotiate: true,
             optimize: true,
             fast_beside_ground: true,
+            via_mask: [ViaMask::Covered; 2],
+            via_protection: ViaProtection::default(),
             pours: PourRules::default(),
         }
     }
@@ -221,6 +231,10 @@ pub struct Plan {
     pub skipped: Vec<Skipped>,
     /// Names in the options that no net of the board has, see [`BoardOptions::unmatched`].
     pub unmatched: Vec<Unmatched>,
+    /// [`BoardOptions::via_mask`].
+    pub via_mask: [ViaMask; 2],
+    /// [`BoardOptions::via_protection`].
+    pub via_protection: ViaProtection,
 }
 
 impl Plan {
@@ -269,9 +283,9 @@ impl Plan {
                 drill: via.drill_nm,
                 span: LayerSpan::THROUGH,
                 net: Some(*nets.get(via.net.as_str())?),
-                mask: [ViaMask::Covered; 2],
+                mask: self.via_mask,
                 layer_diameters: Vec::new(),
-                protection: ViaProtection::default(),
+                protection: self.via_protection,
             })
         });
         (tracks.collect(), vias.collect())
@@ -373,7 +387,7 @@ impl<'a> Planner<'a> {
             claims: Vec::new(),
             skipped: BTreeMap::new(),
             loose: BTreeSet::new(),
-            kinds: NetKind::all(board),
+            kinds: options.net_kinds(board),
         };
         planner.request.routing_layers = planner.routing_layers();
         Ok(planner)
@@ -897,6 +911,8 @@ impl<'a> Planner<'a> {
             .retain(|net| !out.contains(net.name.as_str()));
         Ok(Plan {
             unmatched: self.options.unmatched(self.board),
+            via_mask: self.options.via_mask,
+            via_protection: self.options.via_protection,
             request: self.request,
             skipped: self
                 .skipped
@@ -929,7 +945,7 @@ impl<'a> Planner<'a> {
         }
         let chosen: BTreeSet<NetId> = match self.options.connection {
             Some(pads) => self.connected_net(pads)?.into_iter().collect(),
-            None => self.options.nets.nets(self.board).into_iter().collect(),
+            None => self.options.chosen(self.board).into_iter().collect(),
         };
         let beside_ground = if self.options.fast_beside_ground {
             self.beside_ground()
@@ -1325,7 +1341,11 @@ impl<'a> Planner<'a> {
             .filter(|(pin, _)| *pin < self.board.pads.len())
             .collect();
         if self.options.capacitors_first {
-            let found = packages::capacitors(self.board, |net| self.pass(net) == Pass::Power);
+            let found = packages::capacitors(
+                self.board,
+                |net| self.pass(net) == Pass::Power,
+                |net| self.kinds.get(net) == Some(&NetKind::Ground),
+            );
             let free = |&(a, b): &(usize, usize)| {
                 let taken = pairs.iter().flat_map(|&(pin, capacitor)| [pin, capacitor]);
                 !taken.clone().any(|pad| pad == a) && !taken.clone().any(|pad| pad == b)

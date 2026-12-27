@@ -27,7 +27,7 @@ pub enum NetKind {
 }
 
 impl NetKind {
-    /// The kind of every net of a board, by net id.
+    /// The kind of every net of a board by its name, by net id. See [`BoardOptions::net_kinds`].
     pub fn all(board: &Board) -> Vec<Self> {
         let pairs = if board.diff_pairs.is_empty() {
             infer_diff_pairs(board)
@@ -126,7 +126,8 @@ impl NetSelect {
         Self::Every(vec![self, Self::Not(Box::new(others))])
     }
 
-    /// The nets of a board that it has, in the order of the board.
+    /// The nets of a board that it has, in the order of the board. What they are for comes from their names; see
+    /// [`BoardOptions::chosen`].
     pub fn nets(&self, board: &Board) -> Vec<NetId> {
         let kinds = NetKind::all(board);
         self.find(board, &kinds).into_iter().collect()
@@ -155,7 +156,7 @@ impl NetSelect {
         Vec::new()
     }
 
-    fn find(&self, board: &Board, kinds: &[NetKind]) -> BTreeSet<NetId> {
+    pub(super) fn find(&self, board: &Board, kinds: &[NetKind]) -> BTreeSet<NetId> {
         let all = 0..board.nets.len();
         match self {
             Self::All => all.collect(),
@@ -260,6 +261,23 @@ impl fmt::Display for Unmatched {
 }
 
 impl BoardOptions {
+    /// The kind of every net of a board, by net id: that of [`kinds`](Self::kinds), else what its name says.
+    pub fn net_kinds(&self, board: &Board) -> Vec<NetKind> {
+        let mut kinds = NetKind::all(board);
+        for (&net, &kind) in &self.kinds {
+            if let Some(own) = kinds.get_mut(net) {
+                *own = kind;
+            }
+        }
+        kinds
+    }
+
+    /// The nets of a board that [`nets`](Self::nets) has, in the order of the board.
+    pub fn chosen(&self, board: &Board) -> Vec<NetId> {
+        let kinds = self.net_kinds(board);
+        self.nets.find(board, &kinds).into_iter().collect()
+    }
+
     /// The names, classes and parts in these options that no net of the board has: typing errors, most likely. With a
     /// [`connection`](Self::connection), those in `nets` do not count.
     pub fn unmatched(&self, board: &Board) -> Vec<Unmatched> {
@@ -321,7 +339,8 @@ pub(super) fn is_fast(board: &Board, net: NetId) -> bool {
     let clock = name.to_ascii_uppercase();
     let mut classes = net.all_classes().map(str::to_ascii_lowercase);
     clock
-        .split('_')
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
         .any(|word| matches!(word, "CLK" | "SCLK" | "SCK" | "MCLK"))
         || classes.any(|class| {
             [

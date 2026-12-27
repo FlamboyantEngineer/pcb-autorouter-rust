@@ -6,12 +6,13 @@ them.
 ## Making them
 
 - **AR-PR-1** `add_pours` adds pours without a fill. A pour covers its area, or the whole board, up to the edge clearance.
-  It stays out of the outlines of pours that its layer has with the same or a higher priority. When that
+  It stays out of the pours that its layer has with the same or a higher priority, but not out of the holes that are
+  drawn in them. When that
   cuts it in pieces, each piece is a zone.
 - **AR-PR-2** Several nets can share a pour. Each gets the points that are nearer to the centre of its pads than to the
   centres of the others, with half the largest clearance on each side of the border. When two centres are the
   same, the second net takes the pad nearest to it as its centre.
-- **AR-PR-3** `suggest_pours` proposes, with four or more copper layers, the ground on the second layer from the top and the
+- **AR-PR-3** `suggest_pours` takes the kinds of the nets as in AR-BRD-9. It proposes, with four or more copper layers, the ground on the second layer from the top and the
   supplies on the second from the bottom. With fewer layers it proposes the ground on both outer layers. It
   leaves out layers that have a pour, inner layers with tracks, and nets with fewer than two pads.
 - **AR-PR-4** When one pour of a call cannot be made, the board stays as it was.

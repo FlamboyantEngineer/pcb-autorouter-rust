@@ -124,7 +124,7 @@ for nets in [NetSelect::prefix("DDR_"), NetSelect::Component("U3".into()), NetSe
     let reply = pcb_autorouter::route(&plan.request)?;
     plan.apply(&mut board, &reply);
 }
-let pours = suggest_pours(&board); // ground on the free layers, or your own list
+let pours = suggest_pours(&board, &options); // ground on the free layers, or your own list
 add_pours(&mut board, &pours, &options)?;
 fill_pours(&mut board, &options)?;
 # Ok(())

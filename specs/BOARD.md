@@ -41,9 +41,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
   near the pads and clear of everything. After 500,000 places of one net that do not fit the search ends with what it
   has.
 - **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: what
-  `ecad_model::nets::is_ground` takes for one, such as `GND`, `AGND`, `GND1`, `GND_ISO`, `VSSA`, `EARTH` or `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a clock name (`CLK`, `SCK`,
-  `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
-  supplies are in the power pass, clocks and fast classes in the fast pass. `passes` replaces the pass.
+  `ecad_model::nets::is_ground` takes for one, such as `GND`, `AGND`, `GND1`, `GND_ISO`, `VSSA`, `EARTH` or `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a name with the word `CLK`, `SCK`,
+  `SCLK` or `MCLK`, also with a number behind it, or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
+  supplies are in the power pass, clocks and fast classes in the fast pass. `kinds` replaces the kind of a net wherever
+  this module looks at it, and `passes` the pass.
 - **AR-BRD-10** With `capacitors_first`, a supply pin of a part `U…` is paired with a capacitor `C…` on the same side
   that has its other pad on ground, at most 4 mm away. No pair is made when a second one is nearly as
   close, or when two pins want the same one. The model has no pin types, so every pad of the part on
@@ -111,7 +112,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 - **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
-- **AR-BRD-14** New vias are covered by solder mask.
+- **AR-BRD-14** New vias have the solder mask and the closed holes that `via_mask` and `via_protection` say. By default the mask
+  covers them and the holes stay open.
 - **AR-BRD-34** `Plan::bonds` names the nets that are routed together or not at all.
 
 ## Boards that change meanwhile

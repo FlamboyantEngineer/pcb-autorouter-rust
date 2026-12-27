@@ -87,9 +87,9 @@ impl Pour {
 /// supplies on the second one from the bottom. With fewer: ground on the outer layers.
 ///
 /// A layer that has a pour already gets none, nor does an inner one with tracks. The ground is the ground net
-/// with the most pads.
-pub fn suggest_pours(board: &Board) -> Vec<Pour> {
-    let kinds = NetKind::all(board);
+/// with the most pads. What a net is comes from its name, or from [`BoardOptions::kinds`].
+pub fn suggest_pours(board: &Board, options: &BoardOptions) -> Vec<Pour> {
+    let kinds = options.net_kinds(board);
     let mut pads: BTreeMap<NetId, usize> = BTreeMap::new();
     for net in board.pads.iter().filter_map(|pad| pad.net) {
         *pads.entry(net).or_default() += 1;
@@ -169,13 +169,13 @@ fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>
     if let Some(area) = &pour.area {
         free = free.within(&Area::union([ring(area).as_slice()]));
     }
-    let others: Vec<Polygon> = board
+    let others = board
         .zones
         .iter()
-        .filter(|zone| zone.layer == pour.layer && is_pour(zone) && zone.priority >= pour.priority)
-        .map(|zone| ring(&zone.outline))
-        .collect();
-    let free = free.minus(&Area::union(others.iter().map(Vec::as_slice)));
+        .filter(|zone| zone.layer == pour.layer && is_pour(zone) && zone.priority >= pour.priority);
+    for zone in others {
+        free = free.minus(&drawn(zone));
+    }
     let gap = pour
         .nets
         .iter()
@@ -351,6 +351,14 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     Ok(())
 }
 
+/// The area of a zone before anything is kept out of it.
+fn drawn(zone: &Zone) -> Area {
+    Area::polygon(&ecad_model::geometry::Polygon {
+        outline: zone.outline.clone(),
+        holes: zone.holes.clone(),
+    })
+}
+
 fn pad_index(item: &Obstacle) -> Option<usize> {
     item.item_id.as_deref()?.strip_prefix("pad:")?.parse().ok()
 }
@@ -479,10 +487,6 @@ impl Filler<'_> {
         let own = self.planner.name(zone.net);
         let clearance = self.clearance(zone.net);
         let layer_name = &self.planner.request.layers[layer];
-        let drawn = Area::polygon(&ecad_model::geometry::Polygon {
-            outline: zone.outline.clone(),
-            holes: zone.holes.clone(),
-        });
 
         // Copper of the net, and by its distance everything else.
         let mut joined: Vec<&Obstacle> = Vec::new();
@@ -514,7 +518,7 @@ impl Filler<'_> {
                 away.entry(distance).or_default().extend(fills);
             }
         }
-        let mut allowed = drawn.within(&self.inside);
+        let mut allowed = drawn(zone).within(&self.inside);
         for (distance, polygons) in &away {
             let area = Area::union(polygons.iter().map(Vec::as_slice));
             let reach = if *distance == 0 {

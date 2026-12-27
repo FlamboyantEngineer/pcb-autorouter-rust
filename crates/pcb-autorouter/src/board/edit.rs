@@ -7,7 +7,8 @@ use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
 use super::{
-    BoardError, BoardOptions, NetSelect, OpenReason, Pass, checked, fill_pours, route_board_with,
+    BoardError, BoardOptions, NetKind, NetSelect, OpenReason, Pass, checked, fill_pours,
+    route_board_with,
 };
 use crate::{CancelToken, Error, Router};
 
@@ -97,6 +98,7 @@ struct Named {
     connection: Option<[Option<PadName>; 2]>,
     vias_in_pads: Vec<PadName>,
     capacitors: Vec<[PadName; 2]>,
+    kinds: Vec<(String, NetKind)>,
     passes: Vec<(String, Pass)>,
 }
 
@@ -110,7 +112,7 @@ impl Named {
                 .and_then(|pad| pad.net)
                 .into_iter()
                 .collect(),
-            None => options.nets.nets(board),
+            None => options.chosen(board),
         };
         let names = nets.into_iter().filter_map(|net| board.nets.get(net));
         Self {
@@ -119,6 +121,9 @@ impl Named {
             vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([pad(a)?, pad(b)?]))
+                .collect(),
+            kinds: (options.kinds.iter())
+                .filter_map(|(net, kind)| Some((board.nets.get(*net)?.name.clone(), *kind)))
                 .collect(),
             passes: passes
                 .filter_map(|(net, pass)| Some((board.nets.get(*net)?.name.clone(), *pass)))
@@ -144,6 +149,9 @@ impl Named {
             vias_in_pads: self.vias_in_pads.iter().filter_map(find).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([find(a)?, find(b)?]))
+                .collect(),
+            kinds: (self.kinds.iter())
+                .filter_map(|(net, kind)| Some((board.net_by_name(net)?, *kind)))
                 .collect(),
             passes: passes
                 .filter_map(|(net, pass)| Some((board.net_by_name(net)?, *pass)))
