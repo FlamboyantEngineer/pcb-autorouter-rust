@@ -137,12 +137,13 @@ pub fn suggest_pours(board: &Board, options: &BoardOptions) -> Vec<Pour> {
 
 /// Adds pours to a board, without a fill. [`fill_pours`] fills them.
 ///
+/// The whole board is the area in all its outlines, or without an outline the box of its copper.
 /// A pour stays [`edge_clearance`](BoardOptions::edge_clearance) away from the board edge, and out of the pours
 /// that the layer has with the same or a higher priority.
 ///
 /// # Errors
 ///
-/// [`Error::Board`] when the board has no outline or several, when a layer or net does not exist, when a
+/// [`Error::Board`] when an outline is no area, when a layer or net does not exist, when a
 /// net of a shared pour has no pads or the same centre as another, or when nothing is left of the area. The board
 /// is not changed then.
 pub fn add_pours(board: &mut Board, pours: &[Pour], options: &BoardOptions) -> Result<(), Error> {
@@ -160,7 +161,7 @@ pub fn add_pours(board: &mut Board, pours: &[Pour], options: &BoardOptions) -> R
 }
 
 fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>, Error> {
-    let planner = Planner::new(board, options)?;
+    let mut planner = Planner::new(board, options);
     if !planner.layers.contains(&pour.layer) || planner.is_negative(pour.layer) {
         let layer = pour.layer;
         return Err(BoardError::PourLayer { layer }.into());
@@ -168,10 +169,18 @@ fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>
     if pour.nets.is_empty() || pour.nets.iter().any(|&net| net >= board.nets.len()) {
         return Err(BoardError::PourNet.into());
     }
-    let mut free = planner.inside();
-    if let Some(area) = &pour.area {
-        free = free.within(&Area::union([ring(area).as_slice()]));
-    }
+    let area = (pour.area.as_ref()).map(|area| Area::union([ring(area).as_slice()]));
+    let mut free = match area {
+        // There is no edge to stay in.
+        Some(area) if board.outlines.is_empty() => area,
+        Some(area) => planner.inside()?.within(&area),
+        None => {
+            if board.outlines.is_empty() {
+                planner.copper();
+            }
+            planner.inside()?
+        }
+    };
     let others = board
         .zones
         .iter()
@@ -283,12 +292,15 @@ fn away(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// Fills all pours of a board anew, around the pads, tracks, vias, holes, drawings and keep-outs on it.
 ///
+/// A board can have several outlines, as a panel has: pours stay inside each. One without an outline has no edge
+/// to keep from.
+///
 /// Clearances are those of the nets in [`BoardOptions`], and [`BoardOptions::pours`] has the rest. Fixed areas, whose
 /// one fill is their outline, and the zones of parts stay as they are.
 ///
 /// # Errors
 ///
-/// [`Error::Board`] when the board has no outline or several.
+/// [`Error::Board`] when an outline is no area, or reaches more than 2 m from the origin.
 pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error> {
     let mut order: Vec<usize> = (0..board.zones.len())
         .filter(|&index| is_pour(&board.zones[index]))
@@ -297,11 +309,8 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     if order.is_empty() {
         return Ok(());
     }
-    let mut planner = Planner::new(board, options)?;
-    planner.pads();
-    planner.tracks();
-    planner.vias();
-    planner.drawings();
+    let mut planner = Planner::new(board, options);
+    planner.copper();
     let rules = std::iter::once(&options.rules)
         .chain(options.class_rules.values())
         .chain(options.net_rules.values());
@@ -311,7 +320,7 @@ pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error
     let widest = rules.map(|rules| rules.clearance).chain(theirs);
     let reach = widest.fold(gap, i64::max) + 2 * ROUNDING;
     let filler = Filler {
-        inside: planner.inside(),
+        inside: planner.inside()?,
         bounds: obstacles
             .iter()
             .map(|item| Bounds::polygon(&item.polygon))

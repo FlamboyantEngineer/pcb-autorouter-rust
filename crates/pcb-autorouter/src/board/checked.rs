@@ -88,7 +88,7 @@ pub fn route_board_with(
     let mut base = board.clone();
     fill(&mut base)?;
     let start = base.clone();
-    let before = Joined::new(&base, options)?;
+    let before = Joined::new(&base, options);
     let mut work = Work::new(base, before, options, router, cancel, fill);
     let (mut copper, mut reply) =
         work.route(&Copper::new(), options.nets.clone(), Job::First, &[], None)?;
@@ -223,7 +223,7 @@ pub(super) fn mend(
     let (mut before, mut base) = (before.clone(), board.clone());
     fill(&mut before)?;
     fill(&mut base)?;
-    let before = Joined::new(&before, options)?;
+    let before = Joined::new(&before, options);
     let mut work = Work::new(base, before, options, router, cancel, &mut fill);
     let mut state = work.check(Copper::new())?;
     let mended = work.mend(&mut state, nets, &BTreeSet::new())?;
@@ -261,13 +261,10 @@ struct Joined {
 }
 
 impl Joined {
-    fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
-        let mut planner = Planner::new(board, options)?;
-        planner.pads();
-        planner.tracks();
-        planner.vias();
+    fn new(board: &Board, options: &BoardOptions) -> Self {
+        let mut planner = Planner::new(board, options);
+        planner.copper();
         planner.zones();
-        planner.drawings();
         let pieces = std::mem::take(&mut planner.pieces);
         let mut joined = Self {
             islands: vec![0; pieces.len()],
@@ -290,7 +287,7 @@ impl Joined {
             }
             *joined.parts.entry(net).or_default() += usize::from(has_pad);
         }
-        Ok(joined)
+        joined
     }
 }
 
@@ -498,7 +495,7 @@ impl<'a> Work<'a> {
             return Err(Error::Cancelled);
         }
         let board = self.board(&copper)?;
-        let after = Joined::new(&board, self.options)?;
+        let after = Joined::new(&board, self.options);
         let mut parts: BTreeMap<usize, (NetId, BTreeSet<Option<usize>>)> = BTreeMap::new();
         let mut pads: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for (pad, &piece) in &self.before.pads {

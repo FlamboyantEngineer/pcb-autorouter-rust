@@ -324,10 +324,22 @@ impl fmt::Display for LengthRuleProblem {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum BoardError {
-    /// It has no outline, or several.
+    /// It has no outline, or several and the options say none.
     Outlines {
         /// How many it has.
         count: usize,
+    },
+    /// [`BoardOptions::outline`](super::BoardOptions::outline) is none of its outlines.
+    NoSuchOutline {
+        /// The index that was given.
+        outline: usize,
+        /// How many outlines it has.
+        count: usize,
+    },
+    /// A pad of the connection is on another board than the one to route.
+    OtherBoard {
+        /// Its index.
+        pad: usize,
     },
     /// Its outline is no area, or reaches more than 2 m from the origin.
     OutlineShape,
@@ -369,7 +381,19 @@ pub enum BoardError {
 impl fmt::Display for BoardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Outlines { count } => write!(f, "the board needs one outline, it has {count}"),
+            Self::Outlines { count } => {
+                write!(f, "the board needs one outline, it has {count}")?;
+                if *count > 1 {
+                    f.write_str(". Say which one to route in with `outline`")?;
+                }
+                Ok(())
+            }
+            Self::NoSuchOutline { outline, count } => {
+                write!(f, "there is no outline {outline}, the board has {count}")
+            }
+            Self::OtherBoard { pad } => {
+                write!(f, "pad {pad} is not on the board to route")
+            }
             Self::OutlineShape => {
                 f.write_str("the board outline is not an area within 2 m of the origin")
             }

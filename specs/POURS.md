@@ -19,6 +19,8 @@ them.
 
 ## Filling them
 
+- **AR-PR-11** Pours are made and filled on all boards of a panel, each up to its own edge, and nowhere between them. A
+  board without an outline has no edge to keep from: a pour fills its own area, and one for the whole board is the box of the copper.
 - **AR-PR-5** `fill_pours` fills all pours of the board anew, those with the highest priority first and those with the same
   in the order of the board. Fixed areas and zones of parts stay (AR-BRD-4).
 - **AR-PR-6** A fill keeps the larger clearance of the two nets to all other copper and to all holes, and the edge

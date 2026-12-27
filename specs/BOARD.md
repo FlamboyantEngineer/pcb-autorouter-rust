@@ -5,9 +5,11 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Board
 
-- **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out, also
-  one that crosses the edge.
+- **AR-BRD-1** A job is for one outline. Its cut-outs are kept out, also one that crosses the edge.
   Arcs become lines that are at most 0.5 µm off, and clearances make up for it.
+- **AR-BRD-49** With several outlines, such as those of a panel or of a board in a cut-out of its frame, `outline` says which one
+  to route in. Without it that is an error, as is a board without an outline. Pads and copper on the other boards are in the way but do not
+  count as open. After a change of the board, `Autoroute` takes the outline that is nearest to the place of the first one.
 - **AR-BRD-2** Pads, tracks, vias, holes, copper drawings and copper texts are obstacles with their own shape
   on each layer. A text counts as a box, where it is drawn: one with a frame at its place in the frame. A drawing that erases copper is not used. A pad's hole that is not all
   inside its land is in the way by itself, on every layer: with the net of the pad when it is plated, else for all nets.

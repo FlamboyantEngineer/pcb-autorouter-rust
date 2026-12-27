@@ -5,8 +5,8 @@ its requirement and its tests in the same pull request.
 
 | File | Area | Main code | Tests |
 | --- | --- | --- | --- |
-| [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs`, `tests/pours.rs`, `tests/select.rs`, `tests/reasons.rs`, `tests/pairs_and_parts.rs`, `tests/edit.rs`, `tests/holes_and_keep_outs.rs` |
-| [POURS.md](POURS.md) | Ground planes and pours: making and filling them | `board/pours.rs` | `tests/pours.rs` |
+| [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs`, `tests/pours.rs`, `tests/select.rs`, `tests/reasons.rs`, `tests/pairs_and_parts.rs`, `tests/panels.rs`, `tests/edit.rs`, `tests/holes_and_keep_outs.rs` |
+| [POURS.md](POURS.md) | Ground planes and pours: making and filling them | `board/pours.rs` | `tests/pours.rs`, `tests/panels.rs` |
 | [CHECKED.md](CHECKED.md) | Routing that keeps the pours whole | `board/checked.rs` | `tests/checked.rs` |
 | [REQUEST.md](REQUEST.md) | What a job holds, and its limits | `protocol/`, `validate.rs` | `tests.rs` |
 | [GEOMETRY.md](GEOMETRY.md) | Clearances, angles and grids that every track and via keeps | `geometry.rs`, `grid.rs` | `tests.rs` |

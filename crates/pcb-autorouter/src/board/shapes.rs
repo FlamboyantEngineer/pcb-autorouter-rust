@@ -338,6 +338,11 @@ impl Region {
         contained
     }
 
+    /// Whether all its corners are in another one.
+    pub fn corners_in(&self, other: &Self) -> bool {
+        self.edges.iter().all(|&(at, _)| other.covers(at))
+    }
+
     /// Whether they share a point.
     pub fn touches(&self, other: &Self) -> bool {
         let (few, many) = if self.edges.len() < other.edges.len() {

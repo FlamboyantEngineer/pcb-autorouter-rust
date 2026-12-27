@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
 use ecad_model::board::{Board, Component, NetId};
+use ecad_model::geometry::Contour;
 
 use super::{
     BoardError, BoardOptions, NetKind, NetSelect, OpenReason, PackageKind, Pass, checked,
@@ -119,6 +120,8 @@ impl PartName {
 struct Named {
     /// The chosen nets.
     nets: BTreeSet<String>,
+    /// The middle of the outline.
+    outline: Option<Point>,
     connection: Option<[Option<PadName>; 2]>,
     vias_in_pads: Vec<PadName>,
     capacitors: Vec<[PadName; 2]>,
@@ -142,6 +145,9 @@ impl Named {
         let names = nets.into_iter().filter_map(|net| board.nets.get(net));
         Self {
             nets: names.map(|net| net.name.clone()).collect(),
+            outline: (options.outline)
+                .and_then(|outline| board.outlines.get(outline))
+                .map(|outline| outline.bbox().center()),
             connection: options.connection.map(|ends| ends.map(|i| pad(&i))),
             vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
             capacitors: capacitors
@@ -172,7 +178,14 @@ impl Named {
         });
         let passes = self.passes.iter();
         let capacitors = self.capacitors.iter();
+        let outline = self.outline.and_then(|middle| {
+            let outlines = board.outlines.iter().enumerate();
+            let far = |outline: &Contour| outline.bbox().center().distance(middle);
+            let nearest = outlines.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+            nearest.map(|(index, _)| index)
+        });
         Ok(BoardOptions {
+            outline: outline.or(options.outline),
             connection: connection.transpose()?,
             vias_in_pads: self.vias_in_pads.iter().filter_map(find).collect(),
             capacitors: capacitors
