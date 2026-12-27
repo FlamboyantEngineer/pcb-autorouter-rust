@@ -116,6 +116,7 @@ parts!(
     GridOrigin "grid_origin_nm",
     TrackGrid "track_grid_nm",
     ViaGrid "via_grid_nm",
+    LayerHeights "layer_heights_nm",
     EdgeClearance "edge_clearance_nm",
     HoleToHole "min_hole_to_hole_nm",
     HoleToCopper "min_hole_to_copper_nm",

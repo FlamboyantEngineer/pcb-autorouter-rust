@@ -494,10 +494,11 @@ fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
         nets: vec![2].into(),
         impedance: [(
             "RF".to_owned(),
-            Impedance {
+            vec![Impedance {
                 layer,
                 width: mm(0.35),
-            },
+                gap: None,
+            }],
         )]
         .into(),
         ..BoardOptions::default()
@@ -540,9 +541,10 @@ fn a_ground_is_known_by_other_names_or_by_what_the_options_say() {
         let impedance = Impedance {
             layer: Layer::TOP_COPPER,
             width: mm(0.35),
+            gap: None,
         };
         let options = BoardOptions {
-            impedance: [("RF".to_owned(), impedance)].into(),
+            impedance: [("RF".to_owned(), vec![impedance])].into(),
             kinds: (name == "RETURN")
                 .then_some((0, NetKind::Ground))
                 .into_iter()

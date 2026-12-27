@@ -11,8 +11,8 @@ use super::islands::islands;
 use super::{LengthRuleProblem, MAX_TRACK, OpenReason, PathProblem, Planner, least, select};
 use crate::protocol::{LengthMatch, Pass, Terminal};
 
-/// A track that keeps its impedance: one width on one layer beside a ground plane, without a branch.
-/// The width for a number of ohms comes from the board maker.
+/// Sizes that give a net its impedance on one layer beside a ground plane. They come from the board maker, or from
+/// [`ecad_model::impedance`].
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Impedance {
@@ -20,6 +20,8 @@ pub struct Impedance {
     pub layer: Layer,
     /// Its width, in nanometres.
     pub width: i64,
+    /// For a differential pair, the space between its two tracks on this layer. `None`: as on the others.
+    pub gap: Option<i64>,
 }
 
 /// The longest that a request can ask for, in nanometres.
@@ -57,6 +59,9 @@ pub(super) fn applied(board: &Board) -> Vec<(&LengthRule, BTreeSet<NetId>)> {
         .collect()
 }
 
+/// How far lengths stay from the limits of a rule, where there is room for that.
+const ROOM: i64 = 100_000;
+
 /// The numbers of a rule, inside what a request can hold.
 pub(super) struct Limits {
     pub min: Option<i64>,
@@ -81,6 +86,11 @@ impl Limits {
             return Err(LengthRuleProblem::TooLong);
         }
         let [max, tolerance] = most.map(|limit| limit.map(|limit| limit.min(MAX_LENGTH)));
+        // Design tools measure the way inside a pad in other ways, so nothing is laid right at a limit.
+        let room = max.map_or(i64::MAX, |max| (max - least) / 4).min(ROOM);
+        let max = max.map(|max| max - room);
+        let min = min.map(|min| min + room);
+        let tolerance = tolerance.map(|tolerance| tolerance - ROOM.min(tolerance / 4));
         Ok(Self {
             min,
             target,
@@ -95,29 +105,45 @@ impl Planner<'_> {
         let beside_ground: BTreeSet<String> = self.beside_ground().into_iter().flatten().collect();
         let options = self.options;
         let nets = self.request.nets.iter().enumerate();
-        let mut chosen: Vec<(String, usize, &Impedance)> = nets
+        let mut chosen: Vec<(String, usize, &Vec<Impedance>)> = nets
             .filter_map(|(index, net)| {
                 let own = select::find(&options.impedance, &select::names(&net.name))?;
                 Some((net.name.clone(), index, own))
             })
             .collect();
         chosen.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (name, index, impedance) in chosen {
-            let layer = impedance.layer.key();
+        for (name, index, sizes) in chosen {
             let pair = self
                 .request
                 .differential_pairs
                 .iter()
                 .map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
                 .find(|pair| pair.contains(&name));
-            let width = impedance.width;
-            let result = if !(1..=MAX_TRACK).contains(&width) {
+            let widths: BTreeMap<String, i64> = sizes
+                .iter()
+                .map(|size| (size.layer.key(), size.width))
+                .collect();
+            let alone = sizes
+                .iter()
+                .find(|size| !beside_ground.contains(&size.layer.key()));
+            let wrong = widths
+                .values()
+                .find(|width| !(1..=MAX_TRACK).contains(*width));
+            let groups = &self.request.nets[index].groups;
+            let reaches = |group: &Vec<Terminal>| {
+                let mut layers = group.iter().flat_map(|terminal| &terminal.layers);
+                layers.any(|layer| widths.contains_key(layer))
+            };
+            let result = if widths.is_empty() {
+                Err(PathProblem::NoLayer)
+            } else if let Some(&width) = wrong {
                 Err(PathProblem::Width { width })
-            } else if beside_ground.contains(&layer) {
-                self.one_path(index, Some(&layer))
+            } else if let Some(size) = alone {
+                Err(PathProblem::NoGroundPlane { layer: size.layer })
+            } else if pair.is_none() && !groups.iter().all(reaches) {
+                Err(PathProblem::PadOnOtherLayer)
             } else {
-                let layer = impedance.layer;
-                Err(PathProblem::NoGroundPlane { layer })
+                Ok(())
             };
             if let Err(problem) = result {
                 let net = name.clone();
@@ -128,9 +154,12 @@ impl Planner<'_> {
                 continue;
             }
             let net = &mut self.request.nets[index];
-            net.width_nm = impedance.width;
+            net.width_nm = widths.values().copied().max().unwrap_or(net.width_nm);
+            net.allowed_layers = Some(widths.keys().cloned().collect());
+            net.layer_widths_nm = widths;
             net.pass = Pass::Fast;
-            if pair.is_none() {
+            // Two pads are joined without a branch.
+            if pair.is_none() && self.one_path(index).is_ok() {
                 self.request.length_matches.push(LengthMatch {
                     nets: vec![name],
                     min_length_nm: Some(0),
@@ -167,7 +196,9 @@ impl Planner<'_> {
                 .copied()
                 .filter(|&(id, _)| !paired.contains(self.name(Some(id))))
                 .collect();
-            if single.is_empty() {
+            // The limits for one pair, or within each, are with the pair.
+            let own = rule.kind == LengthRuleKind::Length;
+            if rule.within_pairs || single.is_empty() && (own || nets.len() <= 2) {
                 continue;
             }
             let limits = Limits::of(rule).and_then(|limits| match rule.kind {
@@ -215,7 +246,7 @@ impl Planner<'_> {
             });
             let limits = limits.and_then(|limits| {
                 for &(id, index) in &single {
-                    self.one_path(index, None)
+                    self.one_path(index)
                         .map_err(|problem| LengthRuleProblem::Net {
                             net: board.nets[id].name.clone(),
                             problem,
@@ -226,7 +257,6 @@ impl Planner<'_> {
             match limits {
                 Ok(limits) => {
                     // The limits of a pair are in the pair, but its halves count in a group with others.
-                    let own = rule.kind == LengthRuleKind::Length;
                     let members = if own { &single } else { &open };
                     let names = members
                         .iter()
@@ -240,7 +270,7 @@ impl Planner<'_> {
                                 ..limits.clone()
                             });
                         }
-                    } else {
+                    } else if !names.is_empty() {
                         names.sort_unstable();
                         self.request.length_matches.push(LengthMatch {
                             nets: names,
@@ -250,7 +280,7 @@ impl Planner<'_> {
                 }
                 Err(problem) => {
                     let reason = not_kept(rule, problem);
-                    for (id, _) in single {
+                    for (id, _) in if own { single } else { open } {
                         self.skip(id, &reason);
                     }
                 }
@@ -305,9 +335,8 @@ impl Planner<'_> {
         }
     }
 
-    /// Keeps a net on this layer, or on those that both pads reach. A net with a length gets no via, so it becomes one
-    /// path from pad to pad.
-    fn one_path(&mut self, index: usize, layer: Option<&String>) -> Result<(), PathProblem> {
+    /// Makes a net one path from pad to pad, whose length can be measured: on one layer if there is a way.
+    fn one_path(&mut self, index: usize) -> Result<(), PathProblem> {
         let net = &self.request.nets[index];
         let own = |piece: &super::Piece| self.name(Some(piece.net)) == net.name;
         if self
@@ -317,28 +346,27 @@ impl Planner<'_> {
         {
             return Err(PathProblem::HasCopper);
         }
-        let [from, to] = net.groups.as_slice() else {
+        if net.groups.len() != 2 {
             return Err(PathProblem::NotTwoPads);
-        };
-        let reaches = |group: &[Terminal], layer: &String| {
-            group.iter().any(|terminal| terminal.layers.contains(layer))
-        };
-        let allowed = net.allowed_layers.as_ref();
-        let choice = layer.map(std::slice::from_ref);
-        let common: Vec<String> = choice
-            .or(allowed.map(Vec::as_slice))
-            .unwrap_or(&self.request.routing_layers)
-            .iter()
-            .filter(|layer| reaches(from, layer) && reaches(to, layer))
-            .cloned()
-            .collect();
-        if common.is_empty() {
-            return Err(PathProblem::NoCommonLayer);
         }
         let offset = self.length_inside(&net.groups);
+        let allowed = net
+            .allowed_layers
+            .as_ref()
+            .unwrap_or(&self.request.routing_layers);
+        let mut common = allowed.iter().filter(|layer| {
+            let reaches = |group: &Vec<Terminal>| {
+                group.iter().any(|terminal| terminal.layers.contains(layer))
+            };
+            net.groups.iter().all(reaches)
+        });
+        let (common, all) = (common.next().cloned(), allowed.clone());
         let net = &mut self.request.nets[index];
-        net.allowed_layers = Some(common);
         net.length_offset_nm = offset;
+        if let Some(common) = common.filter(|_| all.len() > 1 && net.fallback_layers.is_none()) {
+            net.allowed_layers = Some(vec![common]);
+            net.fallback_layers = Some(all);
+        }
         Ok(())
     }
 

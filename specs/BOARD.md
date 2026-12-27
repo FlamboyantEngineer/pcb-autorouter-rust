@@ -57,20 +57,24 @@ The module `board` (feature `board`, on by default) makes a request from a board
   connectors, passive parts, transistors and the like. A `$` can be between the letters and the number.
 - **AR-BRD-11** Differential pairs come from the board, or from the net names when it lists none. By default they
   stay open. With a gap they are routed as pairs: with that of `Pairs::Coupled` when it has one, else with that of the
-  first class of the pair in `class_gaps`. A pair without a gap stays open. The length
-  and skew rules of the board apply to those that are routed as pairs.
+  first class of the pair in `class_gaps`, else with the width and the gap of `NetRule::pair` in the rules of its nets. A pair
+  without a gap, or whose two nets have different sizes, stays open with that reason. The length and skew rules of the board
+  apply to those that are routed as pairs.
 - **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
   inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
-  are open have to be in the same call. A net with a rule stays open when it joins more than two pads,
-  has copper already, or has no track layer that both pads reach, and so does the rest of its group. A group can have
-  halves of pairs: their length counts, and the single nets get the bumps. When the group misses its limits, the
-  pair stays open too. So does a net whose
+  are open have to be in the same call. A net with a rule stays open when it joins more than two pads
+  or has copper already, and so does the rest of its group. It is laid on one layer that both pads reach, and
+  changes layer only when that has no way. A group can have several pairs and single nets: all of them get longer. When the
+  group misses its limits, they stay open too. A rule with `within_pairs` compares the two nets of each pair and nothing else. So does a net whose
   rule limits the delay, contradicts itself or has a limit below 0. Of several rules of one kind only one applies to a
   net: the one with the lowest priority number, and among those without a number the last one.
   `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
-- **AR-BRD-17** A net in `impedance` is one track of that width on that layer, in the fast pass. The layer has to be beside
+  Lengths stay up to 0.1 mm, or a quarter of the range, inside the limits, since design tools measure the way inside a pad in
+  other ways.
+- **AR-BRD-17** A net in `impedance` has the given width on each of the given layers and uses no other, in the fast pass. A
+  pair has the given gap there too. A net of two pads is one track without a branch. Each layer has to be beside
   a ground plane as in AR-BRD-16. Otherwise the net stays open, with the other half of its pair. The library does not
-  calculate the width.
+  calculate the width: `ecad_model::impedance` does.
 - **AR-BRD-18** A net without a name, or with the name of another, stays open. `Plan::skipped` has all nets that stay
   open, with the reason.
 - **AR-BRD-15** `nets` chooses what one call routes: by id, name, class, kind, part, or a combination of these. In names,
@@ -90,8 +94,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
   written as JSON and read. Its text is a sentence made from that. When the router found no way, it has what was in
   the way, with the place and with ids as in `Plan`, also of holes, and the groups of the request that are joined. When a pair or length group failed, it has the reason of that. A refusal
   of the board itself is a `BoardError`.
-- **AR-BRD-45** When the gap of a pair and a track width together are no multiple of the grid for track corners, the pair stays
-  open, and the reason has the nearest gaps that fit. `track_grid` sets that grid.
+- **AR-BRD-45** The gap of a pair need not fit any grid. `track_grid` sets the grid for track corners of the other nets.
 - **AR-BRD-37** A `NetSelect` and a `NetKind` can be read from JSON and written, with the names of the kinds in lower case.
 - **AR-BRD-38** `BoardOptions::set_width` gives all nets one track width, also those with sizes of their class or their own.
 - **AR-BRD-16** With `fast_beside_ground`, the nets of the fast pass stay on the track layers beside one ground plane, when
@@ -142,6 +145,7 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
 
 - **AR-BRD-25** `BoardOptions` made from `ecad_model::rules::Rules`, such as those of an `ecad_edit::Snapshot`, has their
   sizes and distances, and else the defaults. That needs no feature. `Autoroute::route` gives the new copper as changes.
+  `routed` is the board with that copper.
 - **AR-BRD-24** `Autoroute` moves nothing on the board, whatever `movable` says.
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.

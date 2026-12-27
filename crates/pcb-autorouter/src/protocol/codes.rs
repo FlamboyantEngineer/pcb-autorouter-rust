@@ -111,8 +111,8 @@ codes!(
 codes!(
     /// Why a differential pair was not routed.
     PairFailure {
-        /// Each of its nets has to join one pad with one other.
-        UnsupportedPairTopology = "each of its nets has to join two pads and nothing else",
+        /// Each of its nets has to join two pads or more, and has no capacitor of its own.
+        UnsupportedPairTopology = "each of its nets has to join pads, without capacitors that it feeds",
         /// One of its nets has tracks or vias.
         ExistingPairCopper = "it has copper already",
         /// No layer for tracks that all of its pads are on.
@@ -125,6 +125,10 @@ codes!(
         PairPadOffGrid = "no two tracks on the grid meet its pads",
         /// No clear way for two tracks side by side.
         NoClearCoupledCorridor = "there is no clear way for two tracks side by side",
+        /// No way out of its pads for two tracks side by side.
+        PairPadsClosedIn = "there is no way out of its pads for two tracks side by side",
+        /// Pads that are left over, such as the second ones of a connector, cannot be joined with the rest.
+        PairPadsNotJoined = "its pads without a partner cannot be joined with the others",
         /// A limit of the length, or of the difference between the two.
         PairLengthOrSkewUnmet = "it misses a limit for its length or for the difference between its nets",
         /// The job had no time left for it.

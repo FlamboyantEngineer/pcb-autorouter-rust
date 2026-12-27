@@ -42,15 +42,8 @@ pub enum OpenReason {
     PairsNotAsked,
     /// The options have no gap for its pair: neither one for all pairs nor one for its class.
     NoPairGap,
-    /// The gap of its pair and a track width together are no multiple of the grid for track corners.
-    PairGap {
-        /// The gap, in nanometres.
-        gap: i64,
-        /// The pitch of the grid.
-        grid: i64,
-        /// The nearest gaps that fit, one below and one above.
-        nearest: Vec<i64>,
-    },
+    /// The rules or the impedance of the two nets of its pair have other sizes.
+    PairSizesDiffer,
     /// A pair with tracks or vias on the board.
     PairPartlyRouted,
     /// The other half of its pair is not chosen, has nothing to connect or is left out.
@@ -140,16 +133,8 @@ impl fmt::Display for OpenReason {
             Self::NoPairGap => f.write_str(
                 "Half of a differential pair, and the options have no gap for its class",
             ),
-            Self::PairGap { gap, grid, nearest } => {
-                let mm = |n: i64| format!("{} mm", n as f64 / 1e6);
-                let (gap, grid) = (mm(*gap), mm(*grid));
-                write!(
-                    f,
-                    "The gap of its pair, {gap}, and a track width together are no multiple of {grid}, the grid for \
-                     tracks. The nearest that fit: "
-                )?;
-                let nearest: Vec<_> = nearest.iter().copied().map(mm).collect();
-                f.write_str(&nearest.join(" and "))
+            Self::PairSizesDiffer => {
+                f.write_str("The two nets of its pair have different sizes for pairs")
             }
             Self::PairPartlyRouted => {
                 f.write_str("Half of a differential pair that is partly routed")
@@ -209,6 +194,11 @@ pub enum SizeProblem {
         /// The clearance.
         clearance: i64,
     },
+    /// The space between the tracks of a pair: 0, or more than 20 mm.
+    Gap {
+        /// The space.
+        gap: i64,
+    },
     /// 0, more than 20 mm, or a hole that is not smaller than the via.
     Via {
         /// Copper diameter.
@@ -224,6 +214,7 @@ impl fmt::Display for SizeProblem {
         match *self {
             Self::TrackWidth { width } => write!(f, "a track width of {} mm", mm(width)),
             Self::Clearance { clearance } => write!(f, "a clearance of {} mm", mm(clearance)),
+            Self::Gap { gap } => write!(f, "a gap of {} mm in a pair", mm(gap)),
             Self::Via { diameter, drill } => {
                 let (diameter, drill) = (mm(diameter), mm(drill));
                 write!(f, "a via of {diameter} mm with a hole of {drill} mm")
@@ -248,6 +239,10 @@ pub enum PathProblem {
     NotTwoPads,
     /// No layer for tracks that both of its pads are on, or not the one that was asked for.
     NoCommonLayer,
+    /// No layer has a width for its impedance.
+    NoLayer,
+    /// One of its pads is on none of the layers that have a width for its impedance.
+    PadOnOtherLayer,
     /// The width that was asked for is not possible.
     Width {
         /// The width, in nanometres.
@@ -264,6 +259,10 @@ impl fmt::Display for PathProblem {
             Self::HasCopper => f.write_str("it has copper already"),
             Self::NotTwoPads => f.write_str("it does not join two pads"),
             Self::NoCommonLayer => f.write_str("its pads have no layer for tracks in common"),
+            Self::NoLayer => f.write_str("it has no layer"),
+            Self::PadOnOtherLayer => {
+                f.write_str("one of its pads is on none of the layers that have a width for it")
+            }
             &Self::Width { width } => {
                 write!(f, "it asks for {}", SizeProblem::TrackWidth { width })
             }

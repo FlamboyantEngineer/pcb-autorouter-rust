@@ -1,27 +1,31 @@
-//! Lengths of nets that belong together: short ones get bumps, and a group that misses its limits goes.
+//! Lengths of nets that belong together: short ones get teeth, and a group that misses its limits goes.
 
-use std::collections::{HashMap, HashSet};
-use std::f64::consts::SQRT_2;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::{Copper, Geometry, Net, Point, Prepared, Request, Track, add_accepted};
+use super::meander::{self, Teeth};
+use super::{Copper, Net, Point, Prepared, Request, Track, add_accepted, distance_between};
 use crate::geometry::{covers, distance_squared, edges};
 use crate::protocol::{LengthFailure, LengthMatchResult, LengthStatus, LengthTuning, Terminal};
 
-/// Tracks of a net where a bump is tried, the longest first.
-const MAX_TRACKS: usize = 32;
-/// Bumps on one net.
-const MAX_BUMPS: usize = 32;
-/// Places along a track.
-const PLACES: i64 = 8;
+/// The highest tooth.
+const HIGHEST: f64 = 4_000_000.0;
+/// Above the least length, for the rounding of all points of a track.
+const ROOM: f64 = 500.0;
 /// Times that one group is looked at. A group comes back when another one made a net of it longer.
 const MAX_ROUNDS: usize = 16;
 const TOLERANCE_NM: f64 = 1e-3;
+
+/// Lays a pair again with both nets at least as long as the first number and at most as the second.
+pub(super) type Stretch<'a> =
+    dyn FnMut(&[Option<Copper>], usize, [f64; 2]) -> Option<([Copper; 2], [f64; 2])> + 'a;
 
 /// Makes the nets of each group as long as they have to be. The nets of a group that cannot meet its
 /// limits, and of the pairs in it, lose their copper; `unresolved` says why.
 pub(super) fn match_lengths(
     board: &Prepared<'_>,
     pairs: &[[usize; 2]],
+    pair_lengths: &mut HashMap<usize, f64>,
+    stretch: &mut Stretch<'_>,
     routes: &mut [Option<Copper>],
     unresolved: &mut [Option<String>],
 ) -> (Vec<LengthMatchResult>, Vec<LengthTuning>) {
@@ -34,8 +38,14 @@ pub(super) fn match_lengths(
             group.nets.iter().filter_map(index).collect()
         })
         .collect();
-    let measure = |routes: &[Option<Copper>], unresolved: &[Option<String>], net: usize| {
+    let measure = |routes: &[Option<Copper>],
+                   unresolved: &[Option<String>],
+                   pair_lengths: &HashMap<usize, f64>,
+                   net: usize| {
         let copper = routes[net].as_ref().filter(|_| unresolved[net].is_none())?;
+        if let Some(&length) = pair_lengths.get(&net) {
+            return Some(length);
+        }
         let net = &request.nets[net];
         Some(path_length(request, net, copper)? + net.length_offset_nm as f64)
     };
@@ -61,7 +71,7 @@ pub(super) fn match_lengths(
             }
             let lengths: Option<Vec<f64>> = members
                 .iter()
-                .map(|&net| measure(routes, unresolved, net))
+                .map(|&net| measure(routes, unresolved, pair_lengths, net))
                 .collect();
             let Some(mut lengths) = lengths else { continue };
             let longest = lengths.iter().copied().fold(0.0, f64::max);
@@ -70,14 +80,17 @@ pub(super) fn match_lengths(
             let lower = least.max(longest - skew);
             let mut order: Vec<usize> =
                 (0..members.len()).filter(|&i| lengths[i] < lower).collect();
-            // A bump on one half would part a pair.
-            let paired = |&i: &usize| pairs.iter().flatten().any(|&half| half == members[i]);
-            if order.iter().any(paired) {
-                continue;
-            }
             order.sort_by(|&a, &b| lengths[a].total_cmp(&lengths[b]));
-            let before: Vec<Option<Copper>> =
-                members.iter().map(|&net| routes[net].clone()).collect();
+            // The other half of a pair changes too, also when it is not in the group.
+            let halves = pairs
+                .iter()
+                .filter(|pair| pair.iter().any(|net| members.contains(net)));
+            let affected: BTreeSet<usize> =
+                members.iter().chain(halves.flatten()).copied().collect();
+            let before: Vec<(usize, Option<Copper>, Option<f64>)> = affected
+                .into_iter()
+                .map(|net| (net, routes[net].clone(), pair_lengths.get(&net).copied()))
+                .collect();
             let known = changed.len();
             let mut longer = Vec::new();
             for member in order {
@@ -88,6 +101,39 @@ pub(super) fn match_lengths(
                     .map(|other| lengths[other].max(lower))
                     .fold(f64::INFINITY, f64::min);
                 let limits = [lower, limit[net].min(others + skew)];
+                if let Some(pair) = pairs.iter().position(|pair| pair.contains(&net)) {
+                    if lengths[member] + TOLERANCE_NM >= lower {
+                        continue; // The other half took it along.
+                    }
+                    let nets = pairs[pair];
+                    let most = limits[1].min(limit[nets[0]]).min(limit[nets[1]]);
+                    let old = nets.map(|net| routes[net].take());
+                    let was = nets.map(|net| pair_lengths.get(&net).copied().unwrap_or_default());
+                    let Some((copper, long)) = stretch(routes, pair, [lower, most]) else {
+                        for (net, copper) in nets.into_iter().zip(old) {
+                            routes[net] = copper;
+                        }
+                        break;
+                    };
+                    for (index, (net, (old, new))) in nets
+                        .into_iter()
+                        .zip(old.into_iter().zip(copper))
+                        .enumerate()
+                    {
+                        if changed.iter().all(|(other, ..)| *other != net)
+                            && let Some(old) = old
+                        {
+                            changed.push((net, old, was[index]));
+                        }
+                        longer.push(net);
+                        routes[net] = Some(new);
+                        pair_lengths.insert(net, long[index]);
+                        if let Some(place) = members.iter().position(|&other| other == net) {
+                            lengths[place] = long[index];
+                        }
+                    }
+                    continue;
+                }
                 let first = changed.iter().find(|(other, ..)| *other == net);
                 let first = first.map(|(_, copper, _)| copper).or(routes[net].as_ref());
                 let first = first.expect("a measured route").clone();
@@ -98,11 +144,12 @@ pub(super) fn match_lengths(
                     changed.push((net, first, lengths[member]));
                 }
                 longer.push(net);
-                routes[net]
-                    .as_mut()
-                    .expect("a measured route")
-                    .set_tracks(tracks);
-                lengths[member] = measure(routes, unresolved, net).unwrap_or_default();
+                if let Some(route) = routes[net].as_mut() {
+                    route.set_tracks(tracks);
+                    route.off_grid = true;
+                }
+                lengths[member] =
+                    measure(routes, unresolved, pair_lengths, net).unwrap_or_default();
             }
             if failure(rule, &lengths).is_none() {
                 for group in longer.into_iter().flat_map(|net| &groups_of[net]) {
@@ -110,8 +157,11 @@ pub(super) fn match_lengths(
                 }
             } else {
                 changed.truncate(known);
-                for (&net, copper) in members.iter().zip(before) {
+                for (net, copper, length) in before {
                     routes[net] = copper;
+                    if let Some(length) = length {
+                        pair_lengths.insert(net, length);
+                    }
                 }
             }
         }
@@ -121,7 +171,7 @@ pub(super) fn match_lengths(
         .map(|(net, _, before_nm)| LengthTuning {
             net: request.nets[net].name.clone(),
             before_nm,
-            after_nm: measure(routes, unresolved, net).unwrap_or_default(),
+            after_nm: measure(routes, unresolved, pair_lengths, net).unwrap_or_default(),
         })
         .collect();
 
@@ -129,7 +179,7 @@ pub(super) fn match_lengths(
     for (rule, members) in request.length_matches.iter().zip(&groups) {
         let lengths: Vec<Option<f64>> = members
             .iter()
-            .map(|&net| measure(routes, unresolved, net))
+            .map(|&net| measure(routes, unresolved, pair_lengths, net))
             .collect();
         let complete: Option<Vec<f64>> = lengths.iter().copied().collect();
         let reason = match &complete {
@@ -217,235 +267,199 @@ fn failure(rule: &crate::protocol::LengthMatch, lengths: &[f64]) -> Option<Lengt
     }
 }
 
-fn length(track: &Track) -> f64 {
-    distance(track.start, track.end)
+fn length(points: &[Point]) -> f64 {
+    points
+        .windows(2)
+        .map(|ends| distance_between(ends[0], ends[1]))
+        .sum()
 }
 
-fn distance(from: Point, to: Point) -> f64 {
-    let [x, y] = [0, 1].map(|axis| (to[axis] - from[axis]) as f64);
-    x.hypot(y)
+/// The way of a net from one of its two groups to the other, layer by layer.
+struct Way {
+    legs: Vec<(usize, Vec<Point>)>,
+    /// The ways inside the pads at both ends, and the heights of the vias.
+    rest: f64,
 }
 
-/// The length of a net that is one path on one layer between its two groups, up to the terminals.
-fn path_length(request: &Request, net: &Net, copper: &Copper) -> Option<f64> {
+/// The way of a net that is one path between its two groups, up to the terminals.
+fn way(request: &Request, net: &Net, copper: &Copper) -> Option<Way> {
     let [from, to] = net.groups.as_slice() else {
         return None;
     };
-    let layer = &copper.tracks.first()?.layer;
-    if !copper.vias.is_empty() || copper.tracks.iter().any(|track| track.layer != *layer) {
-        return None;
-    }
-    let mut ends: HashMap<Point, Vec<usize>> = HashMap::new();
-    for (index, track) in copper.tracks.iter().enumerate() {
-        ends.entry(track.start).or_default().push(index);
-        ends.entry(track.end).or_default().push(index);
+    let layer_of = |name: &String| request.layers.iter().position(|layer| layer == name);
+    let tracks: Vec<(usize, [Point; 2])> = copper
+        .tracks
+        .iter()
+        .map(|track| Some((layer_of(&track.layer)?, [track.start, track.end])))
+        .collect::<Option<_>>()?;
+    // A via joins what ends at it on all layers.
+    let via = |at: Point| copper.vias.iter().any(|via| via.at == at);
+    let place = |layer: usize, at: Point| (if via(at) { usize::MAX } else { layer }, at);
+    let mut ends: HashMap<(usize, Point), Vec<usize>> = HashMap::new();
+    for (index, (layer, both)) in tracks.iter().enumerate() {
+        for &at in both {
+            ends.entry(place(*layer, at)).or_default().push(index);
+        }
     }
     // From an end to the terminal: nothing, or the rest of the way inside the pad.
-    let rest = |group: &[Terminal], at: Point| {
+    let rest = |group: &[Terminal], layer: usize, at: Point| {
+        let name = &request.layers[layer];
         let own = group
             .iter()
-            .filter(|terminal| terminal.layers.contains(layer));
+            .filter(|terminal| terminal.layers.contains(name));
         own.filter(|terminal| {
             terminal.position() == at
                 || terminal.pad_id.is_some()
                     && request.obstacles.iter().any(|item| {
                         item.pad_id == terminal.pad_id
-                            && item.layer == *layer
+                            && item.layer == *name
                             && covers(&item.polygon, at)
                     })
         })
-        .map(|terminal| distance(terminal.position(), at))
+        .map(|terminal| distance_between(terminal.position(), at))
         .min_by(f64::total_cmp)
     };
-    let mut loose = ends
+    let mut loose: Vec<(usize, Point)> = ends
         .iter()
         .filter(|(_, tracks)| tracks.len() == 1)
-        .map(|(at, _)| *at);
-    let (first, last) = (loose.next()?, loose.next()?);
-    if loose.next().is_some() || ends.values().any(|tracks| tracks.len() > 2) {
+        .map(|(&at, _)| at)
+        .collect();
+    loose.sort_unstable();
+    let &[first, last] = loose.as_slice() else {
+        return None;
+    };
+    if first.0 == usize::MAX || last.0 == usize::MAX || ends.values().any(|at| at.len() > 2) {
         return None;
     }
-    let both = |a, b| Some(rest(from, a)? + rest(to, b)?);
-    let rest = both(first, last).or_else(|| both(last, first))?;
+    let both =
+        |a: (usize, Point), b: (usize, Point)| Some(rest(from, a.0, a.1)? + rest(to, b.0, b.1)?);
+    let mut rest = both(first, last).or_else(|| both(last, first))?;
+    let height = |layer: usize| {
+        let heights = &request.layer_heights_nm;
+        heights.get(layer).copied().unwrap_or_default()
+    };
     let (mut at, mut previous, mut steps) = (first, usize::MAX, 0);
+    let mut legs: Vec<(usize, Vec<Point>)> = Vec::new();
     while let Some(&index) = ends[&at].iter().find(|&&index| index != previous) {
-        let track = &copper.tracks[index];
-        at = if track.start == at {
-            track.end
-        } else {
-            track.start
-        };
+        let (layer, [start, end]) = tracks[index];
+        let next = if start == at.1 { end } else { start };
+        match legs.last_mut() {
+            Some((same, points)) if *same == layer => points.push(next),
+            before => {
+                rest += before.map_or(0, |leg| (height(leg.0) - height(layer)).abs()) as f64;
+                legs.push((layer, vec![at.1, next]));
+            }
+        }
+        at = place(layer, next);
         previous = index;
         steps += 1;
-        if steps > copper.tracks.len() {
+        if steps > tracks.len() {
             return None;
         }
     }
-    let tracks: f64 = copper.tracks.iter().map(length).sum();
-    (steps == copper.tracks.len()).then_some(tracks + rest)
+    (steps == tracks.len()).then_some(Way { legs, rest })
 }
 
-/// The tracks of a net with bumps, so that its length is within the limits.
+/// The length of a net that is one path between its two groups, up to the terminals.
+fn path_length(request: &Request, net: &Net, copper: &Copper) -> Option<f64> {
+    let way = way(request, net, copper)?;
+    Some(
+        way.rest
+            + way
+                .legs
+                .iter()
+                .map(|(_, points)| length(points))
+                .sum::<f64>(),
+    )
+}
+
+/// The tracks of a net with teeth, so that its length is within the limits.
 fn lengthen(
     board: &Prepared<'_>,
     routes: &[Option<Copper>],
     index: usize,
     copper: &Copper,
-    limits: [f64; 2],
+    [lower, upper]: [f64; 2],
 ) -> Option<Vec<Track>> {
     let request = board.request;
     let net = &request.nets[index];
-    let fixed = path_length(request, net, copper)? - copper.tracks.iter().map(length).sum::<f64>()
-        + net.length_offset_nm as f64;
-    let [lower, upper] = limits.map(|limit| limit - fixed);
+    let mut way = way(request, net, copper)?;
     let mut geometry = board.geometry();
     let others = routes
         .iter()
         .enumerate()
         .filter(|(other, _)| *other != index);
     add_accepted(request, &mut geometry, others);
-    // Steps on a diagonal track are finer. They come first when the other order goes past the limit.
-    [false, true].into_iter().find_map(|diagonal_first| {
-        let mut tracks = copper.tracks.clone();
-        for _ in 0..=MAX_BUMPS {
-            let now: f64 = tracks.iter().map(length).sum();
-            if now + TOLERANCE_NM >= lower {
-                return Some(tracks);
-            }
-            let room = [lower - now, upper - now];
-            if !bump(request, &geometry, net, &mut tracks, room, diagonal_first) {
-                return None;
-            }
-        }
-        None
-    })
-}
-
-/// Adds the one bump that brings the most of the missing length, and not more than there is room for.
-fn bump(
-    request: &Request,
-    geometry: &Geometry<'_>,
-    net: &Net,
-    tracks: &mut Vec<Track>,
-    [missing, headroom]: [f64; 2],
-    diagonal_first: bool,
-) -> bool {
-    let [x, y] = request.track_pitch();
-    let step = lcm(x, y);
-    let mut order: Vec<usize> = (0..tracks.len()).collect();
-    order.sort_by(|&a, &b| length(&tracks[b]).total_cmp(&length(&tracks[a])));
-    if diagonal_first {
-        let straight = |track: &Track| (0..2).any(|axis| track.start[axis] == track.end[axis]);
-        order.sort_by_key(|&index| straight(&tracks[index]));
+    let now = |way: &Way| {
+        let tracks: f64 = way.legs.iter().map(|(_, points)| length(points)).sum();
+        way.rest + tracks + net.length_offset_nm as f64
+    };
+    for (_, points) in &mut way.legs {
+        *points = super::coupled::simple(std::mem::take(points));
     }
-    order.truncate(MAX_TRACKS);
-    // What one step of height adds, on a straight and on a diagonal track.
-    let gains = [2.0 * (SQRT_2 - 1.0), 2.0 - SQRT_2].map(|gain| gain * step as f64);
-    let mut height = (missing / gains[1]).ceil() as i64;
-    while height > 0 {
-        for &index in &order {
-            let track = &tracks[index];
-            let delta = [0, 1].map(|axis| track.end[axis] - track.start[axis]);
-            let diagonal = delta[0] != 0 && delta[1] != 0;
-            let gain = gains[usize::from(diagonal)];
-            // As high as this pass allows, but never higher than needed.
-            let high = height.min((missing / gain - 1e-9).ceil() as i64);
-            if diagonal && delta[0].abs() != delta[1].abs()
-                || !request.on_grid(track.start)
-                || !request.on_grid(track.end)
-                || gain * high as f64 > headroom + TOLERANCE_NM
-            {
-                continue;
-            }
-            if let Some(path) = bumped(geometry, request, net, tracks, index, step, high) {
-                let track = tracks[index].clone();
-                let parts = path.windows(2).map(|ends| Track {
-                    start: ends[0],
-                    end: ends[1],
-                    ..track.clone()
-                });
-                let parts: Vec<Track> = parts.collect();
-                tracks.splice(index..=index, parts);
-                return true;
-            }
+    let mut missing = (lower + ROOM).min(f64::midpoint(lower, upper)) - now(&way);
+    let mut order: Vec<usize> = (0..way.legs.len()).collect();
+    order.sort_by(|&a, &b| length(&way.legs[b].1).total_cmp(&length(&way.legs[a].1)));
+    for part in order {
+        if missing <= 0.0 {
+            break;
         }
-        height /= 2;
+        let layer = way.legs[part].0;
+        let width = net.width_on(&request.layers[layer]);
+        let teeth = Teeth {
+            pitch: (width + net.clearance_nm.max(3 * width)) as f64,
+            most: HIGHEST,
+        };
+        let others: Vec<Vec<Point>> = way
+            .legs
+            .iter()
+            .enumerate()
+            .filter(|(other, leg)| *other != part && leg.0 == layer)
+            .map(|(_, leg)| leg.1.clone())
+            .collect();
+        let space = (width + net.clearance_nm) as f64;
+        let via_space = (net.via_diameter_nm + width) as f64 / 2.0 + net.clearance_nm as f64;
+        let clear = |line: &[Point], own: [Point; 2], shape: &[Point]| {
+            shape.windows(2).all(|ends| {
+                let off = |line: &[Point]| {
+                    line.windows(2).filter(|other| **other != own).all(|other| {
+                        distance_squared(ends[0], ends[1], other[0], other[1]) >= space * space
+                    })
+                };
+                geometry.track_clear(net, layer, ends[0], ends[1])
+                    && clear_of_own_copper(request, net, &request.layers[layer], [ends[0], ends[1]])
+                    && off(line)
+                    && others.iter().all(|line| off(line))
+                    && copper.vias.iter().all(|via| {
+                        distance_squared(ends[0], ends[1], via.at, via.at) >= via_space * via_space
+                    })
+            })
+        };
+        let line = &mut way.legs[part].1;
+        missing = meander::lengthen(line, missing, teeth, &clear);
+        let height = net.clearance_nm.max(2 * width) as f64;
+        missing = meander::bump(line, missing, height, &[1.0, -1.0], &clear);
     }
-    false
-}
-
-/// A track with a bump: out at 45 degrees, along, and back.
-fn bumped(
-    geometry: &Geometry<'_>,
-    request: &Request,
-    net: &Net,
-    tracks: &[Track],
-    index: usize,
-    step: i64,
-    height: i64,
-) -> Option<Vec<Point>> {
-    let track = &tracks[index];
-    let layer = request
-        .layers
-        .iter()
-        .position(|name| *name == track.layer)?;
-    let delta = [0, 1].map(|axis| track.end[axis] - track.start[axis]);
-    let along = delta.map(i64::signum);
-    let steps = delta[0].abs().max(delta[1].abs()) / step;
-    let up = |n: i64| (n + step - 1) / step;
-    // Straight copper stays at both ends and between two bumps, and the top is wide.
-    let head = up(net.clearance_nm + track.width_nm).max(1);
-    let top = (2 * head).max(up(4 * track.width_nm));
-    let diagonal = along[0] != 0 && along[1] != 0;
-    let run = if diagonal { height } else { 2 * height };
-    let slack = steps - 2 * head - top - run;
-    if slack < 0 {
+    for (_, points) in &mut way.legs {
+        *points = super::coupled::simple(std::mem::take(points));
+    }
+    let long = now(&way);
+    if long + TOLERANCE_NM < lower || long > upper + TOLERANCE_NM {
         return None;
     }
-    let space = (track.width_nm + net.clearance_nm) as f64;
-    let places = (0..=PLACES).map(|place| {
-        // From the middle outward.
-        let place = if place % 2 == 0 {
-            PLACES - place
-        } else {
-            PLACES + place + 1
-        };
-        slack * place / (2 * PLACES)
+    let tracks = way.legs.iter().flat_map(|(layer, points)| {
+        points.windows(2).map(|ends| Track {
+            net: net.name.clone(),
+            layer: request.layers[*layer].clone(),
+            start: ends[0],
+            end: ends[1],
+            width_nm: net.width_nm,
+        })
     });
-    let mut tried = HashSet::new();
-    for offset in places.filter(|&place| tried.insert(place)) {
-        for side in [1, -1] {
-            let turned = |side: i64| {
-                let [x, y] = [along[0] - side * along[1], along[1] + side * along[0]];
-                // A turn of 45 degrees: a diagonal from a straight, a straight from a diagonal.
-                if diagonal { [x / 2, y / 2] } else { [x, y] }
-            };
-            let add = |at: Point, direction: Point, count: i64| {
-                [0, 1].map(|axis| at[axis] + direction[axis] * count * step)
-            };
-            let out = add(track.start, along, head + offset);
-            let high = add(out, turned(side), height);
-            let down = add(high, along, top);
-            let back = add(down, turned(-side), height);
-            let path = [out, high, down, back];
-            let clear = path.windows(2).all(|ends| {
-                geometry.track_clear(net, layer, ends[0], ends[1])
-                    && clear_of_own_copper(request, net, &track.layer, [ends[0], ends[1]])
-                    && tracks.iter().enumerate().all(|(other, track)| {
-                        other == index
-                            || distance_squared(ends[0], ends[1], track.start, track.end)
-                                >= space * space
-                    })
-            });
-            if clear {
-                return Some(vec![track.start, out, high, down, back, track.end]);
-            }
-        }
-    }
-    None
+    Some(tracks.collect())
 }
 
-/// Whether a part of a bump keeps the clearance to the pads and the other existing copper of its own net. On a pad it
+/// Whether a part of a tooth keeps the clearance to the pads and the other existing copper of its own net. On a pad it
 /// adds no length, and beside one it makes a branch.
 pub(super) fn clear_of_own_copper(
     request: &Request,
@@ -479,12 +493,4 @@ pub(super) fn clear_of_own_copper(
                 drill.diameter_nm as f64 / 2.0,
             )
         })
-}
-
-fn lcm(a: i64, b: i64) -> i64 {
-    let (mut x, mut y) = (a, b);
-    while y != 0 {
-        (x, y) = (y, x % y);
-    }
-    a / x * b
 }

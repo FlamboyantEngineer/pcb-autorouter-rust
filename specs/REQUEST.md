@@ -15,6 +15,9 @@ The API documentation describes every field. This file has the rules between the
 - **AR-REQ-6** A pad is an obstacle on each of its layers with a `pad_id`. `pad_contact` is the part of
   it where a track may end. An empty one means that the shape is not known: then a track can only end at
   the terminal itself, and only when that is on the grid.
+- **AR-REQ-11** `layer_widths_nm` and `layer_gaps_nm` name layers of `layers`, with sizes as for the net and the pair.
+  `fallback_layers` are for a net that finds no way on its `allowed_layers`. `layer_heights_nm` is empty or
+  has one height for each layer.
 - **AR-REQ-7** `reusable` drills join all layers and need no new via to change layer there.
 - **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
 - **AR-REQ-11** `costs` names layers of the board only. What it leaves out has its [usual price](ROUTING.md#search).

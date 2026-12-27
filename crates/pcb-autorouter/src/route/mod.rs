@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     cell::OnceCell,
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashSet, VecDeque, hash_map::DefaultHasher},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -16,10 +16,10 @@ use crate::gpu::{Gpu, GpuOptions, WindowResult};
 use crate::grid::{Grid, grid_extent};
 use crate::octilinear::VIA_COST;
 use crate::protocol::{
-    AttemptProfile, Backend, DecouplingResult, DecouplingStatus, Failure, Metrics, MovementEdit,
-    Net, NetOutcome, NetProfile, OptimizationMetrics, PadBreakout, PairFailure, PairStatus, Pass,
-    Point, QualityRoute, Reply, Request, Ripup, SearchMode, Terminal, Track, Unresolved, VERSION,
-    Via, WindowProfile,
+    AttemptProfile, Backend, DecouplingResult, DecouplingStatus, DifferentialPairResult, Failure,
+    Metrics, MovementEdit, Net, NetOutcome, NetProfile, OptimizationMetrics, PadBreakout,
+    PairFailure, PairStatus, Pass, Point, QualityRoute, Reply, Request, Ripup, SearchMode,
+    Terminal, Track, Unresolved, VERSION, Via, WindowProfile,
 };
 use crate::router::{Progress, Stop};
 use crate::search::{Anchor, Frontier, Path, Search, anchors};
@@ -41,6 +41,9 @@ const CORRIDOR_FAILURES: usize = 16;
 const CORRIDOR_FAILURES_PER_GROUP: usize = 4;
 /// Further searches of a window whose path has two holes too close to each other.
 const VIA_SPACING_RETRIES: usize = 6;
+/// Times that all pairs are laid, each time with those first that did not fit, and the time after which there is no other round.
+const PAIR_ROUNDS: usize = 4;
+const PAIR_TIME_LIMIT_MS: u32 = 30_000;
 const PROFILE_NETS: usize = 12;
 const PROFILE_ATTEMPTS: usize = 4;
 const PROFILE_WINDOWS: usize = 2;
@@ -55,10 +58,12 @@ const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
 const NOT_REACHED: &str = "the job ended before this net was done";
 mod circuit;
 mod corridor;
+mod coupled;
 mod differential;
 #[cfg(test)]
 pub(crate) use differential::PAST_PADS;
 mod length;
+mod meander;
 mod negotiate;
 mod planner;
 mod repair;
@@ -72,6 +77,8 @@ struct Copper {
     breakouts: Vec<PadBreakout>,
     branches: Vec<repair::Branch>,
     locked_recipe: bool,
+    /// Its points are not on the grid.
+    off_grid: bool,
 }
 
 /// Two groups of a net that a track shall join.
@@ -922,38 +929,34 @@ impl Job {
             if self.stop.finished() {
                 break;
             }
-            if let Some(pair_index) = pair_for_net[next] {
+            if pair_for_net[next].is_some() {
                 remaining = &remaining[1..];
-                if pair_attempted[pair_index] {
-                    continue;
+                if pair_attempted.contains(&false) {
+                    pair_attempted.fill(true);
+                    let pairs: Vec<usize> = {
+                        let mut seen = HashSet::new();
+                        let all = order.iter().filter_map(|&index| pair_for_net[index]);
+                        all.filter(|&pair| seen.insert(pair)).collect()
+                    };
+                    for member in pairs.iter().flat_map(|&pair| pair_members[pair]) {
+                        start(&request.nets[member], progress);
+                    }
+                    let laid =
+                        self.lay_pairs(&active, bounds, &pairs, &pair_members, &mut routes)?;
+                    for (pair, result) in pairs.into_iter().zip(laid) {
+                        for member in pair_members[pair] {
+                            self.metrics.passes.record(request.nets[member].pass);
+                            let id = &request.differential_pairs[pair].id;
+                            unresolved[member] = result
+                                .reason
+                                .map(|reason| format!("The pair {id} was not routed: {reason}"));
+                            self.evidence[member].budget_limited =
+                                result.reason == Some(PairFailure::SearchBudget);
+                        }
+                        pair_results.push(result);
+                        pair_order.push(pair_members[pair]);
+                    }
                 }
-                pair_attempted[pair_index] = true;
-                let pair = &request.differential_pairs[pair_index];
-                let members = pair_members[pair_index];
-                for member in members {
-                    start(&request.nets[member], progress);
-                }
-                let (result, copper) =
-                    differential::route(&active, pair, members, &routes, &self.stop);
-                if self.stop.cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                for member in members {
-                    self.metrics.passes.record(request.nets[member].pass);
-                    self.metrics.net_attempts += 1;
-                    self.metrics.connection_attempts += 1;
-                    unresolved[member] = result
-                        .reason
-                        .map(|reason| format!("The pair {} was not routed: {reason}", pair.id));
-                    self.evidence[member].budget_limited =
-                        result.reason == Some(PairFailure::SearchBudget);
-                }
-                if let Some([positive, negative]) = copper {
-                    routes[members[0]] = Some(positive);
-                    routes[members[1]] = Some(negative);
-                }
-                pair_results.push(result);
-                pair_order.push(members);
                 continue;
             }
             let batch_limit = remaining
@@ -1091,12 +1094,75 @@ impl Job {
                 progress,
             );
         }
+        let more: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let net = &request.nets[index];
+                unresolved[index].is_some()
+                    && pair_for_net[index].is_none()
+                    && net.fallback_layers.is_some()
+            })
+            .collect();
+        if !more.is_empty() {
+            let mut wide = active.request.clone();
+            for &index in &more {
+                let net = &mut wide.nets[index];
+                net.allowed_layers = net.fallback_layers.take();
+            }
+            let wide = Prepared::new(&wide);
+            self.failed_repairs.clear();
+            for index in more {
+                if self.stop.finished() {
+                    break;
+                }
+                self.try_again(&wide, bounds, index, &mut routes, &mut unresolved)?;
+                if request.max_ripups > 0
+                    && unresolved[index].is_some()
+                    && self.reroute(&wide, bounds, index, &mut routes)?
+                {
+                    unresolved[index] = None;
+                }
+            }
+        }
         if self.stop.cancelled() {
             return Err(Error::Cancelled);
         }
         let routed: Vec<bool> = unresolved.iter().map(Option::is_none).collect();
-        let (length_matches, length_tuning) =
-            length::match_lengths(&active, &pair_members, &mut routes, &mut unresolved);
+        let mut pair_lengths = HashMap::new();
+        for (result, members) in pair_results.iter().zip(&pair_order) {
+            let lengths = [result.positive_length_nm, result.negative_length_nm];
+            for (net, length) in members.iter().zip(lengths) {
+                pair_lengths.extend(length.map(|length| (*net, length)));
+            }
+        }
+        let mut stretched: Vec<(usize, DifferentialPairResult)> = Vec::new();
+        let (length_matches, length_tuning) = length::match_lengths(
+            &active,
+            &pair_members,
+            &mut pair_lengths,
+            &mut |routes, pair, within| {
+                let nets = pair_members[pair];
+                let laid = self.route_pair(&active, bounds, pair, nets, routes, within);
+                let (result, copper) = laid.ok()?;
+                let lengths = [result.positive_length_nm?, result.negative_length_nm?];
+                stretched.push((pair, result));
+                Some((copper?, lengths))
+            },
+            &mut routes,
+            &mut unresolved,
+        );
+        for (result, members) in pair_results.iter_mut().zip(&pair_order) {
+            let lengths = members.map(|net| pair_lengths.get(&net).copied());
+            // A group that failed goes back to what was there before.
+            let now = stretched.iter().rev().find(|(pair, stretched)| {
+                pair_members[*pair] == *members
+                    && [stretched.positive_length_nm, stretched.negative_length_nm] == lengths
+            });
+            if let Some((_, stretched)) = now {
+                *result = stretched.clone();
+            }
+        }
         for (result, members) in pair_results.iter_mut().zip(&pair_order) {
             if result.reason.is_none() && routes[members[0]].is_none() {
                 result.status = PairStatus::Unresolved;
@@ -1144,6 +1210,12 @@ impl Job {
         } else {
             Vec::new()
         };
+        let mut quality_routes = quality_routes;
+        for route in &mut quality_routes {
+            if let Some(net) = request.nets.iter().find(|net| net.name == route.net) {
+                narrow(net, &mut route.tracks);
+            }
+        }
         let mut reply = Reply {
             version: VERSION,
             backend,
@@ -1187,6 +1259,7 @@ impl Job {
             };
             if let Some(mut copper) = routes[index].take() {
                 reply.metrics.routed_nets += usize::from(!copper.incomplete);
+                narrow(net, &mut copper.tracks);
                 reply.tracks.append(&mut copper.tracks);
                 reply.vias.append(&mut copper.vias);
                 reply.decoupling.append(&mut copper.decoupling);
@@ -1212,6 +1285,206 @@ impl Job {
         }
         reply.metrics.elapsed_ms = started.elapsed().as_millis();
         Ok(reply)
+    }
+
+    /// Lays all pairs, in this order. When some do not fit, they go first in another round.
+    fn lay_pairs(
+        &mut self,
+        board: &Prepared<'_>,
+        bounds: Bounds,
+        pairs: &[usize],
+        members: &[[usize; 2]],
+        routes: &mut [Option<Copper>],
+    ) -> Result<Vec<DifferentialPairResult>, Error> {
+        type Laid = (DifferentialPairResult, Option<[Copper; 2]>);
+        // Another round is only for boards that take little time.
+        let rounds = self.stop.within(Some(PAIR_TIME_LIMIT_MS));
+        let mut best: Option<Vec<(usize, Laid)>> = None;
+        let mut order = pairs.to_vec();
+        for _ in 0..PAIR_ROUNDS {
+            let mut laid: Vec<(usize, Laid)> = Vec::new();
+            for &pair in &order {
+                if self.stop.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let nets = members[pair];
+                self.metrics.net_attempts += nets.len();
+                self.metrics.connection_attempts += nets.len();
+                let (result, copper) =
+                    self.route_pair(board, bounds, pair, nets, routes, [0.0, f64::INFINITY])?;
+                for (net, copper) in nets.into_iter().zip(copper.iter().flatten()) {
+                    routes[net] = Some(copper.clone());
+                }
+                laid.push((pair, (result, copper)));
+            }
+            for &pair in &order {
+                for net in members[pair] {
+                    routes[net] = None;
+                }
+            }
+            let failed = |laid: &[(usize, Laid)]| -> Vec<usize> {
+                let open = laid.iter().filter(|(_, (_, copper))| copper.is_none());
+                open.map(|(pair, _)| *pair).collect()
+            };
+            let open = failed(&laid);
+            if best
+                .as_ref()
+                .is_none_or(|best| open.len() < failed(best).len())
+            {
+                best = Some(laid);
+            }
+            // The first one has no other pair in its way.
+            let first = open.iter().zip(&order).all(|(open, laid)| open == laid);
+            if first || rounds.finished() {
+                break;
+            }
+            order.retain(|pair| !open.contains(pair));
+            order.splice(0..0, open);
+        }
+        let mut results: Vec<(usize, DifferentialPairResult)> = Vec::new();
+        for (pair, (result, copper)) in best.into_iter().flatten() {
+            for (net, copper) in members[pair].into_iter().zip(copper.into_iter().flatten()) {
+                routes[net] = Some(copper);
+            }
+            results.push((pair, result));
+        }
+        results.sort_by_key(|(pair, _)| pairs.iter().position(|other| other == pair));
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Lays one pair, with the lengths of both nets within its own limits and `within`.
+    fn route_pair(
+        &mut self,
+        board: &Prepared<'_>,
+        bounds: Bounds,
+        pair: usize,
+        nets: [usize; 2],
+        routes: &[Option<Copper>],
+        within: [f64; 2],
+    ) -> Result<(DifferentialPairResult, Option<[Copper; 2]>), Error> {
+        let request = board.request;
+        let pair = &request.differential_pairs[pair];
+        if self.stop.ended() {
+            return Ok((
+                differential::unresolved(pair, PairFailure::SearchBudget),
+                None,
+            ));
+        }
+        let (mut result, copper) =
+            differential::route(board, pair, nets, routes, within, &self.stop);
+        let hopeless = [PairFailure::ExistingPairCopper, PairFailure::SearchBudget];
+        if copper.is_some()
+            || result
+                .reason
+                .is_some_and(|reason| hopeless.contains(&reason))
+        {
+            return Ok((result, copper));
+        }
+        let mut limits = differential::limits(pair);
+        limits.least = limits.least.max(within[0]);
+        limits.most = limits.most.min(within[1]);
+        let laid = coupled::route(request, pair, nets, routes, limits, &self.stop);
+        let mut laid = match laid {
+            Ok(laid) => laid,
+            Err(reason) => {
+                result.reason = Some(reason);
+                return Ok((result, None));
+            }
+        };
+        let mut joined = false;
+        for (order, on_tracks) in [
+            ([0, 1], false),
+            ([1, 0], false),
+            ([0, 1], true),
+            ([1, 0], true),
+        ] {
+            let mut copper = laid.copper.clone();
+            joined = true;
+            for member in order {
+                joined = joined
+                    && self.join_rest(
+                        board,
+                        bounds,
+                        (nets, member),
+                        &laid.rest[member],
+                        &mut copper,
+                        routes,
+                        on_tracks,
+                    )?;
+            }
+            if joined {
+                laid.copper = copper;
+                break;
+            }
+        }
+        if !joined {
+            result.reason = Some(PairFailure::PairPadsNotJoined);
+            return Ok((result, None));
+        }
+        let first = laid.copper[0].tracks.first().map(|track| &track.layer);
+        let mut tracks = laid.copper.iter().flat_map(|copper| &copper.tracks);
+        result.layer = first
+            .filter(|layer| tracks.all(|track| track.layer == **layer))
+            .cloned();
+        let [positive, negative] = laid.lengths;
+        result.status = PairStatus::Routed;
+        result.reason = None;
+        result.positive_length_nm = Some(positive);
+        result.negative_length_nm = Some(negative);
+        result.skew_nm = Some((positive - negative).abs());
+        Ok((result, Some(laid.copper)))
+    }
+
+    /// Joins the groups without a partner to the others as in any other net.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "all of them describe one net of the job"
+    )]
+    fn join_rest(
+        &mut self,
+        board: &Prepared<'_>,
+        bounds: Bounds,
+        (nets, member): ([usize; 2], usize),
+        rest: &[usize],
+        copper: &mut [Copper; 2],
+        routes: &[Option<Copper>],
+        on_tracks: bool,
+    ) -> Result<bool, Error> {
+        if rest.is_empty() {
+            return Ok(true);
+        }
+        let net = nets[member];
+        let mut rejoin = board.request.clone();
+        let mut groups = vec![Vec::new()];
+        for (index, group) in std::mem::take(&mut rejoin.nets[net].groups)
+            .into_iter()
+            .enumerate()
+        {
+            if rest.contains(&index) {
+                groups.push(group);
+            } else {
+                groups[0].extend(group);
+            }
+        }
+        if on_tracks {
+            let near: Vec<Point> = groups
+                .iter()
+                .skip(1)
+                .flatten()
+                .map(Terminal::position)
+                .collect();
+            let points = track_points(&copper[member].tracks, &near);
+            groups[0].extend(points);
+            rejoin.grid_nm = (rejoin.grid_nm / 2).max(rejoin.grid_nm.min(LEAST_GRID));
+        }
+        rejoin.nets[net].groups = groups;
+        let mut others = routes.to_vec();
+        others[net] = None;
+        others[nets[1 - member]] = Some(copper[1 - member].clone());
+        let (more, reason) = self.finish_net(&Prepared::new(&rejoin), bounds, net, &others)?;
+        copper[member].tracks.extend(more.tracks);
+        copper[member].vias.extend(more.vias);
+        Ok(reason.is_none())
     }
 
     /// Routes an open net again and keeps what gets further than before.
@@ -2430,7 +2703,7 @@ fn peers_clear(
 }
 
 fn copper_clear(request: &Request, net: &Net, geometry: &Geometry<'_>, copper: &Copper) -> bool {
-    routing_geometry_legal(request, &copper.tracks, &copper.vias)
+    (copper.off_grid || routing_geometry_legal(request, &copper.tracks, &copper.vias))
         && copper.tracks.iter().all(|track| {
             let layer = request
                 .layers
@@ -2519,6 +2792,21 @@ fn route_window<'a>(
         .map(|terminal| terminal.position())
         .collect();
     (Bounds::polygon(&positions).grow(expansion), start, end)
+}
+
+/// Gives the tracks the width that their net has on each layer. The search uses the widest one.
+fn narrow(net: &Net, tracks: &mut [Track]) {
+    if net.layer_widths_nm.is_empty() {
+        return;
+    }
+    for track in tracks {
+        track.width_nm = net.width_on(&track.layer);
+    }
+}
+
+fn distance_between(a: Point, b: Point) -> f64 {
+    let [x, y] = [0, 1].map(|axis| (b[axis] - a[axis]) as f64);
+    x.hypot(y)
 }
 
 fn distance(a: &Terminal, b: &Terminal) -> i64 {
@@ -2895,4 +3183,37 @@ fn both_rounds_of_a_net_share_its_grid_nodes() {
             assert_eq!(job.evidence[0].budget_limited, !routed);
         }
     }
+}
+
+/// A finer grid than this takes too long.
+const LEAST_GRID: i64 = 25_000;
+
+/// Places on tracks near some pads where another track may begin.
+fn track_points(tracks: &[Track], near: &[Point]) -> Vec<Terminal> {
+    const EVERY: f64 = 400_000.0;
+    const REACH: f64 = 3_000_000.0;
+    let mut points = Vec::new();
+    for track in tracks {
+        let long = distance_between(track.start, track.end);
+        let steps = (long / EVERY).ceil().max(1.0) as i64;
+        for step in 0..=steps {
+            let part = step as f64 / steps as f64;
+            let at = [0, 1].map(|axis| {
+                let [a, b] = [track.start[axis], track.end[axis]].map(|n| n as f64);
+                (a + (b - a) * part).round() as i64
+            });
+            if near.iter().any(|&pad| distance_between(pad, at) < REACH) {
+                points.push(Terminal {
+                    x_nm: at[0],
+                    y_nm: at[1],
+                    layers: vec![track.layer.clone()],
+                    via_only: false,
+                    pad_id: None,
+                    breakout_axis: None,
+                    fanout: None,
+                });
+            }
+        }
+    }
+    points
 }

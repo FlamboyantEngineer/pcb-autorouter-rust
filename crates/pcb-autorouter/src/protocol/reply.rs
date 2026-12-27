@@ -210,7 +210,7 @@ pub struct DifferentialPairResult {
     pub status: PairStatus,
     /// Why it failed.
     pub reason: Option<PairFailure>,
-    /// Layer of both nets.
+    /// Layer of both nets. `None` when they change layer.
     pub layer: Option<String>,
     /// Length of the positive net, with the rest of the way inside its pads and its
     /// [`length_offset_nm`](super::Net::length_offset_nm).

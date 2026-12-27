@@ -61,6 +61,10 @@ pub struct Request {
     pub layers: Vec<String>,
     /// The layers new tracks may use.
     pub routing_layers: Vec<String>,
+    /// How deep each of the `layers` lies, for the length of tracks that change layer. Empty: a change of layer adds
+    /// no length.
+    #[serde(default)]
+    pub layer_heights_nm: Vec<i64>,
     /// The board edge.
     pub outline: Polygon,
     /// Holes in the board area.
@@ -141,6 +145,7 @@ impl Request {
             edge_clearance_nm: 0,
             routing_layers: layers.clone(),
             layers,
+            layer_heights_nm: Vec::new(),
             outline,
             cutouts: Vec::new(),
             obstacles: Vec::new(),
@@ -194,7 +199,7 @@ fn default_ripups() -> usize {
     3
 }
 
-/// Two nets that run side by side on one layer.
+/// Two nets that run side by side.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct DifferentialPair {
     /// Any unique name of at most 128 bytes.
@@ -205,6 +210,9 @@ pub struct DifferentialPair {
     pub negative_net: String,
     /// Space between the two tracks, edge to edge.
     pub gap_nm: i64,
+    /// Other spaces on some layers, by layer name.
+    #[serde(default)]
+    pub layer_gaps_nm: BTreeMap<String, i64>,
     /// Length both nets should have.
     #[serde(default)]
     pub target_length_nm: Option<i64>,
@@ -462,6 +470,9 @@ pub struct Net {
     pub pass: Pass,
     /// Track width.
     pub width_nm: i64,
+    /// Smaller widths on some layers, by layer name, such as those that give the same impedance.
+    #[serde(default)]
+    pub layer_widths_nm: BTreeMap<String, i64>,
     /// Clearance to other nets.
     pub clearance_nm: i64,
     /// Copper diameter of new vias.
@@ -471,6 +482,9 @@ pub struct Net {
     /// Layers for its tracks. `None`: all [`Request::routing_layers`].
     #[serde(default)]
     pub allowed_layers: Option<Vec<String>>,
+    /// Layers for its tracks when `allowed_layers` leave no way.
+    #[serde(default)]
+    pub fallback_layers: Option<Vec<String>>,
     /// The islands to join. The terminals of one group are already connected with each other.
     pub groups: Vec<Vec<Terminal>>,
     /// Supply pins to connect to their capacitor first.
@@ -480,6 +494,13 @@ pub struct Net {
     /// [`Request::differential_pairs`].
     #[serde(default)]
     pub length_offset_nm: i64,
+}
+
+impl Net {
+    pub(crate) fn width_on(&self, layer: &str) -> i64 {
+        let own = self.layer_widths_nm.get(layer).copied();
+        own.unwrap_or(self.width_nm)
+    }
 }
 
 /// A supply pin and its capacitor: they are joined on their own layer, then fed from the rail.

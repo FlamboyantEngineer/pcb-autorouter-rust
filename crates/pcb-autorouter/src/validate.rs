@@ -13,6 +13,7 @@ const MAX_SIZE: i64 = 20_000_000;
 /// Widths and diameters.
 const SIZE: RangeInclusive<i64> = 1..=MAX_SIZE;
 const CLEARANCE: RangeInclusive<i64> = 0..=MAX_SIZE;
+const HEIGHT: RangeInclusive<i64> = 0..=100_000_000;
 const LENGTH: RangeInclusive<i64> = 0..=2 * MAX_COORD;
 const MAX_LAYERS: usize = 32;
 const MAX_CORNERS: usize = 65_536;
@@ -145,6 +146,20 @@ pub(crate) fn validate(request: &Request) -> Result<(), Invalid> {
     for step in request.via_grid_nm.into_iter().flatten() {
         within("via_grid_nm", step, &(1..=MAX_COORD)).map_err(of(Part::ViaGrid))?;
     }
+    let heights = &request.layer_heights_nm;
+    check(
+        heights.is_empty() || heights.len() == request.layers.len(),
+        || {
+            format!(
+                "layer_heights_nm has {} entries and has to have one for each layer",
+                heights.len()
+            )
+        },
+    )
+    .map_err(of(Part::LayerHeights))?;
+    for &height in heights {
+        within("layer_heights_nm", height, &HEIGHT).map_err(of(Part::LayerHeights))?;
+    }
     for (field, value, range) in [
         (
             Part::EdgeClearance,
@@ -262,7 +277,7 @@ pub(crate) fn validate(request: &Request) -> Result<(), Invalid> {
                     format!("the net {} is in a pair twice", shown(net))
                 })?;
             }
-            differential_pair(pair)
+            differential_pair(pair, &layers)
         },
     )?;
     at_most(
@@ -397,7 +412,15 @@ fn rules(net: &Net, layers: &HashSet<&String>, routes: &HashSet<&String>) -> Che
         format!("its via drill of {drill} nm is not smaller than the via of {diameter} nm")
     })?;
     within("its length offset", net.length_offset_nm, &(0..=MAX_COORD))?;
-    for layer in net.allowed_layers.iter().flatten() {
+    for (layer, &width) in &net.layer_widths_nm {
+        known(layers, layer)?;
+        within("its width on a layer", width, &(1..=net.width_nm))?;
+    }
+    for layer in [&net.allowed_layers, &net.fallback_layers]
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         check(routes.contains(layer), || {
             format!("its layer {} is not in routing_layers", shown(layer))
         })?;
@@ -460,8 +483,12 @@ fn terminal(end: &Terminal, layers: &HashSet<&String>) -> Check {
     Ok(())
 }
 
-fn differential_pair(pair: &DifferentialPair) -> Check {
+fn differential_pair(pair: &DifferentialPair, layers: &HashSet<&String>) -> Check {
     within("its gap", pair.gap_nm, &SIZE)?;
+    for (layer, &gap) in &pair.layer_gaps_nm {
+        known(layers, layer)?;
+        within("its gap on a layer", gap, &SIZE)?;
+    }
     for (what, limit) in [
         ("its target length", pair.target_length_nm),
         ("its length tolerance", pair.length_tolerance_nm),

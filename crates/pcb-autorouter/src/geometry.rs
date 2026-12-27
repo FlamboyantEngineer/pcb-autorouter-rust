@@ -8,7 +8,7 @@ use crate::protocol::{
     Via,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     pub min: Point,
     pub max: Point,

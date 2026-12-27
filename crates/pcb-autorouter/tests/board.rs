@@ -319,6 +319,7 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
         target: None,
         max: Some(mm(50.0)),
         tolerance: None,
+        within_pairs: false,
         min_delay_ps: None,
         max_delay_ps: None,
         enabled: true,
@@ -332,7 +333,7 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
     assert_eq!(limits.len(), 1);
     assert_eq!(
         (&*limits[0].nets[0], limits[0].max_length_nm),
-        ("L", Some(mm(50.0)))
+        ("L", Some(mm(49.9)))
     );
     let ids: Vec<usize> = skipped.iter().map(|skipped| skipped.net).collect();
     assert_eq!(ids, [0, 1]);
@@ -344,7 +345,7 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
     });
     let pair = &coupled.request.differential_pairs[0];
     assert_eq!((&*pair.positive_net, &*pair.negative_net), ("D+", "D-"));
-    assert_eq!(pair.max_length_nm, Some(mm(50.0)));
+    assert_eq!(pair.max_length_nm, Some(mm(49.9)));
     assert_eq!(coupled.skipped, []);
 
     let single = plan(BoardOptions {
@@ -532,8 +533,8 @@ fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
     board.length_rules = vec![matched(vec![0, 1])];
     let (plan, reply) = step(&mut board, vec![1]);
     let group = &plan.request.length_matches[0];
-    assert_eq!(group.min_length_nm, Some(mm(15.8)));
-    assert_eq!(group.max_length_nm, Some(mm(16.2)));
+    assert_eq!(group.min_length_nm, Some(mm(15.85)));
+    assert_eq!(group.max_length_nm, Some(mm(16.15)));
     assert_eq!(reply.unresolved, []);
     assert_eq!(reply.length_tuning.len(), 1);
 

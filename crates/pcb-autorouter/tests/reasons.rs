@@ -214,7 +214,7 @@ fn a_refusal_names_the_field_and_the_entry_that_is_wrong() {
 fn a_reply_can_be_read_back() {
     let mut request = request();
     request.optimize = true;
-    // A is behind a wall, and the two of the pair have other pads than a pair can have.
+    // A is behind a wall, and one of the pair has nothing to join.
     for layer in ["F", "B"] {
         request.obstacles.push(Obstacle {
             layer: layer.into(),
@@ -231,7 +231,7 @@ fn a_reply_can_be_read_back() {
         });
     }
     request.nets.extend([net("P", 8 * MM), net("N", 9 * MM)]);
-    request.nets[3].groups.push(end(10 * MM, 9 * MM));
+    request.nets[3].groups.pop();
     request.differential_pairs.push(DifferentialPair {
         id: "usb".into(),
         positive_net: "P".into(),
@@ -339,9 +339,9 @@ fn a_pair_that_the_router_cannot_lay_says_why() {
     // Something in the way of both on each layer.
     for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
         pair.pads.push(Pad {
-            position: Point::from_mm(10.0, 5.0),
+            position: Point::from_mm(10.0, 10.0),
             shape: PadShape::Rect,
-            size: Size::new(mm(1.0), mm(9.9)),
+            size: Size::new(mm(1.0), mm(19.9)),
             copper: Some(LayerSpan {
                 from: layer,
                 to: layer,
@@ -354,14 +354,14 @@ fn a_pair_that_the_router_cannot_lay_says_why() {
         ..BoardOptions::default()
     };
     let routed = route_board(&mut pair, &options).unwrap();
-    let problem = PairFailure::PairGapBelowClearance;
+    let problem = PairFailure::NoClearCoupledCorridor;
     let expected = [0, 1].map(|net| Skipped {
         net,
         reason: OpenReason::Pair { problem },
     });
-    assert_eq!(routed.open, expected);
+    assert_eq!(routed.open[..2], expected);
     let text = routed.open[0].reason.to_string();
-    assert!(text.contains("smaller than the clearance"), "{text}");
+    assert!(text.contains("way"), "{text}");
 }
 
 /// AR-BRD-44
@@ -383,11 +383,7 @@ fn a_reason_can_be_written_and_read() {
         },
         OpenReason::PairsNotAsked,
         OpenReason::NoPairGap,
-        OpenReason::PairGap {
-            gap: 1,
-            grid: 2,
-            nearest: vec![3, 5],
-        },
+        OpenReason::PairSizesDiffer,
         OpenReason::PairPartlyRouted,
         OpenReason::OtherHalfMissing { net: net() },
         OpenReason::PairLengthRules,

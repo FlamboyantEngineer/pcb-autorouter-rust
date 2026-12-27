@@ -8,7 +8,8 @@ use ecad_model::board::{Board, Component, Net, Pad, PadShape};
 use ecad_model::geometry::{Contour, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::{
-    BoardOptions, NetSelect, NoConnection, OpenReason, PackageKind, Pairs, Plan, route_board,
+    BoardOptions, NetSelect, NoConnection, OpenReason, PackageKind, Pairs, Plan, SizeProblem,
+    route_board,
 };
 use pcb_autorouter::{Fanout, Request};
 
@@ -95,7 +96,7 @@ fn each_pair_has_the_gap_of_its_class_unless_one_is_given_for_all() {
 
 /// AR-BRD-45
 #[test]
-fn a_gap_off_the_grid_is_told_with_those_that_fit_and_a_finer_grid_takes_it() {
+fn a_gap_off_the_grid_is_kept() {
     let mut board = pairs([0.1524, 0.1524]);
     let mut options = BoardOptions {
         nets: NetSelect::Class("Usb".into()),
@@ -103,20 +104,14 @@ fn a_gap_off_the_grid_is_told_with_those_that_fit_and_a_finer_grid_takes_it() {
         ..BoardOptions::default()
     };
     options.rules.clearance = mm(0.15);
-    let routed = route_board(&mut board.clone(), &options).unwrap();
-    let expected = OpenReason::PairGap {
-        gap: 152_400,
-        grid: 10_000,
-        nearest: vec![150_000, 160_000],
-    };
-    assert_eq!(routed.open.len(), 2);
-    assert_eq!(routed.open[0].reason, expected);
-    let text = expected.to_string();
-    assert!(text.ends_with("0.15 mm and 0.16 mm"), "{text}");
-
-    options.track_grid = Some([400, 400]);
     let routed = route_board(&mut board, &options).unwrap();
     assert_eq!(routed.open, []);
+    assert_eq!(routed.reply.differential_pairs.len(), 1);
+
+    options.pairs = Pairs::Coupled { gap: Some(0) };
+    let plan = Plan::new(&pairs([0.2, 0.3]), &options).unwrap();
+    let problem = SizeProblem::Gap { gap: 0 };
+    assert_eq!(plan.skipped[0].reason, OpenReason::Sizes { problem });
 }
 
 /// The two boards make the same job, apart from the names.

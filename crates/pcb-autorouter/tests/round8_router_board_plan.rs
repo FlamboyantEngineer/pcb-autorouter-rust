@@ -615,7 +615,7 @@ fn one_length_rule_of_a_kind_applies_to_a_net() {
             .iter()
             .map(|group| group.max_length_nm)
             .collect();
-        assert_eq!(limits, [Some(mm(expected))]);
+        assert_eq!(limits, [Some(mm(expected - 0.1))]);
     }
     // Each kind has its own, and so does each net.
     let mut board = two();
@@ -641,9 +641,9 @@ fn one_length_rule_of_a_kind_applies_to_a_net() {
     assert_eq!(
         groups,
         [
-            ("A".to_owned(), Some(mm(40.0))),
+            ("A".to_owned(), Some(mm(39.9))),
             ("A B".to_owned(), None),
-            ("B".to_owned(), Some(mm(30.0))),
+            ("B".to_owned(), Some(mm(29.9))),
         ]
     );
 }
@@ -722,19 +722,12 @@ fn a_matched_group_can_have_half_of_a_pair() {
     assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
     assert_eq!(reply.length_tuning[0].net, "DQ");
 
-    // The single net has no track layer in common, so there is no group, and the pair is as it was.
-    board.pads.truncate(5);
-    board.pads.push(Pad {
-        copper: Some(LayerSpan {
-            from: Layer::BOTTOM_COPPER,
-            to: Layer::BOTTOM_COPPER,
-        }),
-        ..pad(2, 17.0, 8.0)
-    });
+    // The single net joins three pads, so it has no length, and the pair waits for it.
+    board.pads.push(pad(2, 10.0, 8.0));
     let plan = Plan::new(&board, &options).unwrap();
-    assert_eq!(plan.request.differential_pairs.len(), 1);
+    assert_eq!(plan.request.differential_pairs, []);
     let open: Vec<_> = plan.skipped.iter().map(|skipped| skipped.net).collect();
-    assert_eq!(open, [single]);
+    assert_eq!(open, [0, 1, single]);
 }
 
 /// AR-BRD-4

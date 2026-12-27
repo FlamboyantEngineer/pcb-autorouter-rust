@@ -71,11 +71,10 @@ pub enum Pairs {
     /// Leave them open. [`Plan::skipped`] names them.
     #[default]
     Skip,
-    /// Side by side, with a space between the tracks. The space and a track width together must be
-    /// a multiple of the grid for track corners, see [`BoardOptions::track_grid`].
+    /// Side by side, with a space between the tracks.
     Coupled {
         /// The space of all pairs, edge to edge, in nanometres. `None`: that of the class of each pair in
-        /// [`BoardOptions::class_gaps`].
+        /// [`BoardOptions::class_gaps`], or else the width and the space in the [rules](NetRule::pair) of its nets.
         gap: Option<i64>,
     },
     /// As two nets that have nothing to do with each other.
@@ -146,8 +145,8 @@ pub struct BoardOptions {
     pub packages: BTreeMap<ComponentId, PackageKind>,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
-    /// Tracks with a set impedance, by net name.
-    pub impedance: BTreeMap<String, Impedance>,
+    /// Nets with a set impedance, by name, with the sizes for each layer that they may use.
+    pub impedance: BTreeMap<String, Vec<Impedance>>,
     /// Do not look at the length rules of the board, except for pairs.
     pub ignore_length_rules: bool,
     /// Where the search runs.
@@ -238,10 +237,13 @@ impl BoardOptions {
     /// Gives the tracks of all nets this width, in nanometres, whatever their class or their own sizes say. Those with
     /// an [`impedance`](Self::impedance) keep the width of that.
     pub fn set_width(&mut self, width: i64) {
-        self.rules.track_width = width;
         let own = self.class_rules.values_mut();
-        for rules in own.chain(self.net_rules.values_mut()) {
+        let own = own.chain(self.net_rules.values_mut());
+        for rules in std::iter::once(&mut self.rules).chain(own) {
             rules.track_width = width;
+            if let Some(pair) = &mut rules.pair {
+                pair.width = width;
+            }
         }
     }
 }
@@ -392,6 +394,13 @@ impl<'a> Planner<'a> {
         request.track_grid_nm = options.track_grid.or(finer);
         request.grid_origin_nm = point(options.grid_origin);
         request.edge_clearance_nm = options.edge_clearance;
+        let heights = ecad_model::length::copper_heights(board);
+        let depth = |layer: &Layer| {
+            let found = heights.iter().find(|(other, _)| other == layer);
+            found.map(|(_, depth)| depth.round() as i64)
+        };
+        let depths: Option<Vec<i64>> = layers.iter().map(depth).collect();
+        request.layer_heights_nm = depths.unwrap_or_default();
         request.min_hole_to_hole_nm = options.hole_to_hole;
         request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
@@ -1001,7 +1010,6 @@ impl<'a> Planner<'a> {
         self.nets()?;
         self.pairs();
         self.impedances();
-        self.pair_grid();
         self.length_rules();
         self.pours();
         self.capacitors();
@@ -1284,15 +1292,10 @@ impl<'a> Planner<'a> {
                     .iter()
                     .position(|net| net.name == name && !name.is_empty())
             });
-            let gap = match self.options.pairs {
-                Pairs::Coupled { gap } => gap.or_else(|| self.gap(members)),
-                Pairs::Skip | Pairs::Single => None,
-            };
-            let reason = match (gap, nets) {
+            let reason = match (self.options.pairs, nets) {
                 (_, [None, None]) => continue,
-                (None, _) if self.options.pairs == Pairs::Skip => OpenReason::PairsNotAsked,
-                (None, _) => OpenReason::NoPairGap,
-                (Some(gap), [Some(positive), Some(negative)])
+                (Pairs::Skip | Pairs::Single, _) => OpenReason::PairsNotAsked,
+                (Pairs::Coupled { .. }, [Some(positive), Some(negative)])
                     if members.iter().all(|&member| used.insert(member)) =>
                 {
                     let copper = self
@@ -1302,7 +1305,7 @@ impl<'a> Planner<'a> {
                     if copper {
                         OpenReason::PairPartlyRouted
                     } else {
-                        let result = self.couple(&pair, gap, [positive, negative]);
+                        let result = self.couple(&pair, [positive, negative]);
                         if let Err(reason) = result {
                             for member in members {
                                 self.skip(member, &reason);
@@ -1334,51 +1337,57 @@ impl<'a> Planner<'a> {
             .copied()
     }
 
-    /// Leaves out pairs whose two tracks cannot both have their corners on the grid.
-    fn pair_grid(&mut self) {
-        let mut wrong = Vec::new();
-        for pair in &self.request.differential_pairs {
-            let nets = [&pair.positive_net, &pair.negative_net];
-            let own = self
-                .request
-                .nets
-                .iter()
-                .filter(|net| nets.contains(&&net.name));
-            let sizes: Vec<_> = own.map(|net| (net.width_nm, net.clearance_nm)).collect();
-            let widths: i64 = sizes.iter().map(|(width, _)| (width + 1) / 2).sum();
-            let clearance = sizes.iter().map(|size| size.1).max().unwrap_or_default();
-            let pitch = self.request.track_pitch();
-            let spacing = pair.gap_nm + widths;
-            if !(1..=MAX_TRACK).contains(&pair.gap_nm)
-                || pitch.iter().any(|step| spacing % step == 0)
-            {
-                continue;
-            }
-            let step = pitch[0].min(pitch[1]);
-            let below = spacing - spacing % step - widths;
-            let nearest = [below, below + step].into_iter();
-            let reason = OpenReason::PairGap {
-                gap: pair.gap_nm,
-                grid: step,
-                nearest: nearest
-                    .filter(|gap| (clearance.max(1)..=MAX_TRACK).contains(gap))
-                    .collect(),
-            };
-            wrong.extend(nets.map(|net| (net.clone(), reason.clone())));
-        }
-        for (net, reason) in wrong {
-            self.skip_name(&net, &reason);
-        }
-    }
-
     /// Makes a pair of two nets, or says why the rules of the board do not allow it.
-    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) -> Result<(), OpenReason> {
+    fn couple(&mut self, pair: &DiffPair, nets: [usize; 2]) -> Result<(), OpenReason> {
         let members = [pair.positive, pair.negative];
+        let sizes = members.map(|member| self.rules(member).pair);
+        let gaps = nets.map(|net| {
+            let names = select::names(&self.request.nets[net].name);
+            let sizes = select::find(&self.options.impedance, &names);
+            let gap = |size: &Impedance| Some((size.layer.key(), size.gap?));
+            let sizes = sizes.into_iter().flatten();
+            sizes.filter_map(gap).collect::<BTreeMap<String, i64>>()
+        });
+        if gaps[0] != gaps[1] {
+            return Err(OpenReason::PairSizesDiffer);
+        }
+        let [layer_gaps_nm, _] = gaps;
+        let own = match self.options.pairs {
+            Pairs::Coupled { gap: Some(gap) } => Some(gap),
+            Pairs::Coupled { gap: None } | Pairs::Skip | Pairs::Single => self.gap(members),
+        };
+        let mut width = None;
+        let gap = match (own, sizes) {
+            (Some(gap), _) => gap,
+            (None, [Some(first), Some(second)]) if first == second => {
+                width = Some(first.width);
+                first.gap
+            }
+            (None, [Some(_), Some(_)]) => return Err(OpenReason::PairSizesDiffer),
+            (None, _) => *layer_gaps_nm.values().max().ok_or(OpenReason::NoPairGap)?,
+        };
+        let possible = 1..=MAX_TRACK;
+        let mut all = layer_gaps_nm.values().copied().chain([gap]);
+        let wrong = all.find(|gap| !possible.contains(gap));
+        if let Some(gap) = wrong {
+            let problem = SizeProblem::Gap { gap };
+            return Err(OpenReason::Sizes { problem });
+        }
+        if let Some(width) = width {
+            if !possible.contains(&width) {
+                let problem = SizeProblem::TrackWidth { width };
+                return Err(OpenReason::Sizes { problem });
+            }
+            for net in nets {
+                self.request.nets[net].width_nm = width;
+            }
+        }
         let mut request = DifferentialPair {
             id: format!("pair:{}", self.request.differential_pairs.len()),
             positive_net: self.request.nets[nets[0]].name.clone(),
             negative_net: self.request.nets[nets[1]].name.clone(),
             gap_nm: gap,
+            layer_gaps_nm,
             ..DifferentialPair::default()
         };
         let applied = lengths::applied(self.board);
@@ -1388,7 +1397,8 @@ impl<'a> Planner<'a> {
                 .filter(|member| governed.contains(member))
                 .count();
             let is_length = rule.kind == LengthRuleKind::Length;
-            if covered == 0 || !is_length && covered < 2 {
+            // A rule within pairs has no say over how long they are.
+            if covered == 0 || is_length && rule.within_pairs || !is_length && covered < 2 {
                 continue;
             }
             let limits =
