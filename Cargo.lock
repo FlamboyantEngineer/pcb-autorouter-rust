@@ -154,11 +154,15 @@ name = "ecad-edit"
 version = "0.1.0"
 dependencies = [
  "ecad-model",
+ "serde",
 ]
 
 [[package]]
 name = "ecad-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "equivalent"

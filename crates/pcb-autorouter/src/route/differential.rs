@@ -1,5 +1,5 @@
 use crate::geometry::{covers, distance_squared, track_segment_legal};
-use crate::protocol::{DifferentialPair, DifferentialPairResult};
+use crate::protocol::{DifferentialPair, DifferentialPairResult, PairFailure, PairStatus};
 
 use super::length::clear_of_own_copper;
 use super::{
@@ -529,8 +529,8 @@ pub(super) fn route(
         id: pair.id.clone(),
         positive_net: pair.positive_net.clone(),
         negative_net: pair.negative_net.clone(),
-        status: "unresolved",
-        reason: Some("unsupported_pair_topology"),
+        status: PairStatus::Unresolved,
+        reason: Some(PairFailure::UnsupportedPairTopology),
         layer: None,
         positive_length_nm: None,
         negative_length_nm: None,
@@ -559,7 +559,7 @@ pub(super) fn route(
             .iter()
             .any(|drill| drill.reusable && is_member(&drill.net) && !in_pad(&drill.net, drill.at))
     {
-        result.reason = Some("existing_pair_copper");
+        result.reason = Some(PairFailure::ExistingPairCopper);
         return (result, None);
     }
     let layers: Vec<_> = routing_layers(request, nets[0])
@@ -574,19 +574,19 @@ pub(super) fn route(
         })
         .collect();
     if layers.is_empty() {
-        result.reason = Some("no_common_pair_layer");
+        result.reason = Some(PairFailure::NoCommonPairLayer);
         return (result, None);
     }
     let clearance = nets[0].clearance_nm.max(nets[1].clearance_nm);
     if pair.gap_nm < clearance {
-        result.reason = Some("pair_gap_below_clearance");
+        result.reason = Some(PairFailure::PairGapBelowClearance);
         return (result, None);
     }
     let combined_radii = nets.iter().map(|net| (net.width_nm + 1) / 2).sum::<i64>();
     let center_spacing = pair.gap_nm + combined_radii;
     let pitch = request.track_pitch();
     if pitch.iter().all(|step| center_spacing % step != 0) {
-        result.reason = Some("pair_gap_off_grid");
+        result.reason = Some(PairFailure::PairGapOffGrid);
         return (result, None);
     }
     let tolerance = pair.length_tolerance_nm.unwrap_or_default();
@@ -599,7 +599,7 @@ pub(super) fn route(
             .map_or(i64::MAX, |target| target + tolerance),
     ) as f64;
     let max_skew = pair.max_skew_nm.unwrap_or(i64::MAX) as f64;
-    result.reason = Some("no_clear_coupled_corridor");
+    result.reason = Some(PairFailure::NoClearCoupledCorridor);
     let mut best = None::<Best>;
     let mut untuned_fit = false;
     let geometry = accepted_geometry(request, routes);
@@ -725,13 +725,13 @@ pub(super) fn route(
         }
     }
     if !can_leave {
-        result.reason = Some("pair_pad_off_grid");
+        result.reason = Some(PairFailure::PairPadOffGrid);
     }
     if let Some(Best {
         lengths, copper, ..
     }) = best
     {
-        result.status = "routed";
+        result.status = PairStatus::Routed;
         result.reason = None;
         result.layer = Some(copper[0].tracks[0].layer.clone());
         result.positive_length_nm = Some(lengths[0]);
@@ -740,7 +740,7 @@ pub(super) fn route(
         (result, Some(copper))
     } else {
         if untuned_fit {
-            result.reason = Some("pair_length_or_skew_unmet");
+            result.reason = Some(PairFailure::PairLengthOrSkewUnmet);
         }
         (result, None)
     }

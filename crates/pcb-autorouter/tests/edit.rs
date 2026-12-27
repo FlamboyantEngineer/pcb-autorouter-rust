@@ -250,7 +250,11 @@ fn a_net_whose_copper_was_taken_back_is_open() {
     );
     assert!(report.taken_back, "{report:?}");
     assert_eq!(router.open.keys().collect::<Vec<_>>(), ["A"]);
-    assert!(router.open["A"].contains("taken back"), "{:?}", router.open);
+    assert!(
+        router.open["A"].to_string().contains("taken back"),
+        "{:?}",
+        router.open
+    );
     assert!(router.mended.is_empty());
 }
 
@@ -265,7 +269,11 @@ fn a_net_whose_copper_was_left_out_is_open_with_the_reason() {
             .any(|c| c.net.as_deref() == Some("A"))
     );
     assert_eq!(router.open.keys().collect::<Vec<_>>(), ["A"]);
-    assert!(router.open["A"].contains("in the way"), "{:?}", router.open);
+    assert!(
+        router.open["A"].to_string().contains("in the way"),
+        "{:?}",
+        router.open
+    );
     // With all copper on the board, nothing is.
     let (router, report, now) = open_after(|_| None, 3, |_| {});
     assert_eq!(report.conflicts, []);

@@ -1,8 +1,8 @@
 //! Existing copper that makes room.
 
 use pcb_autorouter::{
-    Backend, LengthMatch, MovementGeometry, MovementItem, MovementPosition, MovementScope, Net,
-    Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
+    Backend, Failure, LengthMatch, MovementGeometry, MovementItem, MovementPosition, MovementScope,
+    Net, Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
 };
 
 const MM: i64 = 1_000_000;
@@ -161,7 +161,7 @@ fn copper_goes_back_when_the_net_that_needed_room_is_taken_out() {
         ..LengthMatch::default()
     }];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.unresolved[0].failure, "length_match");
+    assert_eq!(reply.unresolved[0].failure, Failure::LengthMatch);
     assert_eq!(reply.tracks, []);
     assert_eq!(reply.moves, []);
 }

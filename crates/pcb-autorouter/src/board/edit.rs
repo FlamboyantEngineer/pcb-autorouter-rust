@@ -6,7 +6,9 @@ use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
 use ecad_model::board::{Board, NetId};
 
-use super::{BoardOptions, NetSelect, Pass, checked, fill_pours, route_board_with};
+use super::{
+    BoardError, BoardOptions, NetSelect, OpenReason, Pass, checked, fill_pours, route_board_with,
+};
 use crate::{CancelToken, Error, Router};
 
 /// Routes a board for [`ecad_edit::run`], and routes again what did not fit in the end.
@@ -42,7 +44,7 @@ pub struct Autoroute {
     pub errors: Vec<Error>,
     /// The chosen nets that still have open connections, by name, with the reason. After [`ecad_edit::run`] this is
     /// what was planned: [`settle`](Self::settle) makes it what is on the board.
-    pub open: BTreeMap<String, String>,
+    pub open: BTreeMap<String, OpenReason>,
     /// Nets whose pour was cut and that got tracks or vias to join it again. They need not be among the chosen ones.
     pub mended: BTreeSet<String>,
     /// Stops the routing. A token stays cancelled: give a new one before the next call.
@@ -132,8 +134,8 @@ impl Named {
         let find = |pad: &PadName| pad.find(board);
         let connection = self.connection.as_ref().map(|[a, b]| {
             let end = |pad: &Option<PadName>| pad.as_ref().and_then(find);
-            let gone = || Error::Invalid("a pad of the connection is gone".to_owned());
-            Ok([end(a).ok_or_else(gone)?, end(b).ok_or_else(gone)?])
+            let gone = || Error::from(BoardError::ConnectionGone);
+            Ok::<_, Error>([end(a).ok_or_else(gone)?, end(b).ok_or_else(gone)?])
         });
         let passes = self.passes.iter();
         let capacitors = self.capacitors.iter();
@@ -193,19 +195,16 @@ impl Autoroute {
     /// arguments are those of the [`Report`](ecad_edit::Report) of a run or of a [preview](ecad_edit::preview).
     pub fn settle(&mut self, conflicts: &[Conflict], taken_back: bool) {
         let chosen = |name: &str| (self.named.as_ref()).is_some_and(|n| n.nets.contains(name));
-        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        let mut out: BTreeMap<String, OpenReason> = BTreeMap::new();
         for conflict in conflicts {
             if let Some(net) = &conflict.net {
-                let reason = format!("Its new copper was left out: {}", conflict.reason);
-                out.insert(net.clone(), reason);
+                let conflict = conflict.reason.clone();
+                out.insert(net.clone(), OpenReason::LeftOut { conflict });
             }
         }
         if taken_back {
             for net in self.laid.iter().filter_map(net_of) {
-                out.entry(net.to_owned()).or_insert_with(|| {
-                    "Its new copper was taken back, since the design tool's check found new errors"
-                        .to_owned()
-                });
+                out.entry(net.to_owned()).or_insert(OpenReason::TakenBack);
             }
         }
         for (net, reason) in out {
@@ -474,7 +473,7 @@ mod tests {
         let mut router = Autoroute::new(options);
         assert_eq!(router.route(&start).unwrap(), []);
         assert_eq!(router.open.keys().collect::<Vec<_>>(), ["N1"]);
-        assert_ne!(router.open["N1"], "");
+        assert_ne!(router.open["N1"].blockers(), []);
 
         router.cancel.cancel();
         assert_eq!(router.route(&board()), Err(Error::Cancelled));

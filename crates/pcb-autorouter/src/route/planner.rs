@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::geometry::{BlockerKey, cross};
 use crate::octilinear::{DIRECTIONS, is_segment};
-use crate::protocol::{Blocker, Fanout};
+use crate::protocol::{BlockReason, Blocker, Failure, Fanout};
 use crate::search::Frontier;
 
 use super::{
@@ -22,20 +22,20 @@ pub(super) struct Evidence {
     pub(super) frontier: usize,
     pub(super) budget_limited: bool,
     pub(super) searched: usize,
-    observed: BTreeMap<(String, Option<String>, usize, &'static str, bool), usize>,
+    observed: BTreeMap<(String, Option<String>, usize, BlockReason, bool), usize>,
     segments: BTreeMap<(String, usize, [Point; 2]), usize>,
 }
 
 impl Evidence {
-    pub(super) fn kind(&self) -> &'static str {
+    pub(super) fn kind(&self) -> Failure {
         if self.enclosed_anchors > 0 || (self.empty_anchors > 0 && self.frontier == 0) {
-            "pad_exit"
+            Failure::PadExit
         } else if self.budget_limited || (self.oversized > 0 && self.searched == 0) {
-            "search_budget"
+            Failure::SearchBudget
         } else if self.frontier > 0 {
-            "blocked_frontier"
+            Failure::BlockedFrontier
         } else {
-            "no_path"
+            Failure::NoPath
         }
     }
 
@@ -61,7 +61,7 @@ impl Evidence {
                 net: net.clone(),
                 item_id: item_id.clone(),
                 layer: request.layers[*layer].clone(),
-                reason,
+                reason: *reason,
                 hits,
             })
             .collect()

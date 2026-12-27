@@ -1,8 +1,8 @@
 //! Nets with a length to keep.
 
 use pcb_autorouter::{
-    Backend, DifferentialPair, LengthMatch, Net, Obstacle, Pass, Point, Polygon, Reply, Request,
-    Terminal, route,
+    Backend, DifferentialPair, LengthFailure, LengthMatch, LengthStatus, Net, Obstacle, Pass,
+    Point, Polygon, Reply, Request, Terminal, route,
 };
 
 const MM: i64 = 1_000_000;
@@ -61,7 +61,7 @@ fn matched(reply: &Reply) -> bool {
         && reply
             .length_matches
             .iter()
-            .all(|group| group.status == "matched")
+            .all(|group| group.status == LengthStatus::Matched)
 }
 
 #[test]
@@ -160,7 +160,10 @@ fn a_bump_adds_length_between_the_pads() {
         ..group(&["S"])
     }];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.length_matches[0].reason, Some("too_short"));
+    assert_eq!(
+        reply.length_matches[0].reason,
+        Some(LengthFailure::TooShort)
+    );
     assert_eq!(reply.tracks, []);
     // With 6 mm there is.
     let mut request = between_pads(10 * MM, [2 * MM, 2 * MM]);
@@ -272,6 +275,9 @@ fn a_single_net_gets_a_bump_beside_half_of_a_pair() {
     // The half of the pair itself gets none.
     request.length_matches = vec![within(12_500_000, 13_000_000)];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.length_matches[0].reason, Some("too_short"));
+    assert_eq!(
+        reply.length_matches[0].reason,
+        Some(LengthFailure::TooShort)
+    );
     assert_eq!(reply.length_tuning, []);
 }

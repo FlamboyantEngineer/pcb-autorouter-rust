@@ -9,7 +9,7 @@
   lost and the job goes on.
 - **AR-PRG-3** On an error it writes `{"event":"error","message":…}` to standard error and ends with code 1.
 - **AR-PRG-4** `--session-probe` prints `session-v1` and ends.
-- **AR-PRG-5** Fields of version 1 are only added, never removed or given another meaning.
+- **AR-PRG-5** The types `Request` and `Reply` of the library read and write this JSON. Fields of version 1 are only added, never removed or given another meaning.
 
 ## Session
 

@@ -9,6 +9,7 @@ mod lengths;
 mod movable;
 mod packages;
 mod pours;
+mod reason;
 mod select;
 mod shapes;
 
@@ -23,6 +24,8 @@ use ecad_model::length::infer_diff_pairs;
 use ecad_model::outline::board_regions;
 pub use ecad_model::rules::NetRule;
 use ecad_model::rules::Rules;
+
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "edit")]
 pub use edit::Autoroute;
@@ -39,6 +42,7 @@ use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
 pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
+pub use reason::{BoardError, LengthRuleProblem, OpenReason, PathProblem, SizeProblem};
 pub use select::{NetKind, NetSelect, Unmatched, UnmatchedIn, UnmatchedKind};
 use shapes::{Region, point};
 
@@ -197,12 +201,12 @@ impl BoardOptions {
 }
 
 /// A net that has open connections and is not in the job.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Skipped {
     /// The net.
     pub net: NetId,
     /// Why.
-    pub reason: String,
+    pub reason: OpenReason,
 }
 
 /// A routing job for a board.
@@ -224,7 +228,7 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the board has no outline or several, or when nothing can be routed on it.
+    /// [`Error::Board`] when the board has no outline or several, or when nothing can be routed on it.
     pub fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
         Planner::new(board, options)?.plan()
     }
@@ -304,7 +308,7 @@ struct Planner<'a> {
     /// Copper with a net.
     pieces: Vec<Piece>,
     claims: Vec<Claim>,
-    skipped: BTreeMap<NetId, String>,
+    skipped: BTreeMap<NetId, OpenReason>,
     /// Nets in one piece that only need a via to their plane.
     loose: BTreeSet<NetId>,
     kinds: Vec<NetKind>,
@@ -315,10 +319,8 @@ impl<'a> Planner<'a> {
         let layers = board.copper_layers();
         let regions = board_regions(&board.outlines, &board.cutouts);
         let [region] = regions.as_slice() else {
-            return Err(Error::Invalid(format!(
-                "the board needs one outline, it has {}",
-                regions.len()
-            )));
+            let count = regions.len();
+            return Err(BoardError::Outlines { count }.into());
         };
         let outline = &board.outlines[region.outline];
         // A notch is a cut-out that crosses the edge.
@@ -328,9 +330,7 @@ impl<'a> Planner<'a> {
             .collect();
         let edge = shapes::ring(outline);
         if edge.len() < 3 || !edge.iter().all(|&at| LIMIT.contains(at)) {
-            return Err(Error::Invalid(
-                "the board outline is not an area within 2 m of the origin".to_owned(),
-            ));
+            return Err(BoardError::OutlineShape.into());
         }
         let mut request = Request::new(edge, layers.iter().map(|layer| layer.key()).collect());
         request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
@@ -468,7 +468,7 @@ impl<'a> Planner<'a> {
         drill: &ecad_model::board::Drill,
         net: Option<NetId>,
         reusable: bool,
-        item_id: Option<&str>,
+        id: Option<&str>,
     ) {
         let net = self.name(net).to_owned();
         let at = point(at);
@@ -481,7 +481,7 @@ impl<'a> Planner<'a> {
             diameter_nm: diameter.min(2 * MAX_COORDINATE),
             reusable: reusable && !net.is_empty() && drill.slot_length.is_none(),
             net,
-            item_id: item_id.map(str::to_owned),
+            item_id: id.map(str::to_owned),
         });
     }
 
@@ -545,7 +545,7 @@ impl<'a> Planner<'a> {
                     drill,
                     pad.net,
                     full && barrel && center == pad.position,
-                    None,
+                    Some(&id),
                 );
             }
             self.piece(
@@ -773,13 +773,14 @@ impl<'a> Planner<'a> {
             if hole.drill.diameter <= 0 {
                 continue;
             }
+            let id = format!("hole:{index}");
             let polygon = shapes::hole(&hole.drill, hole.position, 0.0);
             for layer in 0..self.layers.len() {
                 if hole
                     .span
                     .is_none_or(|span| span.contains(self.layers[layer]))
                 {
-                    self.hole(&format!("hole:{index}"), layer, None, polygon.clone());
+                    self.hole(&id, layer, None, polygon.clone());
                 }
             }
             self.drill(
@@ -787,7 +788,7 @@ impl<'a> Planner<'a> {
                 &hole.drill,
                 None,
                 false,
-                None,
+                Some(&id),
             );
         }
     }
@@ -850,9 +851,7 @@ impl<'a> Planner<'a> {
 
     fn plan(mut self) -> Result<Plan, Error> {
         if self.request.routing_layers.is_empty() {
-            return Err(Error::Invalid(
-                "the board has no layer for tracks".to_owned(),
-            ));
+            return Err(BoardError::NoTrackLayer.into());
         }
         // Before anything is measured with these numbers.
         crate::validate::validate(&self.request).map_err(Error::Invalid)?;
@@ -913,7 +912,7 @@ impl<'a> Planner<'a> {
         let islands = islands::islands(&self.pieces, &self.claims);
         // Pads that should have copper, but whose shape is nothing or far away.
         let known: BTreeSet<usize> = self.pieces.iter().filter_map(|piece| piece.pad).collect();
-        let mut shapeless: BTreeSet<NetId> = BTreeSet::new();
+        let mut shapeless: BTreeMap<NetId, usize> = BTreeMap::new();
         for (index, pad) in self.board.pads.iter().enumerate() {
             let copper = self
                 .layers
@@ -924,7 +923,9 @@ impl<'a> Planner<'a> {
                 None => copper,
             };
             let there = known.contains(&index) && LIMIT.contains(point(pad.position));
-            shapeless.extend(pad.net.filter(|_| meant && !there));
+            if let Some(net) = pad.net.filter(|_| meant && !there) {
+                shapeless.entry(net).or_insert(index);
+            }
         }
         let chosen: BTreeSet<NetId> = match self.options.connection {
             Some(pads) => self.connected_net(pads)?.into_iter().collect(),
@@ -947,14 +948,15 @@ impl<'a> Planner<'a> {
                     .count()
                     > 1
             {
-                self.skipped.insert(
-                    id,
-                    "The net has no name, or shares it with another".to_owned(),
-                );
+                self.skipped.insert(id, OpenReason::NoName);
             }
-            if wanted && self.names[id].is_some() && shapeless.contains(&id) {
-                let reason = "A pad has no copper on the board".to_owned();
-                self.skipped.insert(id, reason);
+            let place = |pad: usize| self.board.pads[pad].position;
+            if wanted
+                && self.names[id].is_some()
+                && let Some(&pad) = shapeless.get(&id)
+            {
+                let at = place(pad);
+                (self.skipped).insert(id, OpenReason::PadWithoutCopper { pad, at });
                 continue;
             }
             let Some(all) = islands.get(&id).filter(|_| wanted) else {
@@ -973,9 +975,12 @@ impl<'a> Planner<'a> {
                 .iter()
                 .map(|island| self.terminals(island, &fanouts))
                 .collect();
-            if groups.iter().any(Vec::is_empty) {
-                self.skipped
-                    .insert(id, "A pad has no copper on a layer for tracks".to_owned());
+            if let Some(empty) = groups.iter().position(Vec::is_empty) {
+                let mut pads = islands[empty].iter().map(|&piece| self.pieces[piece].pad);
+                if let Some(pad) = pads.find_map(|pad| pad) {
+                    let at = place(pad);
+                    (self.skipped).insert(id, OpenReason::NoTrackLayer { pad, at });
+                }
                 continue;
             }
             let points: Vec<Vec<Point>> = groups
@@ -997,8 +1002,7 @@ impl<'a> Planner<'a> {
                 ));
             }
             if groups.len() > MAX_GROUPS || groups.iter().any(|group| group.len() > MAX_TERMINALS) {
-                self.skipped
-                    .insert(id, "The net has too many pads for one job".to_owned());
+                self.skipped.insert(id, OpenReason::TooManyPads);
                 continue;
             }
             let mut rules = self.rules(id);
@@ -1008,7 +1012,7 @@ impl<'a> Planner<'a> {
                 rules.via_drill = NetRule::default().via_drill;
             }
             if let Some(problem) = impossible(&rules) {
-                self.skipped.insert(id, problem);
+                self.skipped.insert(id, OpenReason::Sizes { problem });
                 continue;
             }
             let mut order = self.options.class_order.iter();
@@ -1074,10 +1078,7 @@ impl<'a> Planner<'a> {
     fn connected_net(&self, pads: [usize; 2]) -> Result<Option<NetId>, Error> {
         let [from, to] = pads.map(|pad| self.board.pads.get(pad).and_then(|pad| pad.net));
         if from.is_none() || from != to || pads[0] == pads[1] {
-            return Err(Error::Invalid(format!(
-                "pads {} and {} are not two pads of one net",
-                pads[0], pads[1]
-            )));
+            return Err(BoardError::Connection { pads }.into());
         }
         Ok(from)
     }
@@ -1126,10 +1127,10 @@ impl<'a> Planner<'a> {
             .collect()
     }
 
-    fn skip(&mut self, net: NetId, reason: &str) {
+    fn skip(&mut self, net: NetId, reason: &OpenReason) {
         let name = self.name(Some(net));
         if !name.is_empty() && self.request.nets.iter().any(|other| other.name == name) {
-            self.skipped.entry(net).or_insert_with(|| reason.to_owned());
+            self.skipped.entry(net).or_insert_with(|| reason.clone());
         }
     }
 
@@ -1156,7 +1157,7 @@ impl<'a> Planner<'a> {
             });
             let reason = match (gap, nets) {
                 (_, [None, None]) => continue,
-                (None, _) => "Half of a differential pair, and the options have no gap for pairs",
+                (None, _) => OpenReason::PairsNotAsked,
                 (Some(gap), [Some(positive), Some(negative)])
                     if members.iter().all(|&member| used.insert(member)) =>
                 {
@@ -1165,7 +1166,7 @@ impl<'a> Planner<'a> {
                         .iter()
                         .any(|piece| piece.pad.is_none() && members.contains(&piece.net));
                     if copper {
-                        "Half of a differential pair that is partly routed"
+                        OpenReason::PairPartlyRouted
                     } else {
                         let result = self.couple(&pair, gap, [positive, negative]);
                         if let Err(reason) = result {
@@ -1176,16 +1177,22 @@ impl<'a> Planner<'a> {
                         continue;
                     }
                 }
-                _ => "Half of a differential pair whose other half is not in the job",
+                _ => {
+                    for (member, other) in [(0, 1), (1, 0)] {
+                        let net = self.name(Some(members[other])).to_owned();
+                        self.skip(members[member], &OpenReason::OtherHalfMissing { net });
+                    }
+                    continue;
+                }
             };
             for member in members {
-                self.skip(member, reason);
+                self.skip(member, &reason);
             }
         }
     }
 
     /// Makes a pair of two nets, or says why the rules of the board do not allow it.
-    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) -> Result<(), String> {
+    fn couple(&mut self, pair: &DiffPair, gap: i64, nets: [usize; 2]) -> Result<(), OpenReason> {
         let members = [pair.positive, pair.negative];
         let mut request = DifferentialPair {
             id: format!("pair:{}", self.request.differential_pairs.len()),
@@ -1204,8 +1211,8 @@ impl<'a> Planner<'a> {
             if covered == 0 || !is_length && covered < 2 {
                 continue;
             }
-            let limits = lengths::Limits::of(rule)
-                .map_err(|reason| format!("The rule {} is not met: {reason}", rule.name))?;
+            let limits =
+                lengths::Limits::of(rule).map_err(|problem| lengths::not_kept(rule, problem))?;
             match rule.kind {
                 LengthRuleKind::Length => {
                     request.min_length_nm = request.min_length_nm.max(limits.min);
@@ -1221,7 +1228,7 @@ impl<'a> Planner<'a> {
         if let (Some(min), Some(max)) = (request.min_length_nm, request.max_length_nm)
             && min > max
         {
-            return Err("The length rules of its two nets contradict each other".to_owned());
+            return Err(OpenReason::PairLengthRules);
         }
         for net in nets {
             let offset = self.length_inside(&self.request.nets[net].groups);
@@ -1304,7 +1311,7 @@ impl<'a> Planner<'a> {
             let name = self.name(Some(net));
             let mut nets = self.request.nets.iter();
             if nets.any(|other| other.name == name && other.groups.len() == 1) {
-                self.skip(net, "There is no place for a via to its plane");
+                self.skip(net, &OpenReason::NoPlaneVia);
             }
         }
     }
@@ -1374,21 +1381,22 @@ fn regions<P: AsRef<[Point]>>(
 }
 
 /// Why no copper can have these sizes.
-fn impossible(rules: &NetRule) -> Option<String> {
+fn impossible(rules: &NetRule) -> Option<SizeProblem> {
     let size = |n: i64| (1..=MAX_TRACK).contains(&n);
-    let problem = if !size(rules.track_width) {
-        format!("a track width of {} nm", rules.track_width)
+    if !size(rules.track_width) {
+        let width = rules.track_width;
+        Some(SizeProblem::TrackWidth { width })
     } else if !(0..=MAX_TRACK).contains(&rules.clearance) {
-        format!("a clearance of {} nm", rules.clearance)
+        let clearance = rules.clearance;
+        Some(SizeProblem::Clearance { clearance })
     } else if !size(rules.via_diameter) || !(1..rules.via_diameter).contains(&rules.via_drill) {
-        format!(
-            "a via of {} nm with a hole of {} nm",
-            rules.via_diameter, rules.via_drill
-        )
+        Some(SizeProblem::Via {
+            diameter: rules.via_diameter,
+            drill: rules.via_drill,
+        })
     } else {
-        return None;
-    };
-    Some(format!("Its sizes are not possible: {problem}"))
+        None
+    }
 }
 
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {

@@ -8,7 +8,7 @@ use ecad_model::board::*;
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::*;
-use pcb_autorouter::{Error, route};
+use pcb_autorouter::{Error, LengthStatus, route};
 
 fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
@@ -224,7 +224,7 @@ fn a_connection_that_cannot_be_made_is_open() {
     for (mut board, reason) in [(paste, "no copper"), (shared, "no name")] {
         let plan = Plan::new(&board, &options).unwrap();
         assert!(
-            plan.skipped[0].reason.contains(reason),
+            plan.skipped[0].reason.to_string().contains(reason),
             "{:?}",
             plan.skipped
         );
@@ -320,7 +320,11 @@ fn a_net_in_one_piece_gets_a_via_to_its_plane() {
     wide.rules.via_diameter = mm(12.0);
     let plan = Plan::new(&board, &wide).unwrap();
     assert_eq!(job(&plan), [""; 0]);
-    assert!(plan.skipped[0].reason.contains("via"), "{:?}", plan.skipped);
+    assert!(
+        plan.skipped[0].reason.to_string().contains("via"),
+        "{:?}",
+        plan.skipped
+    );
     let routed = route_board(&mut board, &wide).unwrap();
     assert_eq!(routed.open, plan.skipped);
 }
@@ -498,7 +502,10 @@ fn a_net_that_the_board_does_not_have_is_no_net() {
 fn numbers_that_no_board_has_are_an_error() {
     let invalid = |board: &Board, options: &BoardOptions| {
         let plan = Plan::new(board, options);
-        assert!(matches!(plan, Err(Error::Invalid(_))), "{plan:?}");
+        assert!(
+            matches!(plan, Err(Error::Invalid(_) | Error::Board(_))),
+            "{plan:?}"
+        );
         let mut board = board.clone();
         assert!(route_board(&mut board, options).is_err());
     };
@@ -567,7 +574,7 @@ fn a_rule_that_nothing_can_meet_leaves_its_nets_open() {
         assert_eq!(job(&plan), ["C"]);
         assert_eq!(plan.skipped.len(), 1);
         assert!(
-            plan.skipped[0].reason.contains("rule Lengths"),
+            plan.skipped[0].reason.to_string().contains("rule Lengths"),
             "{:?}",
             plan.skipped
         );
@@ -679,7 +686,7 @@ fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
     let plan = Plan::new(&board, &options).unwrap();
     assert_eq!((plan.request.nets.len(), plan.skipped.len()), (0, 2));
     assert!(
-        plan.skipped[0].reason.contains("rule Lengths"),
+        plan.skipped[0].reason.to_string().contains("rule Lengths"),
         "{:?}",
         plan.skipped
     );
@@ -706,7 +713,7 @@ fn a_matched_group_can_have_half_of_a_pair() {
     assert_eq!(plan.request.length_matches[0].nets, ["DQ", "D_N", "D_P"]);
     let reply = route(&plan.request).unwrap();
     assert_eq!(reply.unresolved, []);
-    assert_eq!(reply.length_matches[0].status, "matched");
+    assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
     assert_eq!(reply.length_tuning[0].net, "DQ");
 
     // The single net has no track layer in common, so there is no group, and the pair is as it was.

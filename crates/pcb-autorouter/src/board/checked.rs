@@ -7,10 +7,12 @@ use ecad_model::board::{Board, NetId, Track, Via};
 use super::islands::islands;
 use super::movable;
 use super::shapes::{self, Region};
-use super::{BoardOptions, NetSelect, Piece, Plan, Planner, Skipped, Unmatched, fill_pours};
+use super::{
+    BoardOptions, NetSelect, OpenReason, Piece, Plan, Planner, Skipped, Unmatched, fill_pours,
+};
 use crate::error::Error;
 use crate::geometry::distance_squared;
-use crate::protocol::{Point, RefillRisk, Reply};
+use crate::protocol::{Failure, LengthFailure, Point, RefillRisk, Reply, Unresolved};
 use crate::router::{CancelToken, Router};
 
 /// Attempts to find other ways for tracks that cut a pour.
@@ -144,12 +146,8 @@ pub fn route_board_with(
     for net in &withheld {
         detours.remove(net);
         mended.remove(net);
-        let reason = if state.copper.contains_key(net) {
-            "Some of its tracks would cut a pour that connects other pads"
-        } else {
-            "Its tracks would cut a pour that connects other pads"
-        };
-        work.reasons.insert(*net, reason.to_owned());
+        let partly = state.copper.contains_key(net);
+        (work.reasons).insert(*net, OpenReason::WouldCutPour { partly });
     }
     if work.shifted && state.copper.is_empty() {
         // Nothing new is left that needs the room.
@@ -183,7 +181,7 @@ pub fn route_board_with(
                 .reasons
                 .get(&net)
                 .cloned()
-                .unwrap_or_else(|| "Its pour does not reach all of its pads".to_owned()),
+                .unwrap_or(OpenReason::PourTooSmall),
         })
         .collect();
     work.bonds.sort();
@@ -323,7 +321,7 @@ struct Work<'a> {
     /// Nets that are routed together or not at all.
     bonds: Vec<BTreeSet<NetId>>,
     /// Why nets stay open.
-    reasons: BTreeMap<NetId, String>,
+    reasons: BTreeMap<NetId, OpenReason>,
 }
 
 impl<'a> Work<'a> {
@@ -422,7 +420,7 @@ impl<'a> Work<'a> {
         }
         for open in &reply.unresolved {
             if let Some(net) = id(&open.net) {
-                self.reasons.insert(net, open.reason.clone());
+                self.reasons.insert(net, reason(&reply, open));
             }
         }
         movable::apply(&mut self.base, &reply.moves);
@@ -751,6 +749,32 @@ impl<'a> Work<'a> {
             })
             .collect()
     }
+}
+
+/// Why the router left a net open. The results of its pair or group say more than the net itself.
+fn reason(reply: &Reply, open: &Unresolved) -> OpenReason {
+    let pair = || {
+        let mut pairs = reply.differential_pairs.iter();
+        let pair = pairs.find(|pair| [&pair.positive_net, &pair.negative_net].contains(&&open.net));
+        let problem = pair?.reason?;
+        Some(OpenReason::Pair { problem })
+    };
+    let length = || {
+        let groups = reply.length_matches.iter();
+        let groups = groups.filter(|group| group.nets.contains(&open.net));
+        let problems = groups.filter_map(|group| group.reason);
+        // The group that failed by itself says more than those that went with it.
+        let problem = problems.min_by_key(|why| *why == LengthFailure::RelatedNetFailed)?;
+        Some(OpenReason::Length { problem })
+    };
+    let more = match open.failure {
+        Failure::DifferentialPair => pair().or_else(length),
+        Failure::LengthMatch => length(),
+        Failure::PadExit | Failure::BlockedFrontier | Failure::SearchBudget | Failure::NoPath => {
+            None
+        }
+    };
+    more.unwrap_or_else(|| OpenReason::Router(open.clone()))
 }
 
 /// Two halves, without those that are empty.

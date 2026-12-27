@@ -1,25 +1,28 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::{Pass, Point};
+use super::{
+    Backend, BlockReason, BreakoutStatus, DecouplingStatus, Failure, LengthFailure, LengthStatus,
+    MoveReason, PairFailure, PairStatus, Pass, Point, SearchMode,
+};
 
 /// What the router proposes. Nothing here has been checked by the design tool: run its own
 /// design rule check on the board with the new copper before you keep it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Reply {
     /// [`VERSION`](super::VERSION).
     pub version: u32,
-    /// Where the search ran: `cpu` or `gpu`.
-    pub backend: &'static str,
+    /// Where the search ran: [`Backend::Cpu`] or [`Backend::Gpu`].
+    pub backend: Backend,
     /// New tracks.
     pub tracks: Vec<Track>,
     /// New vias, from the top to the bottom layer.
     pub vias: Vec<Via>,
     /// Existing copper that must move for the new tracks to fit.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<MovementEdit>,
     /// Simpler copper for some nets, when [`Request::optimize`](super::Request::optimize) is set. Each entry replaces
     /// all of `tracks` and `vias` of its net, see [`Reply::apply_quality_routes`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quality_routes: Vec<QualityRoute>,
     /// The version of the movement scope in the request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,13 +38,13 @@ pub struct Reply {
     /// How the tracks leave the pads.
     pub pad_breakouts: Vec<PadBreakout>,
     /// One entry for each differential pair.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub differential_pairs: Vec<DifferentialPairResult>,
     /// One entry for each of [`Request::length_matches`](super::Request::length_matches).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub length_matches: Vec<LengthMatchResult>,
     /// Nets that were made longer for them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub length_tuning: Vec<LengthTuning>,
     /// Counts and times.
     pub metrics: Metrics,
@@ -62,7 +65,7 @@ impl Reply {
 }
 
 /// A straight track, at a multiple of 45 degrees.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Track {
     /// Net name.
     pub net: String,
@@ -77,7 +80,7 @@ pub struct Track {
 }
 
 /// A via through the whole board.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Via {
     /// Net name.
     pub net: String,
@@ -90,20 +93,20 @@ pub struct Via {
 }
 
 /// A new place for a [`MovementItem`](super::MovementItem).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct MovementEdit {
     /// Id of the item.
     pub id: String,
     /// The fingerprint from the request.
     pub fingerprint: String,
     /// Why it moves.
-    pub reason: &'static str,
+    pub reason: MoveReason,
     /// Where it goes.
     pub after: MovementPosition,
 }
 
 /// Where a moved item ends up.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Hash, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum MovementPosition {
     /// A track.
@@ -121,23 +124,21 @@ pub enum MovementPosition {
 }
 
 /// A net that is not fully connected. Its copper, if any, is still in the reply.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Unresolved {
     /// Net name.
     pub net: String,
     /// What went wrong, in words.
     pub reason: String,
-    /// The kind of failure: `pad_exit` (no way out of a pad), `blocked_frontier` (something is in
-    /// the way), `search_budget` (too large or too slow), `no_path`, `differential_pair` or `length_match` (it was routed, but
-    /// its group missed a limit).
-    pub failure: &'static str,
+    /// The kind of failure.
+    pub failure: Failure,
     /// What stopped the search, most frequent first. At most 24.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<Blocker>,
 }
 
 /// Something in the way of a net.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Blocker {
     /// Its net, empty for none.
     pub net: String,
@@ -145,14 +146,14 @@ pub struct Blocker {
     pub item_id: Option<String>,
     /// Layer name.
     pub layer: String,
-    /// The rule that keeps the net away, such as `via_clearance` or `board_edge_or_cutout`.
-    pub reason: &'static str,
+    /// The rule that keeps the net away.
+    pub reason: BlockReason,
     /// How often the search met it.
     pub hits: usize,
 }
 
 /// What happened to a supply pin and its capacitor.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DecouplingResult {
     /// Net name.
     pub net: String,
@@ -162,21 +163,20 @@ pub struct DecouplingResult {
     pub ic_pad_id: String,
     /// Pad of the capacitor.
     pub capacitor_pad_id: String,
-    /// `connected`, `already_connected`, `local_failed` (no direct track between the two) or
-    /// `rail_failed` (joined, but not fed from the rail).
-    pub status: &'static str,
+    /// How far it got.
+    pub status: DecouplingStatus,
     /// Layer of the direct track.
     pub layer: Option<String>,
     /// The tracks between the two pads.
     pub direct_tracks: Vec<Track>,
     /// The vias on the way that feeds them. Usually one; several or none when the rail was too far for one short way.
     pub rail_vias: Vec<Via>,
-    /// Why it failed.
-    pub reason: Option<&'static str>,
+    /// Why it failed, in words.
+    pub reason: Option<String>,
 }
 
 /// How a track leaves a pad.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PadBreakout {
     /// Net name.
     pub net: String,
@@ -184,13 +184,12 @@ pub struct PadBreakout {
     pub pad_id: String,
     /// Layer name.
     pub layer: String,
-    /// `lengthwise` (along the pad), `peripheral` (outward from the package), `dogbone` (to a via
-    /// between the balls) or `fallback` (any way that is clear).
-    pub status: &'static str,
+    /// Which way.
+    pub status: BreakoutStatus,
 }
 
 /// What happened to a differential pair.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DifferentialPairResult {
     /// The id from the request.
     pub id: String,
@@ -198,12 +197,10 @@ pub struct DifferentialPairResult {
     pub positive_net: String,
     /// Name of the negative net.
     pub negative_net: String,
-    /// `routed` or `unresolved`.
-    pub status: &'static str,
-    /// Why it failed: `unsupported_pair_topology`, `existing_pair_copper`, `no_common_pair_layer`,
-    /// `pair_gap_below_clearance`, `pair_gap_off_grid`, `pair_pad_off_grid`, `no_clear_coupled_corridor` or
-    /// `pair_length_or_skew_unmet`.
-    pub reason: Option<&'static str>,
+    /// Whether it was routed.
+    pub status: PairStatus,
+    /// Why it failed.
+    pub reason: Option<PairFailure>,
     /// Layer of both nets.
     pub layer: Option<String>,
     /// Length of the positive net, with the rest of the way inside its pads and its
@@ -216,15 +213,14 @@ pub struct DifferentialPairResult {
 }
 
 /// What happened to a [`LengthMatch`](super::LengthMatch).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct LengthMatchResult {
     /// The nets from the request.
     pub nets: Vec<String>,
-    /// `matched` or `unresolved`.
-    pub status: &'static str,
-    /// Why it failed: `too_long`, `too_short`, `too_different`, `not_one_path` (a net is open, has a via or a
-    /// branch) or `related_net_failed` (the limits are met, but a net is also in a group or pair that failed).
-    pub reason: Option<&'static str>,
+    /// Whether the limits are met.
+    pub status: LengthStatus,
+    /// Why it failed.
+    pub reason: Option<LengthFailure>,
     /// The length of each net that was one path.
     pub lengths_nm: Vec<Option<f64>>,
     /// Longest minus shortest, when all of several nets have a length.
@@ -232,7 +228,7 @@ pub struct LengthMatchResult {
 }
 
 /// A net that got bumps.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct LengthTuning {
     /// Net name.
     pub net: String,
@@ -243,7 +239,7 @@ pub struct LengthTuning {
 }
 
 /// Simpler copper for one net.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct QualityRoute {
     /// Net name.
     pub net: String,
@@ -254,7 +250,7 @@ pub struct QualityRoute {
 }
 
 /// Size of a set of routes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct QualityMetrics {
     /// Number of tracks.
     pub tracks: usize,
@@ -276,7 +272,7 @@ impl std::ops::AddAssign for QualityMetrics {
 }
 
 /// What the clean-up after routing would gain.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct OptimizationMetrics {
     /// The routes in [`Reply::tracks`] and [`Reply::vias`].
     pub before: QualityMetrics,
@@ -291,7 +287,7 @@ pub struct OptimizationMetrics {
 }
 
 /// Nets started in each pass.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct PassMetrics {
     /// [`Pass::Power`].
     pub power: usize,
@@ -312,7 +308,7 @@ impl PassMetrics {
 }
 
 /// How far a net got.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct NetOutcome {
     /// Net name.
     pub net: String,
@@ -325,7 +321,7 @@ pub struct NetOutcome {
 }
 
 /// A net whose copper was taken up and laid again to make room.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Ripup {
     /// The net that needed the room.
     pub triggered_by: String,
@@ -342,7 +338,7 @@ pub struct Ripup {
 }
 
 /// One search window.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct WindowProfile {
     /// Its number in the attempt.
     pub window: usize,
@@ -359,12 +355,12 @@ pub struct WindowProfile {
 }
 
 /// One attempt at a net.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct AttemptProfile {
     /// Its number for the net.
     pub attempt: usize,
-    /// `cpu`, `gpu` or `gpu_batch`.
-    pub mode: &'static str,
+    /// Where it was searched.
+    pub mode: SearchMode,
     /// Windows with a grid.
     pub windows_built: usize,
     /// Windows skipped before a grid was built.
@@ -388,7 +384,7 @@ pub struct AttemptProfile {
 }
 
 /// All attempts at one net.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct NetProfile {
     /// Net name.
     pub net: String,
@@ -413,7 +409,7 @@ pub struct NetProfile {
 }
 
 /// Counts and times of a job. In a browser all times are zero.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Metrics {
     /// The clean-up, when it was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -531,7 +527,7 @@ pub struct Metrics {
     /// GPU interface.
     pub gpu_api: Option<String>,
     /// Why this backend.
-    pub selection_reason: &'static str,
+    pub selection_reason: String,
     /// Time of the job.
     pub elapsed_ms: u128,
     /// What [`Request::negotiate`](super::Request::negotiate) did.
@@ -543,7 +539,7 @@ pub struct Metrics {
 }
 
 /// Counts of the rounds in which nets give way to each other.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct NegotiationMetrics {
     /// Nets that took part.
     pub nets: usize,

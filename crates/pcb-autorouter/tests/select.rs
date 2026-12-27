@@ -247,11 +247,15 @@ fn sizes_that_no_copper_can_have_leave_open_only_their_own_nets() {
     ] {
         let plan = Plan::new(&board(), &with(rule)).unwrap();
         assert_eq!(plan.skipped.len(), 2, "{rule:?}");
-        assert!(plan.skipped[0].reason.contains(words), "{:?}", plan.skipped);
+        assert!(
+            plan.skipped[0].reason.to_string().contains(words),
+            "{:?}",
+            plan.skipped
+        );
         let mut board = board();
         let routed = route_board(&mut board, &with(rule)).unwrap();
         assert_eq!(routed.open, plan.skipped);
-        assert!(!board.tracks.is_empty());
+        assert_ne!(board.tracks, []);
         assert!(board.tracks.iter().all(|track| track.net == Some(2)));
     }
 

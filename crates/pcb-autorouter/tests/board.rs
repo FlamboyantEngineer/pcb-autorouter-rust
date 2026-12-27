@@ -9,8 +9,8 @@ use ecad_model::board::{
 };
 use ecad_model::geometry::{Contour, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
-use pcb_autorouter::board::{BoardOptions, Movable, NetRule, Pairs, Plan};
-use pcb_autorouter::{Error, Fanout, Pass, route};
+use pcb_autorouter::board::{BoardError, BoardOptions, Movable, NetRule, Pairs, Plan};
+use pcb_autorouter::{Error, Fanout, PairStatus, Pass, route};
 
 /// A 20 by 10 mm board with two layers and nets by these names.
 fn blank(nets: &[&str]) -> Board {
@@ -143,7 +143,11 @@ fn the_demo_board_is_routed_completely() {
     assert_eq!(supply.unwrap().decoupling.len(), 3, "AR-BRD-10");
 
     let reply = route(&plan.request).unwrap();
-    assert_eq!(reply.differential_pairs[0].status, "routed", "AR-BRD-11");
+    assert_eq!(
+        reply.differential_pairs[0].status,
+        PairStatus::Routed,
+        "AR-BRD-11"
+    );
     assert!(
         reply
             .decoupling
@@ -327,7 +331,7 @@ fn pairs_are_left_alone_unless_asked_and_length_rules_count() {
     );
     let ids: Vec<usize> = skipped.iter().map(|skipped| skipped.net).collect();
     assert_eq!(ids, [0, 1]);
-    assert!(skipped[0].reason.contains("differential pair"));
+    assert!(skipped[0].reason.to_string().contains("differential pair"));
 
     let coupled = plan(BoardOptions {
         pairs: Pairs::Coupled { gap: mm(0.2) },
@@ -421,12 +425,12 @@ fn a_board_without_one_edge_is_an_error() {
     ));
     assert!(matches!(
         Plan::new(&board, &options),
-        Err(Error::Invalid(_))
+        Err(Error::Board(BoardError::Outlines { count: 2 }))
     ));
     board.outlines.clear();
     assert!(matches!(
         Plan::new(&board, &options),
-        Err(Error::Invalid(_))
+        Err(Error::Board(BoardError::Outlines { count: 0 }))
     ));
 }
 
@@ -497,7 +501,12 @@ fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
     board.length_rules = vec![matched(vec![1, 2])];
     board.tracks.clear();
     let (plan, _) = step(&mut board, vec![1]);
-    assert!(plan.skipped[0].reason.contains("D2 has to be routed"));
+    assert!(
+        plan.skipped[0]
+            .reason
+            .to_string()
+            .contains("D2 has to be routed")
+    );
 }
 
 #[test]
@@ -525,6 +534,7 @@ fn nets_that_cannot_be_one_path_stay_open_with_their_group() {
     assert!(
         plan.skipped[0]
             .reason
+            .to_string()
             .contains("D1: it does not join two pads")
     );
     assert_eq!(plan.request.length_matches, []);
@@ -570,7 +580,7 @@ fn only_two_pads_are_connected() {
     for wrong in [[0, 3], [0, 0], [0, 99]] {
         assert!(matches!(
             Plan::new(&board, &options(wrong)),
-            Err(Error::Invalid(_))
+            Err(Error::Board(BoardError::Connection { .. }))
         ));
     }
 }

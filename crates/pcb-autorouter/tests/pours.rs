@@ -12,10 +12,10 @@ use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::outline::point_in_polygon;
 use pcb_autorouter::board::{
-    BoardOptions, Impedance, NetKind, NetRule, NetSelect, Plan, Pour, PourRules, add_pours,
-    fill_pours, suggest_pours,
+    BoardError, BoardOptions, Impedance, NetKind, NetRule, NetSelect, Plan, Pour, PourRules,
+    add_pours, fill_pours, suggest_pours,
 };
-use pcb_autorouter::{Error, route};
+use pcb_autorouter::{Error, LengthStatus, route};
 
 fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
@@ -398,7 +398,7 @@ fn a_higher_priority_and_then_the_first_wins() {
     add_pours(&mut board, &[ground, area(1, 1, 8.0, 14.0)], &options).unwrap();
     // It gets what the one before it leaves.
     let error = add_pours(&mut board, &[area(2, 1, 9.0, 12.0)], &options).unwrap_err();
-    assert!(matches!(error, Error::Invalid(_)));
+    assert!(matches!(error, Error::Board(BoardError::PourArea { .. })));
     assert_eq!(board.zones.len(), 2);
     fill_pours(&mut board, &options).unwrap();
     assert!(!filled(&board.zones[0], 9.0, 4.0) && filled(&board.zones[1], 9.0, 4.0));
@@ -495,7 +495,12 @@ fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
     };
     let top = options(Layer::TOP_COPPER);
     let without = Plan::new(&board, &top).unwrap();
-    assert!(without.skipped[0].reason.contains("no ground plane beside"));
+    assert!(
+        without.skipped[0]
+            .reason
+            .to_string()
+            .contains("no ground plane beside")
+    );
     assert_eq!(without.request.nets, []);
 
     let pours = suggest_pours(&board);
@@ -504,7 +509,7 @@ fn a_track_with_an_impedance_has_its_width_beside_the_ground_plane() {
     assert_eq!(plan.skipped, []);
     let reply = route(&plan.request).unwrap();
     assert_eq!(reply.unresolved, []);
-    assert_eq!(reply.length_matches[0].status, "matched");
+    assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
     assert!(reply.tracks.iter().all(|track| track.width_nm == mm(0.35)));
     assert_eq!(reply.vias, []);
 

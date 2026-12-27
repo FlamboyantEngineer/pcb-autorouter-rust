@@ -67,7 +67,7 @@ mod validate;
 #[doc = include_str!("../../../README.md")]
 struct Readme;
 
-pub use error::Error;
+pub use error::{Error, Invalid, RequestPart};
 pub use gpu::{GpuApi, GpuOptions};
 pub use protocol::*;
 pub use router::{CancelToken, Router, route};

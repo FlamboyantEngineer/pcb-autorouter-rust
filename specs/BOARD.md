@@ -77,6 +77,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-43** A net whose sizes no copper can have stays open with that as the reason, and the others are routed: a width or
   a via of 0 or more than 20 mm, a clearance below 0 or above 20 mm, or a hole that is not smaller than its via. With
   one copper layer the sizes of vias do not count. Copper of a net with such a clearance keeps the nearest that is possible.
+- **AR-BRD-44** The reason of an open net is data, `OpenReason`, with the pad, net, rule or layer that it is about, and can be
+  written as JSON and read. Its text is a sentence made from that. When the router found no way, it has what was in
+  the way, with ids as in `Plan`, also of holes. When a pair or length group failed, it has the reason of that. A refusal
+  of the board itself is a `BoardError`.
 - **AR-BRD-37** A `NetSelect` and a `NetKind` can be read from JSON and written, with the names of the kinds in lower case.
 - **AR-BRD-38** `BoardOptions::set_width` gives all nets one track width, also those with sizes of their class or their own.
 - **AR-BRD-16** With `fast_beside_ground`, the nets of the fast pass stay on the track layers beside one ground plane, when

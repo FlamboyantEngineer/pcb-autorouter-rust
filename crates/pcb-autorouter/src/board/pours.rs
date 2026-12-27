@@ -9,7 +9,7 @@ use ecad_model::layer::Layer;
 
 use super::areas::{Area, ROUNDING};
 use super::shapes::{self, point, ring};
-use super::{BoardOptions, NetKind, Planner, is_pour};
+use super::{BoardError, BoardOptions, NetKind, Planner, is_pour};
 use crate::error::Error;
 use crate::geometry::Bounds;
 use crate::protocol::{Obstacle, Point, Polygon};
@@ -139,7 +139,7 @@ pub fn suggest_pours(board: &Board) -> Vec<Pour> {
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the board has no outline or several, when a layer or net does not exist, when a
+/// [`Error::Board`] when the board has no outline or several, when a layer or net does not exist, when a
 /// net of a shared pour has no pads or the same centre as another, or when nothing is left of the area. The board
 /// is not changed then.
 pub fn add_pours(board: &mut Board, pours: &[Pour], options: &BoardOptions) -> Result<(), Error> {
@@ -158,13 +158,12 @@ pub fn add_pours(board: &mut Board, pours: &[Pour], options: &BoardOptions) -> R
 
 fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>, Error> {
     let planner = Planner::new(board, options)?;
-    let invalid = |text: String| Err(Error::Invalid(text));
-    let name = |net: NetId| board.nets.get(net).map_or("?", |net| net.name.as_str());
     if !planner.layers.contains(&pour.layer) || planner.is_negative(pour.layer) {
-        return invalid(format!("{} cannot have a pour", pour.layer.key()));
+        let layer = pour.layer;
+        return Err(BoardError::PourLayer { layer }.into());
     }
     if pour.nets.is_empty() || pour.nets.iter().any(|&net| net >= board.nets.len()) {
-        return invalid("a pour needs a net of the board".to_owned());
+        return Err(BoardError::PourNet.into());
     }
     let mut free = planner.inside();
     if let Some(area) = &pour.area {
@@ -187,11 +186,8 @@ fn zones(board: &Board, pour: &Pour, options: &BoardOptions) -> Result<Vec<Zone>
     for (net, area) in split(board, &pour.nets, &free, gap)? {
         let parts = area.model();
         if parts.is_empty() {
-            return invalid(format!(
-                "nothing is left for {} on {}",
-                name(net),
-                pour.layer.key()
-            ));
+            let (net, layer) = (board.nets[net].name.clone(), pour.layer);
+            return Err(BoardError::PourArea { net, layer }.into());
         }
         zones.extend(parts.into_iter().map(|part| Zone {
             layer: pour.layer,
@@ -237,10 +233,8 @@ fn split(
             !pads.is_empty() && centers.iter().all(|(_, other)| away(*at, *other) > 1.0)
         });
         let Some(center) = center else {
-            return Err(Error::Invalid(format!(
-                "{} has no pads of its own to place its part of the pour by",
-                board.nets[net].name
-            )));
+            let net = board.nets[net].name.clone();
+            return Err(BoardError::PourPads { net }.into());
         };
         centers.push((net, center));
     }
@@ -291,7 +285,7 @@ fn away(a: [f64; 2], b: [f64; 2]) -> f64 {
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when the board has no outline or several.
+/// [`Error::Board`] when the board has no outline or several.
 pub fn fill_pours(board: &mut Board, options: &BoardOptions) -> Result<(), Error> {
     let mut order: Vec<usize> = (0..board.zones.len())
         .filter(|&index| is_pour(&board.zones[index]))
