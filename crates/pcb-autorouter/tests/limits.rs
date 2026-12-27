@@ -9,7 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use pcb_autorouter::{
-    CancelToken, DifferentialPair, Error, Net, Pass, Progress, Reply, Request, Router,
+    CancelToken, DifferentialPair, Error, Failure, Net, PairFailure, Pass, Progress, Reply,
+    Request, Router,
 };
 use round8_router_search_support::{F, MM, board, net, terminal, violations};
 
@@ -93,7 +94,7 @@ fn ar_core_7_a_job_that_is_out_of_time_gives_what_it_has() {
         assert_ne!(reply.unresolved, []);
         assert_eq!(reply.tracks.is_empty(), negotiate);
         for row in &reply.unresolved {
-            assert_eq!(row.failure, "search_budget");
+            assert_eq!(row.failure, Failure::SearchBudget);
         }
         let last = reply.unresolved.last().unwrap();
         assert_eq!(last.reason, "the job ended before this net was done");
@@ -133,7 +134,10 @@ fn ar_core_7_a_pair_ends_with_the_job() {
     assert_eq!(end(CancelToken::cancel).unwrap_err(), Error::Cancelled);
     let reply = end(CancelToken::finish).unwrap();
     assert_eq!(reply.tracks, []);
-    assert_eq!(reply.differential_pairs[0].reason, Some("search_budget"));
+    assert_eq!(
+        reply.differential_pairs[0].reason,
+        Some(PairFailure::SearchBudget)
+    );
     assert_eq!(reply.unresolved.len(), 2);
 
     let cancel = CancelToken::new();
@@ -141,9 +145,12 @@ fn ar_core_7_a_pair_ends_with_the_job() {
     let reply = Router::new()
         .route_with(&request, &cancel, |event| panic!("{event:?} after the end"))
         .unwrap();
-    assert_eq!(reply.differential_pairs[0].reason, Some("search_budget"));
+    assert_eq!(
+        reply.differential_pairs[0].reason,
+        Some(PairFailure::SearchBudget)
+    );
     let failures = reply.unresolved.iter().map(|row| row.failure);
-    assert_eq!(failures.collect::<Vec<_>>(), ["search_budget"; 2]);
+    assert_eq!(failures.collect::<Vec<_>>(), [Failure::SearchBudget; 2]);
 }
 
 #[test]

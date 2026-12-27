@@ -6,7 +6,7 @@ use crate::grid::Grid;
 use crate::octilinear::{
     DIRECTIONS, HEADINGS, INF, NO_HEADING, OpenEntry, can_follow, heuristic, is_segment,
 };
-use crate::protocol::{Fanout, Net, Point, Request, Terminal};
+use crate::protocol::{BreakoutStatus, Fanout, Net, Point, Request, Terminal};
 
 #[derive(Clone, Debug)]
 pub struct Anchor {
@@ -17,7 +17,7 @@ pub struct Anchor {
     pub points: Vec<Point>,
     pub cost: u32,
     pub via_at: Option<Point>,
-    pub breakout: Option<(String, &'static str)>,
+    pub breakout: Option<(String, BreakoutStatus)>,
     /// A via anchor can reach the search node from a pad on another layer.
     pub lead_layer: Option<usize>,
 }
@@ -612,12 +612,12 @@ enum Access {
 }
 
 impl Access {
-    fn status(self) -> &'static str {
+    fn status(self) -> BreakoutStatus {
         match self {
-            Self::Fallback => "fallback",
-            Self::Lengthwise => "lengthwise",
-            Self::Peripheral => "peripheral",
-            Self::Dogbone => "dogbone",
+            Self::Fallback => BreakoutStatus::Fallback,
+            Self::Lengthwise => BreakoutStatus::Lengthwise,
+            Self::Peripheral => BreakoutStatus::Peripheral,
+            Self::Dogbone => BreakoutStatus::Dogbone,
         }
     }
 }

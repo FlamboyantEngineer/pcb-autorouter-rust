@@ -6,7 +6,10 @@
 
 use serde_json::{Value, json};
 
-use crate::protocol::{Net, Obstacle, Reply, Request, Terminal};
+use crate::protocol::{
+    Backend, BreakoutStatus, DecouplingStatus, Failure, LengthFailure, LengthStatus, Net, Obstacle,
+    PairFailure, PairStatus, Reply, Request, Terminal,
+};
 use crate::route::Job;
 
 fn terminal(x: i64, y: i64, layer: &str) -> Value {
@@ -99,7 +102,7 @@ fn interior_bga_fanout_routes_to_a_clear_interstitial_via() {
             .pad_breakouts
             .iter()
             .any(|exit| exit.pad_id == "bga-center"
-                && exit.status == "dogbone"
+                && exit.status == BreakoutStatus::Dogbone
                 && exit.layer == "F.Cu")
     );
 }
@@ -135,7 +138,7 @@ fn qfn_peripheral_exit_starts_outward_on_the_signal_layer() {
         reply
             .pad_breakouts
             .iter()
-            .any(|exit| exit.pad_id == "qfn-signal" && exit.status == "peripheral")
+            .any(|exit| exit.pad_id == "qfn-signal" && exit.status == BreakoutStatus::Peripheral)
     );
     assert!(reply.tracks.iter().any(|track| track.start[1] == 4_000_000
         && track.end[1] == 4_000_000
@@ -257,7 +260,7 @@ fn a_pair_that_does_not_fit_looks_for_the_end_of_its_pads_once() {
     let reply = run(input);
     assert_eq!(
         reply.differential_pairs[0].reason,
-        Some("no_clear_coupled_corridor")
+        Some(PairFailure::NoClearCoupledCorridor)
     );
     let [layers, directions, rounds] = [2, 2, 2];
     let count = crate::route::PAST_PADS.get() - before;
@@ -279,13 +282,13 @@ fn differential_pair_never_routes_the_other_member_alone() {
     assert_eq!(reply.unresolved.len(), 2);
     assert_eq!(
         reply.differential_pairs[0].reason,
-        Some("no_clear_coupled_corridor")
+        Some(PairFailure::NoClearCoupledCorridor)
     );
     assert!(
         reply
             .unresolved
             .iter()
-            .all(|entry| entry.failure == "differential_pair")
+            .all(|entry| entry.failure == Failure::DifferentialPair)
     );
 }
 
@@ -297,7 +300,7 @@ fn differential_pair_unmet_target_is_reported_without_copper() {
     assert_eq!(reply.tracks, []);
     assert_eq!(
         reply.differential_pairs[0].reason,
-        Some("pair_length_or_skew_unmet")
+        Some(PairFailure::PairLengthOrSkewUnmet)
     );
 }
 
@@ -426,7 +429,7 @@ fn gpu_window_budget_does_not_discard_settled_or_later_routes() {
         }))
     );
     let gpu = run(input.clone());
-    assert_eq!(gpu.backend, "gpu");
+    assert_eq!(gpu.backend, Backend::Gpu);
     assert_eq!(gpu.metrics.gpu_batch_accepted, 2);
     assert!(gpu.metrics.gpu_limited_windows > 0);
     // The long net is too much for a window on the GPU. The second round lays it piece by piece.
@@ -844,7 +847,7 @@ fn decouplers_route_direct_first_and_share_one_rail_via() {
     assert_eq!(result.decoupling.len(), 2);
     assert_eq!(result.vias.len(), 1);
     for (index, witness) in result.decoupling.iter().enumerate() {
-        assert_eq!(witness.status, "connected");
+        assert_eq!(witness.status, DecouplingStatus::Connected);
         assert_eq!(witness.layer.as_deref(), Some("F.Cu"));
         assert_eq!(witness.direct_tracks, result.tracks[index..=index]);
         assert_eq!(witness.rail_vias, result.vias);
@@ -867,7 +870,7 @@ fn blocked_rail_preserves_direct_decoupling_with_explicit_failure() {
         result
             .decoupling
             .iter()
-            .all(|witness| witness.status == "rail_failed")
+            .all(|witness| witness.status == DecouplingStatus::RailFailed)
     );
 }
 
@@ -882,12 +885,9 @@ fn decoupler_with_existing_rail_contact_needs_no_additional_uplink_via() {
     assert_eq!(result.unresolved, []);
     assert_eq!(result.tracks.len(), 2);
     assert_eq!(result.vias, []);
-    assert!(
-        result
-            .decoupling
-            .iter()
-            .all(|witness| { witness.status == "connected" && witness.rail_vias.is_empty() })
-    );
+    assert!(result.decoupling.iter().all(|witness| {
+        witness.status == DecouplingStatus::Connected && witness.rail_vias.is_empty()
+    }));
 }
 
 #[test]
@@ -1016,7 +1016,7 @@ fn arbitrarily_rotated_pad_falls_back_to_an_octilinear_exit() {
     )]);
     let result = run(input);
     assert_eq!(result.unresolved, []);
-    assert_eq!(result.pad_breakouts[0].status, "fallback");
+    assert_eq!(result.pad_breakouts[0].status, BreakoutStatus::Fallback);
     let first = &result.tracks[0];
     assert!(crate::geometry::covers(&pad, first.start));
     assert!(crate::octilinear::is_segment(first.start, first.end));
@@ -1053,7 +1053,7 @@ fn rotated_off_grid_pad_uses_only_actual_contact_copper_to_reach_the_override_gr
 
     let result = run(input.clone());
     assert_eq!(result.unresolved, []);
-    assert_eq!(result.pad_breakouts[0].status, "fallback");
+    assert_eq!(result.pad_breakouts[0].status, BreakoutStatus::Fallback);
     let request: Request = serde_json::from_value(input.clone()).unwrap();
     for track in &result.tracks {
         assert!(is_segment(track.start, track.end));
@@ -1067,7 +1067,7 @@ fn rotated_off_grid_pad_uses_only_actual_contact_copper_to_reach_the_override_gr
     input["obstacles"][0]["pad_contact"] = json!([]);
     let unknown = run(input);
     assert_eq!(unknown.tracks, []);
-    assert_eq!(unknown.unresolved[0].failure, "pad_exit");
+    assert_eq!(unknown.unresolved[0].failure, Failure::PadExit);
     assert!(unknown.unresolved[0].reason.contains("routing grid"));
 }
 
@@ -1173,7 +1173,7 @@ fn rectangular_pad_reports_clearance_safe_fallback_if_lengthwise_exits_are_block
     )]);
     let result = run(input);
     assert_eq!(result.unresolved, []);
-    assert_eq!(result.pad_breakouts[0].status, "fallback");
+    assert_eq!(result.pad_breakouts[0].status, BreakoutStatus::Fallback);
     assert_eq!(result.tracks[0].start[0], result.tracks[0].end[0]);
 }
 
@@ -1569,7 +1569,7 @@ fn auto_uses_cpu_until_a_board_class_has_a_measured_gpu_speedup() {
     let mut fixture = fixture();
     fixture["backend"] = json!("auto");
     let result = run(fixture);
-    assert_eq!(result.backend, "cpu");
+    assert_eq!(result.backend, Backend::Cpu);
     assert!(result.metrics.adapter.is_none());
     assert!(
         result
@@ -1811,7 +1811,7 @@ fn frontier_identifies_both_provisional_blockers_and_pair_repair_restores_or_rec
     input["obstacles"] = json!(obstacles);
     input["nets"] = json!(nets);
     let baseline = run(input.clone());
-    assert_eq!(baseline.unresolved[0].failure, "blocked_frontier");
+    assert_eq!(baseline.unresolved[0].failure, Failure::BlockedFrontier);
     assert!(
         baseline.unresolved[0]
             .blockers
@@ -1858,7 +1858,7 @@ fn search_budget_has_a_distinct_failure_from_a_blocked_pad_exit() {
         terminal(6_000_000, 6_000_000, "F.Cu")
     )]);
     let blocked = run(blocked);
-    assert_eq!(blocked.unresolved[0].failure, "pad_exit");
+    assert_eq!(blocked.unresolved[0].failure, Failure::PadExit);
     assert!(
         blocked.unresolved[0]
             .blockers
@@ -1878,7 +1878,7 @@ fn search_budget_has_a_distinct_failure_from_a_blocked_pad_exit() {
         terminal(1_750_000_000, 1_750_000_000, "F.Cu")
     )]);
     let budget = run(input);
-    assert_eq!(budget.unresolved[0].failure, "search_budget");
+    assert_eq!(budget.unresolved[0].failure, Failure::SearchBudget);
     assert_eq!(budget.metrics.oversized_windows, 3);
 }
 
@@ -1899,7 +1899,7 @@ fn a_pad_with_legal_grid_nodes_but_no_exit_reports_the_enclosure() {
         {"layer":"F.Cu","net":"east","item_id":"east-id","polygon":[[2_700_000,3_800_000],[2_950_000,3_800_000],[2_950_000,5_200_000],[2_700_000,5_200_000],[2_700_000,3_800_000]]}
     ]);
     let result = run(input);
-    assert_eq!(result.unresolved[0].failure, "pad_exit");
+    assert_eq!(result.unresolved[0].failure, Failure::PadExit);
     assert!(result.metrics.blocked_pad_windows > 0);
     assert!(result.metrics.blocked_frontier_windows > 0);
     for id in ["north-id", "south-id", "west-id", "east-id"] {
@@ -2364,7 +2364,7 @@ fn a_request_that_breaks_a_rule_is_an_error() {
 #[test]
 fn a_build_without_gpu_support_says_so() {
     let mut request: Request = serde_json::from_value(fixture()).unwrap();
-    request.backend = crate::Backend::Gpu;
+    request.backend = Backend::Gpu;
     assert!(matches!(crate::route(&request), Err(crate::Error::Gpu(_))));
 }
 
@@ -2436,7 +2436,10 @@ fn a_short_net_of_a_group_gets_a_bump() {
     let reply = run(input);
     assert_eq!(reply.unresolved, []);
     let result = &reply.length_matches[0];
-    assert_eq!((result.status, result.reason), ("matched", None));
+    assert_eq!(
+        (result.status, result.reason),
+        (LengthStatus::Matched, None)
+    );
     assert!(result.skew_nm.unwrap() <= 100_000.0);
     assert_eq!(result.lengths_nm[0], Some(7_000_000.0));
     assert_eq!(reply.length_tuning.len(), 1);
@@ -2501,7 +2504,10 @@ fn a_group_that_does_not_fit_is_taken_out_whole() {
         terminal(8_000_000, 8_000_000, "F.Cu"),
     ));
     let reply = run(input);
-    assert_eq!(reply.length_matches[0].reason, Some("too_short"));
+    assert_eq!(
+        reply.length_matches[0].reason,
+        Some(LengthFailure::TooShort)
+    );
     assert_eq!(reply.length_tuning, []);
     let mut open: Vec<_> = reply
         .unresolved
@@ -2509,7 +2515,10 @@ fn a_group_that_does_not_fit_is_taken_out_whole() {
         .map(|net| (net.net.as_str(), net.failure))
         .collect();
     open.sort_unstable();
-    assert_eq!(open, [("D0", "length_match"), ("D1", "length_match")]);
+    assert_eq!(
+        open,
+        [("D0", Failure::LengthMatch), ("D1", Failure::LengthMatch)]
+    );
     assert!(reply.tracks.iter().all(|track| track.net == "OTHER"));
     assert_eq!(reply.metrics.routed_nets, 1);
 }
@@ -2521,8 +2530,8 @@ fn a_failed_group_takes_the_other_half_of_a_pair_with_it() {
     let reply = run(input);
     assert_eq!(reply.tracks, []);
     assert_eq!(reply.unresolved.len(), 2);
-    assert_eq!(reply.length_matches[0].reason, Some("too_long"));
-    assert_eq!(reply.differential_pairs[0].status, "unresolved");
+    assert_eq!(reply.length_matches[0].reason, Some(LengthFailure::TooLong));
+    assert_eq!(reply.differential_pairs[0].status, PairStatus::Unresolved);
 }
 
 #[test]

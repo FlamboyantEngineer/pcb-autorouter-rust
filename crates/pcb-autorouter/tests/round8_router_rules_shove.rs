@@ -1,8 +1,9 @@
 //! Existing copper that makes room.
 
 use pcb_autorouter::{
-    Backend, Error, LengthMatch, MovementGeometry, MovementItem, MovementPosition, MovementScope,
-    Net, Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal, route,
+    Backend, Error, Failure, LengthMatch, MovementGeometry, MovementItem, MovementPosition,
+    MovementScope, Net, Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal,
+    route,
 };
 
 const MM: i64 = 1_000_000;
@@ -161,7 +162,7 @@ fn copper_goes_back_when_the_net_that_needed_room_is_taken_out() {
         ..LengthMatch::default()
     }];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.unresolved[0].failure, "length_match");
+    assert_eq!(reply.unresolved[0].failure, Failure::LengthMatch);
     assert_eq!(reply.tracks, []);
     assert_eq!(reply.moves, []);
 }
@@ -350,10 +351,10 @@ fn ar_req_9_a_wrong_movement_item_says_what_is_wrong() {
     let message = |change: fn(&mut Request)| {
         let mut request = board(MM, 400_000, 1_500_000);
         change(&mut request);
-        let Err(Error::Invalid(message)) = route(&request) else {
+        let Err(Error::Invalid(invalid)) = route(&request) else {
             panic!("not refused");
         };
-        message
+        invalid.message
     };
     let straight = message(|request| {
         for item in &mut request.obstacles {

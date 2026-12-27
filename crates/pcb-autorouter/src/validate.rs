@@ -1,9 +1,35 @@
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
-use crate::protocol::{Backend, Costs, LengthMatch, Point, Request, VERSION};
+use crate::error::{Invalid, RequestPart as Part};
+use crate::protocol::{
+    Backend, CornerGuard, Costs, DifferentialPair, Drill, LengthMatch, Net, Obstacle, Point,
+    RefillRisk, Request, Terminal, VERSION,
+};
 use crate::shove;
 
 const MAX_COORD: i64 = 2_000_000_000;
+const MAX_SIZE: i64 = 20_000_000;
+/// Widths and diameters.
+const SIZE: RangeInclusive<i64> = 1..=MAX_SIZE;
+const CLEARANCE: RangeInclusive<i64> = 0..=MAX_SIZE;
+const LENGTH: RangeInclusive<i64> = 0..=2 * MAX_COORD;
+const MAX_LAYERS: usize = 32;
+const MAX_CORNERS: usize = 65_536;
+const MAX_RISKS: usize = 64;
+const MAX_RISK_NETS: usize = 64;
+const MAX_NET_NAME: usize = 1_024;
+const MAX_PENALTY: u32 = 16_000;
+const MAX_VIA_COST: u32 = 1_000_000;
+const MAX_TURN_COST: u32 = 100_000;
+const MAX_RIPUPS: usize = 64;
+const MAX_GROUPS: usize = 1_024;
+const MAX_TERMINALS: usize = 4_096;
+const MAX_CAPACITORS: usize = 256;
+const MAX_PAIRS: usize = 256;
+const MAX_LENGTH_GROUPS: usize = 4_096;
+
+type Check<T = ()> = Result<T, String>;
 
 /// The start of a name, in quotes, so that a message stays short.
 fn shown(name: &str) -> String {
@@ -16,270 +42,469 @@ fn named(id: Option<&String>, net: &str) -> String {
     format!("{id} of net {}", shown(net))
 }
 
+fn point(point: Point) -> bool {
+    point.iter().all(|n| (-MAX_COORD..=MAX_COORD).contains(n))
+}
+
+fn id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128
+}
+
+fn check(holds: bool, message: impl FnOnce() -> String) -> Check {
+    if holds { Ok(()) } else { Err(message()) }
+}
+
+fn within(what: &str, value: i64, range: &RangeInclusive<i64>) -> Check {
+    check(range.contains(&value), || {
+        let (low, high) = (range.start(), range.end());
+        format!("{what} is {value} nm and has to be from {low} to {high}")
+    })
+}
+
+fn at_most(what: &str, count: usize, most: usize) -> Check {
+    check(count <= most, || {
+        format!("{what} has {count} entries and can have {most}")
+    })
+}
+
+fn place(what: &str, at: Point) -> Check {
+    check(point(at), || {
+        format!("{what} is more than 2 m from the origin")
+    })
+}
+
+fn polygon(what: &str, corners: &[Point]) -> Check {
+    check((3..=MAX_CORNERS).contains(&corners.len()), || {
+        let count = corners.len();
+        format!("{what} has {count} corners and has to have from 3 to {MAX_CORNERS}")
+    })?;
+    check(corners.iter().all(|&at| point(at)), || {
+        format!("{what} has a corner more than 2 m from the origin")
+    })?;
+    let area: i128 = (corners.iter())
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
+        .sum();
+    check(area != 0, || format!("{what} has no area"))
+}
+
+fn known<'a>(layers: &HashSet<&'a String>, layer: &'a String) -> Check {
+    check(layers.contains(layer), || {
+        format!("the request has no layer {}", shown(layer))
+    })
+}
+
+fn costs(costs: &Costs, backend: Backend, layers: &HashSet<&String>) -> Check {
+    check(
+        costs.via <= MAX_VIA_COST && costs.turn <= MAX_TURN_COST,
+        || format!("a via costs at most {MAX_VIA_COST} and a turn at most {MAX_TURN_COST}"),
+    )?;
+    for (layer, &price) in &costs.layers {
+        check(layers.contains(layer) && price <= MAX_PENALTY, || {
+            format!(
+                "invalid cost of layer {}: it has to be a layer of the board and cost at most {MAX_PENALTY}",
+                shown(layer)
+            )
+        })?;
+    }
+    check(
+        backend != Backend::Gpu || *costs == Costs::default(),
+        || "a GPU has fixed costs: leave out `costs` or use the CPU".to_owned(),
+    )
+}
+
+impl Request {
+    /// Looks at every limit, without routing anything. [`route`](crate::route) does the same first.
+    ///
+    /// # Errors
+    ///
+    /// The first value that is outside its limit.
+    pub fn validate(&self) -> Result<(), Invalid> {
+        validate(self)
+    }
+}
+
 /// Checks every limit the router relies on, so that a search cannot overflow or run away.
-pub(crate) fn validate(request: &Request) -> Result<(), String> {
-    let layer_set: HashSet<_> = request.layers.iter().collect();
-    let routes: HashSet<_> = request.routing_layers.iter().collect();
-    let point = |point: &Point| point.iter().all(|n| (-MAX_COORD..=MAX_COORD).contains(n));
-    let id = |value: &str| !value.is_empty() && value.len() <= 128;
-    let polygon = |vertices: &[Point]| {
-        vertices.len() >= 3
-            && vertices.len() <= 65_536
-            && vertices.iter().all(point)
-            && vertices
-                .iter()
-                .zip(vertices.iter().cycle().skip(1))
-                .map(|(a, b)| {
-                    i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0])
-                })
-                .sum::<i128>()
-                != 0
-    };
-    if request.version != VERSION {
-        return Err("unsupported protocol version".to_owned());
-    }
-    if !(10_000..=5_000_000).contains(&request.grid_nm)
-        || !point(&request.grid_origin_nm)
-        || request.track_grid_nm.is_some_and(|pitch| {
-            pitch
-                .iter()
-                .any(|&step| step <= 0 || request.grid_nm % step != 0)
+pub(crate) fn validate(request: &Request) -> Result<(), Invalid> {
+    let of = |part: Part| move |message: String| Invalid::new(part, message);
+    check(request.version == VERSION, || {
+        format!(
+            "version is {} and this program knows {VERSION}",
+            request.version
+        )
+    })
+    .map_err(of(Part::Version))?;
+    within("grid_nm", request.grid_nm, &(10_000..=5_000_000)).map_err(of(Part::Grid))?;
+    place("grid_origin_nm", request.grid_origin_nm).map_err(of(Part::GridOrigin))?;
+    for step in request.track_grid_nm.into_iter().flatten() {
+        check(step > 0 && request.grid_nm % step == 0, || {
+            format!("track_grid_nm has {step} nm, which does not divide grid_nm")
         })
-        || request
-            .via_grid_nm
-            .is_some_and(|pitch| pitch.iter().any(|value| !(1..=MAX_COORD).contains(value)))
-        || !(0..=MAX_COORD).contains(&request.edge_clearance_nm)
-        || !(0..=20_000_000).contains(&request.min_hole_to_hole_nm)
-        || !(0..=20_000_000).contains(&request.min_hole_to_copper_nm)
-        || request.max_ripups > 64
-    {
-        return Err("invalid grid pitch, board edge clearance or rip-up limit".to_owned());
+        .map_err(of(Part::TrackGrid))?;
     }
-    if layer_set.is_empty()
-        || layer_set.len() > 32
-        || layer_set.len() != request.layers.len()
-        || layer_set.iter().any(|name| name.is_empty())
-        || routes.is_empty()
-        || routes.len() != request.routing_layers.len()
-        || !routes.is_subset(&layer_set)
-    {
-        return Err("invalid board and track layer sets".to_owned());
+    for step in request.via_grid_nm.into_iter().flatten() {
+        within("via_grid_nm", step, &(1..=MAX_COORD)).map_err(of(Part::ViaGrid))?;
     }
-    if !polygon(&request.outline) || request.cutouts.iter().any(|vertices| !polygon(vertices)) {
-        return Err("invalid board outline or cutout".to_owned());
+    for (field, value, range) in [
+        (
+            Part::EdgeClearance,
+            request.edge_clearance_nm,
+            0..=MAX_COORD,
+        ),
+        (Part::HoleToHole, request.min_hole_to_hole_nm, CLEARANCE),
+        (Part::HoleToCopper, request.min_hole_to_copper_nm, CLEARANCE),
+    ] {
+        within(&field.to_string(), value, &range).map_err(of(field))?;
     }
-    if request.refill_risks.len() > 64
-        || request.refill_risks.iter().any(|risk| {
-            let [xmin, ymin, xmax, ymax] = risk.bounds;
-            !layer_set.contains(&risk.layer)
-                || xmin > xmax
-                || ymin > ymax
-                || !point(&[xmin, ymin])
-                || !point(&[xmax, ymax])
-                || !(1..=16_000).contains(&risk.penalty)
-                || risk.nets.len() > 64
-                || risk
-                    .nets
-                    .iter()
-                    .any(|net| net.is_empty() || net.len() > 1024)
-        })
-    {
-        return Err("invalid refill risk layer, box, or penalty".to_owned());
-    }
-    let costs = &request.costs;
-    if costs.via > 1_000_000 || costs.turn > 100_000 {
-        return Err("a via costs at most 1000000 and a turn at most 100000".to_owned());
-    }
-    let bad =
-        (costs.layers.iter()).find(|&(layer, &price)| !layer_set.contains(layer) || price > 16_000);
-    if let Some((layer, _)) = bad {
-        return Err(format!(
-            "invalid cost of layer {}: it has to be a layer of the board and cost at most 16000",
-            shown(layer)
-        ));
-    }
-    if request.backend == Backend::Gpu && *costs != Costs::default() {
-        return Err("a GPU has fixed costs: leave out `costs` or use the CPU".to_owned());
-    }
-    let bad = request.obstacles.iter().position(|obstacle| {
-        !layer_set.contains(&obstacle.layer)
-            || obstacle.item_id.as_deref().is_some_and(|item| !id(item))
-            || !(0..=20_000_000).contains(&obstacle.clearance_nm)
-            || !polygon(&obstacle.polygon)
-            || obstacle.pad_contact.as_ref().is_some_and(|contact| {
-                obstacle.pad_id.is_none() || (!contact.is_empty() && !polygon(contact))
-            })
-            || obstacle
-                .pad_id
-                .as_deref()
-                .is_some_and(|pad| !id(pad) || obstacle.zone)
-            || obstacle.straight_track.as_ref().is_some_and(|track| {
-                obstacle.zone
-                    || obstacle.pad_id.is_some()
-                    || !point(&track.start)
-                    || !point(&track.end)
-                    || track.start == track.end
-                    || !(1..=20_000_000).contains(&track.width_nm)
-            })
-    });
-    if let Some(index) = bad {
-        let item = &request.obstacles[index];
-        let kind = item.pad_id.as_ref().map_or("item", |_| "pad");
-        let name = named(item.pad_id.as_ref().or(item.item_id.as_ref()), &item.net);
-        return Err(format!(
-            "invalid obstacle geometry, layer or clearance: obstacle {index}, {kind} {name}"
-        ));
-    }
-    let pads: HashSet<_> = request
-        .obstacles
-        .iter()
-        .filter_map(|obstacle| obstacle.pad_id.as_deref())
+    check(request.max_ripups <= MAX_RIPUPS, || {
+        let own = request.max_ripups;
+        format!("max_ripups is {own} and can be at most {MAX_RIPUPS}")
+    })
+    .map_err(of(Part::MaxRipups))?;
+
+    let layers = names("layers", &request.layers).map_err(of(Part::Layers))?;
+    let routes =
+        names("routing_layers", &request.routing_layers).map_err(of(Part::RoutingLayers))?;
+    each(
+        Part::RoutingLayers,
+        &request.routing_layers,
+        |index, _| format!("routing layer {index}"),
+        |layer| known(&layers, layer),
+    )?;
+    polygon("the outline", &request.outline).map_err(of(Part::Outline))?;
+    each(
+        Part::Cutouts,
+        &request.cutouts,
+        |index, _| format!("cut-out {index}"),
+        |ring| polygon("it", ring),
+    )?;
+    at_most("refill_risks", request.refill_risks.len(), MAX_RISKS)
+        .map_err(of(Part::RefillRisks))?;
+    each(
+        Part::RefillRisks,
+        &request.refill_risks,
+        |index, _| format!("refill risk {index}"),
+        |risk| refill_risk(risk, &layers),
+    )?;
+    costs(&request.costs, request.backend, &layers).map_err(of(Part::Costs))?;
+    each(
+        Part::Obstacles,
+        &request.obstacles,
+        |index, item| {
+            let kind = item.pad_id.as_ref().map_or("item", |_| "pad");
+            let name = named(item.pad_id.as_ref().or(item.item_id.as_ref()), &item.net);
+            format!("obstacle {index}, {kind} {name}")
+        },
+        |item| obstacle(item, &layers),
+    )?;
+    let pads: HashSet<_> = (request.obstacles.iter())
+        .filter_map(|obstacle| obstacle.pad_id.as_ref())
         .collect();
-    let mut approved = request.via_in_pad_approved.iter();
-    if let Some(pad) = approved.find(|pad| !pads.contains(pad.as_str())) {
-        return Err(format!(
-            "via-in-pad approval refers to an uncaptured pad: {}",
-            shown(pad)
-        ));
-    }
-    let bad = request.drills.iter().position(|drill| {
-        !point(&drill.at)
-            || !(1..=2 * MAX_COORD).contains(&drill.diameter_nm)
-            || (drill.reusable && drill.net.is_empty())
-    });
-    if let Some(index) = bad {
-        let drill = &request.drills[index];
-        let name = named(drill.item_id.as_ref(), &drill.net);
-        return Err(format!(
-            "invalid existing drill geometry: drill {index}, item {name}"
-        ));
-    }
-    if request.corner_guards.iter().any(|guard| {
-        !layer_set.contains(&guard.layer)
-            || !point(&guard.at)
-            || guard.direction == [0, 0]
-            || guard.net.is_empty()
-            || guard
-                .direction
-                .iter()
-                .any(|n| !(-2 * MAX_COORD..=2 * MAX_COORD).contains(n))
-    }) {
-        return Err("invalid existing routing corner guard".to_owned());
-    }
+    each(
+        Part::ViaInPadApproved,
+        &request.via_in_pad_approved,
+        |index, pad| format!("approved pad {index}, {}", shown(pad)),
+        |pad| {
+            check(pads.contains(pad), || {
+                "no obstacle has that pad_id".to_owned()
+            })
+        },
+    )?;
+    each(
+        Part::Drills,
+        &request.drills,
+        |index, drill| {
+            let name = named(drill.item_id.as_ref(), &drill.net);
+            format!("drill {index}, item {name}")
+        },
+        drill,
+    )?;
+    each(
+        Part::CornerGuards,
+        &request.corner_guards,
+        |index, guard| format!("corner guard {index} of net {}", shown(&guard.net)),
+        |guard| corner_guard(guard, &layers),
+    )?;
     let mut nets = HashSet::new();
-    for net in &request.nets {
-        let size = |n| (1..=20_000_000).contains(&n);
-        let mut pairs = HashSet::new();
-        if net.name.is_empty()
-            || !nets.insert(&net.name)
-            || !size(net.width_nm)
-            || !(0..=MAX_COORD).contains(&net.length_offset_nm)
-            || !size(net.via_diameter_nm)
-            || !size(net.via_drill_nm)
-            || net.via_drill_nm >= net.via_diameter_nm
-            || !(0..=20_000_000).contains(&net.clearance_nm)
-            || net
-                .allowed_layers
-                .as_ref()
-                .is_some_and(|layers| layers.iter().any(|layer| !routes.contains(layer)))
-            || net.groups.len() > 1024
-            || net.decoupling.len() > 256
-            || net.decoupling.iter().any(|pair| {
-                !id(&pair.id)
-                    || !id(&pair.ic_pad_id)
-                    || !id(&pair.capacitor_pad_id)
-                    || pair.ic_pad_id == pair.capacitor_pad_id
-                    || !pairs.insert(&pair.id)
-            })
-            || net
-                .groups
-                .iter()
-                .any(|group| group.is_empty() || group.len() > 4096)
-            || net.groups.iter().flatten().any(|terminal| {
-                !point(&terminal.position())
-                    || terminal.pad_id.as_deref().is_some_and(|pad| !id(pad))
-                    || terminal.breakout_axis.is_some_and(|axis| {
-                        axis == [0, 0]
-                            || !point(&axis)
-                            || terminal.pad_id.is_none()
-                            || terminal.via_only
-                    })
-                    || terminal.fanout.is_some_and(|hint| {
-                        !hint.valid()
-                            || terminal.pad_id.is_none()
-                            || terminal.via_only
-                            || terminal.layers.len() != 1
-                    })
-                    || terminal.layers.is_empty()
-                    || terminal
-                        .layers
-                        .iter()
-                        .any(|layer| !layer_set.contains(layer))
-            })
-        {
-            return Err(format!(
-                "invalid routing rules or terminal groups for {}",
-                net.name
-            ));
+    each(
+        Part::Nets,
+        &request.nets,
+        |index, net| format!("net {index}, {}", shown(&net.name)),
+        |net| {
+            check(!net.name.is_empty(), || "it has no name".to_owned())?;
+            check(nets.insert(&net.name), || {
+                "another net has its name".to_owned()
+            })?;
+            rules(net, &layers, &routes)
+        },
+    )?;
+    at_most(
+        "differential_pairs",
+        request.differential_pairs.len(),
+        MAX_PAIRS,
+    )
+    .map_err(of(Part::DifferentialPairs))?;
+    let (mut ids, mut members) = (HashSet::new(), HashSet::new());
+    each(
+        Part::DifferentialPairs,
+        &request.differential_pairs,
+        |index, pair| format!("differential pair {index}, {}", shown(&pair.id)),
+        |pair| {
+            check(id(&pair.id), || "its id is empty or too long".to_owned())?;
+            check(ids.insert(&pair.id), || {
+                "another pair has its id".to_owned()
+            })?;
+            for net in [&pair.positive_net, &pair.negative_net] {
+                check(nets.contains(net), || {
+                    format!("the request has no net {}", shown(net))
+                })?;
+                check(members.insert(net), || {
+                    format!("the net {} is in a pair twice", shown(net))
+                })?;
+            }
+            differential_pair(pair)
+        },
+    )?;
+    at_most(
+        "length_matches",
+        request.length_matches.len(),
+        MAX_LENGTH_GROUPS,
+    )
+    .map_err(of(Part::LengthMatches))?;
+    each(
+        Part::LengthMatches,
+        &request.length_matches,
+        |index, group| {
+            let names: Vec<_> = group.nets.iter().take(4).map(|net| shown(net)).collect();
+            let count = group.nets.len();
+            format!("length group {index} of {count} nets, {}", names.join(", "))
+        },
+        |group| length_match(group, &nets),
+    )?;
+    shove::validate(request, |at| point(*at), id).map_err(of(Part::Movement))
+}
+
+/// Checks a list, and says which entry is wrong and what it is called.
+fn each<'a, T>(
+    part: Part,
+    list: &'a [T],
+    name: impl Fn(usize, &T) -> String,
+    mut check: impl FnMut(&'a T) -> Check,
+) -> Result<(), Invalid> {
+    for (index, item) in list.iter().enumerate() {
+        check(item)
+            .map_err(|why| Invalid::at(index, part, format!("{}: {why}", name(index, item))))?;
+    }
+    Ok(())
+}
+
+/// The names of a list of layers, which cannot have one twice.
+fn names<'a>(what: &str, layers: &'a [String]) -> Check<HashSet<&'a String>> {
+    check((1..=MAX_LAYERS).contains(&layers.len()), || {
+        let count = layers.len();
+        format!("{what} has {count} entries and has to have from 1 to {MAX_LAYERS}")
+    })?;
+    let mut names = HashSet::new();
+    for layer in layers {
+        check(!layer.is_empty(), || format!("{what} has an empty name"))?;
+        check(names.insert(layer), || {
+            format!("{what} has {} twice", shown(layer))
+        })?;
+    }
+    Ok(names)
+}
+
+fn refill_risk(risk: &RefillRisk, layers: &HashSet<&String>) -> Check {
+    known(layers, &risk.layer)?;
+    let [left, low, right, high] = risk.bounds;
+    check(left <= right && low <= high, || {
+        "the first corner of its box has to be the lower one".to_owned()
+    })?;
+    place("a corner of its box", [left, low])?;
+    place("a corner of its box", [right, high])?;
+    check((1..=MAX_PENALTY).contains(&risk.penalty), || {
+        let own = risk.penalty;
+        format!("its penalty is {own} and has to be from 1 to {MAX_PENALTY}")
+    })?;
+    at_most("its list of nets", risk.nets.len(), MAX_RISK_NETS)?;
+    let named = |net: &String| (1..=MAX_NET_NAME).contains(&net.len());
+    check(risk.nets.iter().all(named), || {
+        "the name of a net is empty or too long".to_owned()
+    })
+}
+
+fn obstacle(item: &Obstacle, layers: &HashSet<&String>) -> Check {
+    known(layers, &item.layer)?;
+    let ids = [item.item_id.as_deref(), item.pad_id.as_deref()];
+    check(ids.into_iter().flatten().all(id), || {
+        "its id is empty or too long".to_owned()
+    })?;
+    within("its clearance", item.clearance_nm, &CLEARANCE)?;
+    polygon("its polygon", &item.polygon)?;
+    if let Some(contact) = &item.pad_contact {
+        check(item.pad_id.is_some(), || {
+            "it has a pad_contact and is no pad".to_owned()
+        })?;
+        if !contact.is_empty() {
+            polygon("its pad_contact", contact)?;
         }
     }
-    let mut pair_ids = HashSet::new();
-    let mut pair_members = HashSet::new();
-    if request.differential_pairs.len() > 256
-        || request.differential_pairs.iter().any(|pair| {
-            !id(&pair.id)
-                || !pair_ids.insert(&pair.id)
-                || !nets.contains(&pair.positive_net)
-                || !nets.contains(&pair.negative_net)
-                || !pair_members.insert(&pair.positive_net)
-                || !pair_members.insert(&pair.negative_net)
-                || !(1..=20_000_000).contains(&pair.gap_nm)
-                || [
-                    pair.target_length_nm,
-                    pair.length_tolerance_nm,
-                    pair.min_length_nm,
-                    pair.max_length_nm,
-                    pair.max_skew_nm,
-                ]
-                .into_iter()
-                .flatten()
-                .any(|value| !(0..=MAX_COORD * 2).contains(&value))
-                || pair.length_tolerance_nm.is_some() && pair.target_length_nm.is_none()
-                || pair
-                    .min_length_nm
-                    .zip(pair.max_length_nm)
-                    .is_some_and(|(min, max)| min > max)
-        })
-    {
-        return Err("invalid differential pair rules or member nets".to_owned());
-    }
-    let invalid_match = |group: &LengthMatch| {
-        let limits = [group.min_length_nm, group.max_length_nm, group.max_skew_nm];
-        let members: HashSet<_> = group.nets.iter().collect();
-        members.is_empty()
-            || members.len() != group.nets.len()
-            || !members.is_subset(&nets)
-            || limits
-                .iter()
-                .flatten()
-                .any(|limit| !(0..=MAX_COORD * 2).contains(limit))
-            || limits.iter().all(Option::is_none)
-            || group
-                .min_length_nm
-                .zip(group.max_length_nm)
-                .is_some_and(|(min, max)| min > max)
+    check(!item.zone || item.pad_id.is_none(), || {
+        "it is a pad and a zone at once".to_owned()
+    })?;
+    let Some(track) = &item.straight_track else {
+        return Ok(());
     };
-    if request.length_matches.len() > 4096 {
-        return Err("too many groups with length limits".to_owned());
+    check(!item.zone && item.pad_id.is_none(), || {
+        "a pad or zone has no straight_track".to_owned()
+    })?;
+    place("the start of its track", track.start)?;
+    place("the end of its track", track.end)?;
+    check(track.start != track.end, || {
+        "its track has no length".to_owned()
+    })?;
+    within("the width of its track", track.width_nm, &SIZE)
+}
+
+fn drill(drill: &Drill) -> Check {
+    place("it", drill.at)?;
+    within("its diameter", drill.diameter_nm, &(1..=2 * MAX_COORD))?;
+    check(!drill.reusable || !drill.net.is_empty(), || {
+        "it is reusable and has no net".to_owned()
+    })
+}
+
+fn corner_guard(guard: &CornerGuard, layers: &HashSet<&String>) -> Check {
+    check(!guard.net.is_empty(), || "it has no net".to_owned())?;
+    known(layers, &guard.layer)?;
+    place("it", guard.at)?;
+    check(guard.direction != [0, 0], || {
+        "its direction has no length".to_owned()
+    })?;
+    let far = |n: &i64| (-2 * MAX_COORD..=2 * MAX_COORD).contains(n);
+    check(guard.direction.iter().all(far), || {
+        "its direction is too long".to_owned()
+    })
+}
+
+fn rules(net: &Net, layers: &HashSet<&String>, routes: &HashSet<&String>) -> Check {
+    within("its width", net.width_nm, &SIZE)?;
+    within("its clearance", net.clearance_nm, &CLEARANCE)?;
+    within("its via diameter", net.via_diameter_nm, &SIZE)?;
+    within("its via drill", net.via_drill_nm, &SIZE)?;
+    check(net.via_drill_nm < net.via_diameter_nm, || {
+        let (drill, diameter) = (net.via_drill_nm, net.via_diameter_nm);
+        format!("its via drill of {drill} nm is not smaller than the via of {diameter} nm")
+    })?;
+    within("its length offset", net.length_offset_nm, &(0..=MAX_COORD))?;
+    for layer in net.allowed_layers.iter().flatten() {
+        check(routes.contains(layer), || {
+            format!("its layer {} is not in routing_layers", shown(layer))
+        })?;
     }
-    let mut groups = request.length_matches.iter();
-    if let Some(group) = groups.find(|group| invalid_match(group)) {
-        let names: Vec<_> = group.nets.iter().take(4).map(|net| shown(net)).collect();
-        return Err(format!(
-            "invalid length limits or their nets: {} nets, {}",
-            group.nets.len(),
-            names.join(", ")
-        ));
+    at_most("its list of groups", net.groups.len(), MAX_GROUPS)?;
+    for (index, group) in net.groups.iter().enumerate() {
+        check(!group.is_empty(), || format!("its group {index} is empty"))?;
+        at_most(&format!("its group {index}"), group.len(), MAX_TERMINALS)?;
+        for (at, end) in group.iter().enumerate() {
+            terminal(end, layers)
+                .map_err(|why| format!("terminal {at} of its group {index}: {why}"))?;
+        }
     }
-    shove::validate(request, point, id)
+    at_most("its decoupling", net.decoupling.len(), MAX_CAPACITORS)?;
+    let mut ids = HashSet::new();
+    for pair in &net.decoupling {
+        let why = if ![&pair.id, &pair.ic_pad_id, &pair.capacitor_pad_id]
+            .into_iter()
+            .all(|own| id(own))
+        {
+            "has an id that is empty or too long"
+        } else if pair.ic_pad_id == pair.capacitor_pad_id {
+            "has one pad twice"
+        } else if !ids.insert(&pair.id) {
+            "has the id of another"
+        } else {
+            continue;
+        };
+        return Err(format!("its decoupling {} {why}", shown(&pair.id)));
+    }
+    Ok(())
+}
+
+fn terminal(end: &Terminal, layers: &HashSet<&String>) -> Check {
+    place("it", end.position())?;
+    check(end.pad_id.as_deref().is_none_or(id), || {
+        "its pad_id is empty or too long".to_owned()
+    })?;
+    check(!end.layers.is_empty(), || "it has no layer".to_owned())?;
+    for layer in &end.layers {
+        known(layers, layer)?;
+    }
+    let is_pad = end.pad_id.is_some() && !end.via_only;
+    if let Some(axis) = end.breakout_axis {
+        check(is_pad, || {
+            "it has a breakout_axis and is no pad that a track can reach".to_owned()
+        })?;
+        check(axis != [0, 0] && point(axis), || {
+            "its breakout_axis has no length or is too long".to_owned()
+        })?;
+    }
+    if let Some(fanout) = end.fanout {
+        check(is_pad && end.layers.len() == 1, || {
+            "it has a fanout and is no pad on one layer that a track can reach".to_owned()
+        })?;
+        check(fanout.valid(), || {
+            "a way of its fanout has no length or is longer than 3 mm".to_owned()
+        })?;
+    }
+    Ok(())
+}
+
+fn differential_pair(pair: &DifferentialPair) -> Check {
+    within("its gap", pair.gap_nm, &SIZE)?;
+    for (what, limit) in [
+        ("its target length", pair.target_length_nm),
+        ("its length tolerance", pair.length_tolerance_nm),
+        ("its least length", pair.min_length_nm),
+        ("its greatest length", pair.max_length_nm),
+        ("its greatest skew", pair.max_skew_nm),
+    ] {
+        limit.map_or(Ok(()), |limit| within(what, limit, &LENGTH))?;
+    }
+    check(
+        pair.length_tolerance_nm.is_none() || pair.target_length_nm.is_some(),
+        || "it has a length tolerance without a target".to_owned(),
+    )?;
+    in_order(pair.min_length_nm, pair.max_length_nm)
+}
+
+fn length_match(group: &LengthMatch, nets: &HashSet<&String>) -> Check {
+    check(!group.nets.is_empty(), || "it has no net".to_owned())?;
+    let mut members = HashSet::new();
+    for net in &group.nets {
+        check(nets.contains(net), || {
+            format!("the request has no net {}", shown(net))
+        })?;
+        check(members.insert(net), || {
+            format!("it has the net {} twice", shown(net))
+        })?;
+    }
+    let limits = [
+        ("its least length", group.min_length_nm),
+        ("its greatest length", group.max_length_nm),
+        ("its greatest skew", group.max_skew_nm),
+    ];
+    check(limits.iter().any(|(_, limit)| limit.is_some()), || {
+        "it has no limit".to_owned()
+    })?;
+    for (what, limit) in limits {
+        limit.map_or(Ok(()), |limit| within(what, limit, &LENGTH))?;
+    }
+    in_order(group.min_length_nm, group.max_length_nm)
+}
+
+fn in_order(min: Option<i64>, max: Option<i64>) -> Check {
+    check(min.zip(max).is_none_or(|(min, max)| min <= max), || {
+        "its least length is above its greatest".to_owned()
+    })
 }

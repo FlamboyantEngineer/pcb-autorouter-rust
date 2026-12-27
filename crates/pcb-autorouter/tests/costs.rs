@@ -2,7 +2,7 @@
 
 mod round8_router_search_support;
 
-use pcb_autorouter::{Backend, Costs, Error, Pass, Request, Terminal, route};
+use pcb_autorouter::{Backend, Costs, Error, Pass, Request, RequestPart, Terminal, route};
 use round8_router_search_support::{B, F, MM, board, complete, net, obstacle, rect, terminal};
 
 /// Two pads on the top with a wall between them that reaches this far to both sides.
@@ -66,7 +66,10 @@ fn ar_req_11_costs_have_limits_and_defaults() {
     assert_eq!((some.via, some.turn), (1, Costs::default().turn));
 
     let message = |request: &Request| match route(request) {
-        Err(Error::Invalid(message)) => message,
+        Err(Error::Invalid(invalid)) => {
+            assert_eq!(invalid.part, RequestPart::Costs);
+            invalid.message
+        }
         other => panic!("{other:?}"),
     };
     request.costs.layers.insert("X.Cu".to_owned(), 1);

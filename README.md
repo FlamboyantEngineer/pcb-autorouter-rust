@@ -79,7 +79,7 @@ Route a board. The model has no widths or clearances, so they come from you.
 use ecad_model::Point;
 use ecad_model::board::{Board, Net, Pad};
 use ecad_model::geometry::{Contour, Size, mm};
-use pcb_autorouter::board::{BoardOptions, Plan, Rules};
+use pcb_autorouter::board::{BoardOptions, NetRule, Plan};
 
 let mut board = Board { copper_layer_count: 2, ..Board::default() }; // or from a reader
 board.outlines.push(Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0)));
@@ -90,7 +90,7 @@ for x in [2.0, 18.0] {
 }
 
 let options = BoardOptions {
-    rules: Rules { width: mm(0.15), clearance: mm(0.15), ..Rules::default() },
+    rules: NetRule { track_width: mm(0.15), clearance: mm(0.15), ..NetRule::default() },
     ..BoardOptions::default()
 };
 let plan = Plan::new(&board, &options)?;
@@ -107,7 +107,8 @@ assert_eq!(board.tracks.len(), 1);
 ```
 
 `BoardOptions` also has sizes for net classes and nets, the grid, the layers, the nets to route and what to do
-with differential pairs. `Plan::skipped` names the nets that were left out.
+with differential pairs. `outline` chooses one board of a panel, and `zone_pours` has the clearance and the bridges of
+single pours. All of it can be read from JSON. `Plan::skipped` names the nets that were left out.
 
 Choose the nets of each call to route in the order you want, and make pours between two calls:
 
@@ -124,7 +125,7 @@ for nets in [NetSelect::prefix("DDR_"), NetSelect::Component("U3".into()), NetSe
     let reply = pcb_autorouter::route(&plan.request)?;
     plan.apply(&mut board, &reply);
 }
-let pours = suggest_pours(&board); // ground on the free layers, or your own list
+let pours = suggest_pours(&board, &options); // ground on the free layers, or your own list
 add_pours(&mut board, &pours, &options)?;
 fill_pours(&mut board, &options)?;
 # Ok(())
@@ -189,7 +190,8 @@ From another language, write the same request as JSON to the program:
 python3 ../pcb-dev.py autorouter run --release --bin pcb-autorouter < request.json
 ```
 
-[specs/PROGRAM.md](specs/PROGRAM.md) describes it, with a mode for many jobs in one process.
+With `--board` it takes a whole board and its options and gives back tracks, vias and fills. With `--lines` it takes
+many requests, one on each line. [specs/PROGRAM.md](specs/PROGRAM.md) describes it.
 
 ## Documentation
 
@@ -225,20 +227,11 @@ below. Resolve safety errors before retrying.
 
 Repeat the same check to measure warm reuse. Both the Cargo target and intermediate
 directory should stay under the shared cache. The standalone tests route made-up
-boards and exercise the JSON worker. The benchmark command compiles the Cargo test
+boards and run the program. The benchmark command compiles the Cargo test
 harnesses in the bench profile. Keep PCBWorld data,
 input boards, reference routes, measurement histories and exported replies outside
 `target`. The corpus test writes a report only if `CORPUS_OUT` names a destination.
 Choose a new path for each report.
-
-The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
-tests. Tests hold a shared file lock. The runner removes known outputs on
-success or failure and checks interrupted runs again on the next test.
-Busy, redirected, unmarked or unexpected files stay in place. Only synthetic
-`request.json`, `result.json` and `result.json.part` belong in a job directory.
-On older runners, each test creates its own marked folder in the OS temporary
-directory and checks the files before removing them on exit. An interrupted
-legacy test can leave an unclaimed folder. Preserve it for inspection.
 
 ### Cold verification and CI
 

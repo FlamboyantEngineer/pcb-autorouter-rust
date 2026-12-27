@@ -4,8 +4,8 @@ use crate::geometry::{
     Bounds, Geometry, crosses_boundary, distance_squared, inside, track_segment_legal,
 };
 use crate::protocol::{
-    MovementEdit, MovementGeometry, MovementItem, MovementPosition, MovementScope, Net, Pass,
-    Point, Request,
+    MoveReason, MovementEdit, MovementGeometry, MovementItem, MovementPosition, MovementScope, Net,
+    Pass, Point, Request,
 };
 
 const MAX_SCOPE_ITEMS: usize = 512;
@@ -516,7 +516,7 @@ fn overlay(
     scope: &MovementScope,
     planned: &[MovementPosition],
     previous: &[MovementEdit],
-    reason: &'static str,
+    reason: MoveReason,
 ) -> Option<Candidate> {
     let mut changes = HashMap::new();
     let previous: HashMap<_, _> = previous
@@ -858,7 +858,9 @@ pub fn candidates<'a>(
             .filter_map(move |(seed, delta)| plan(base, scope, &current, seed, delta))
             .filter(move |positions| seen.insert(positions.clone()))
             .take(MAX_PROBES)
-            .filter_map(move |positions| overlay(base, scope, &positions, current_moves, "shove"))
+            .filter_map(move |positions| {
+                overlay(base, scope, &positions, current_moves, MoveReason::Shove)
+            })
     })
 }
 
@@ -910,7 +912,7 @@ fn put_back<'a>(
                     }
                 })
                 .collect();
-            overlay(base, scope, &planned, current_moves, "cleanup")
+            overlay(base, scope, &planned, current_moves, MoveReason::Cleanup)
         })
     })
 }
@@ -946,7 +948,9 @@ fn steps_back<'a>(
                 Some(planned)
             })
             .take(MAX_PROBES)
-            .filter_map(move |positions| overlay(base, scope, &positions, current_moves, "cleanup"))
+            .filter_map(move |positions| {
+                overlay(base, scope, &positions, current_moves, MoveReason::Cleanup)
+            })
     })
 }
 
@@ -1127,7 +1131,7 @@ mod tests {
         assert!(plan(&request, scope, &current, 2, [200_000, 0]).is_none());
         assert!(plan(&request, scope, &current, 2, [50_000, 0]).is_none());
         let allowed = plan(&request, scope, &current, 2, [100_000, 0]).unwrap();
-        assert!(overlay(&request, scope, &allowed, &[], "shove").is_none());
+        assert!(overlay(&request, scope, &allowed, &[], MoveReason::Shove).is_none());
         assert_eq!(request.drills[0].at, [2_000_000, 2_000_000]);
     }
 

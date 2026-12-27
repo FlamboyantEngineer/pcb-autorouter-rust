@@ -6,9 +6,10 @@ use ecad_model::board::{Board, LengthRule, LengthRuleKind, Net, Pad, PadShape};
 use ecad_model::geometry::{Contour, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::{
-    BoardOptions, Plan, Pour, Routed, add_pours, fill_pours, route_board, route_board_with,
+    BoardError, BoardOptions, OpenReason, Plan, Pour, Routed, add_pours, fill_pours, route_board,
+    route_board_with,
 };
-use pcb_autorouter::{CancelToken, Error, Progress, Router};
+use pcb_autorouter::{CancelToken, Error, Failure, Progress, Router};
 
 fn pad(net: usize, x: f64, y: f64) -> Pad {
     Pad {
@@ -96,7 +97,7 @@ fn a_net_without_another_way_is_left_out_and_the_rest_stays() {
     assert_eq!(routed.withheld, [1]);
     assert_eq!(routed.open.len(), 1);
     assert_eq!(routed.open[0].net, 1);
-    assert!(routed.open[0].reason.contains("cut a pour"));
+    assert!(routed.open[0].reason.to_string().contains("cut a pour"));
     assert_eq!(open(&board), ["A"]);
     assert_eq!(nets(&routed, &board), [Some(2)]);
 }
@@ -111,7 +112,12 @@ fn only_the_connection_that_cuts_a_pour_is_left_out() {
     let routed = route_board(&mut board, &top_only()).unwrap();
     assert_eq!(routed.withheld, [1]);
     assert_eq!(routed.open.len(), 1);
-    assert!(routed.open[0].reason.starts_with("Some of its tracks"));
+    assert!(
+        routed.open[0]
+            .reason
+            .to_string()
+            .starts_with("Some of its tracks")
+    );
     assert_eq!(nets(&routed, &board), [Some(1), Some(2)]);
     let own = board.tracks[routed.first_track..].iter();
     let own = own.filter(|track| track.net == Some(1));
@@ -167,7 +173,10 @@ fn another_tool_can_fill_the_pours_and_an_error_changes_nothing() {
     assert!(count > 1);
 
     let mut board = start.clone();
-    let mut fail = |_: &mut Board| Err(Error::Invalid("no".to_owned()));
+    let mut fail = |_: &mut Board| {
+        let message = "no".to_owned();
+        Err(BoardError::Fill { message }.into())
+    };
     let result = route_board_with(
         &mut board,
         &options,
@@ -176,7 +185,7 @@ fn another_tool_can_fill_the_pours_and_an_error_changes_nothing() {
         &mut fail,
         &mut |_| {},
     );
-    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert!(matches!(result, Err(Error::Board(BoardError::Fill { .. }))));
     cancel.cancel();
     let mut fill = |board: &mut Board| fill_pours(board, &options);
     let result = route_board_with(
@@ -233,9 +242,17 @@ fn a_host_sees_each_step_and_can_end_the_work() {
 
     let (routed, steps) = run(Some(0), false);
     assert_eq!(steps, ["fill"]);
-    let open = routed.open.iter().map(|row| (row.net, row.reason.as_str()));
-    let reason = "the job ended before this net was done";
-    assert_eq!(open.collect::<Vec<_>>(), [(1, reason), (2, reason)]);
+    let open = routed.open.iter().map(|row| {
+        let OpenReason::Router(unresolved) = &row.reason else {
+            panic!("{row:?}")
+        };
+        (row.net, unresolved.failure, row.reason.to_string())
+    });
+    let ended = |net| {
+        let reason = "the job ended before this net was done".to_owned();
+        (net, Failure::SearchBudget, reason)
+    };
+    assert_eq!(open.collect::<Vec<_>>(), [ended(1), ended(2)]);
 
     // The first job is done. What it cut is taken back instead of laid again.
     let (routed, steps) = run(None, true);

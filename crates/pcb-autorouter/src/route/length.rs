@@ -5,7 +5,7 @@ use std::f64::consts::SQRT_2;
 
 use super::{Copper, Geometry, Net, Point, Prepared, Request, Track, add_accepted};
 use crate::geometry::{covers, distance_squared, edges};
-use crate::protocol::{LengthMatchResult, LengthTuning, Terminal};
+use crate::protocol::{LengthFailure, LengthMatchResult, LengthStatus, LengthTuning, Terminal};
 
 /// Tracks of a net where a bump is tried, the longest first.
 const MAX_TRACKS: usize = 32;
@@ -133,15 +133,15 @@ pub(super) fn match_lengths(
             .collect();
         let complete: Option<Vec<f64>> = lengths.iter().copied().collect();
         let reason = match &complete {
-            None => Some("not_one_path"),
+            None => Some(LengthFailure::NotOnePath),
             Some(lengths) => failure(rule, lengths),
         };
         results.push(LengthMatchResult {
             nets: rule.nets.clone(),
             status: if reason.is_some() {
-                "unresolved"
+                LengthStatus::Unresolved
             } else {
-                "matched"
+                LengthStatus::Matched
             },
             reason,
             skew_nm: complete
@@ -185,8 +185,8 @@ pub(super) fn match_lengths(
     }
     for (members, result) in groups.iter().zip(&mut results) {
         if result.reason.is_none() && members.iter().any(|net| out.contains(net)) {
-            result.status = "unresolved";
-            result.reason = Some("related_net_failed");
+            result.status = LengthStatus::Unresolved;
+            result.reason = Some(LengthFailure::RelatedNetFailed);
         }
     }
     tuned.retain(|change| !out.iter().any(|&net| request.nets[net].name == change.net));
@@ -202,16 +202,16 @@ fn spread(lengths: &[f64]) -> f64 {
     high - low
 }
 
-fn failure(rule: &crate::protocol::LengthMatch, lengths: &[f64]) -> Option<&'static str> {
+fn failure(rule: &crate::protocol::LengthMatch, lengths: &[f64]) -> Option<LengthFailure> {
     let past = |length: f64, limit: Option<i64>, sign: f64| {
         limit.is_some_and(|limit| sign * (length - limit as f64) > TOLERANCE_NM)
     };
     if lengths.iter().any(|&n| past(n, rule.max_length_nm, 1.0)) {
-        Some("too_long")
+        Some(LengthFailure::TooLong)
     } else if lengths.iter().any(|&n| past(n, rule.min_length_nm, -1.0)) {
-        Some("too_short")
+        Some(LengthFailure::TooShort)
     } else if past(spread(lengths), rule.max_skew_nm, 1.0) {
-        Some("too_different")
+        Some(LengthFailure::TooDifferent)
     } else {
         None
     }

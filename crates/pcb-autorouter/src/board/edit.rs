@@ -2,37 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_edit::{Change, Conflict, NetRule, Options, Snapshot, copper};
+use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
-use ecad_model::board::{Board, NetId};
+use ecad_model::board::{Board, Component, NetId};
+use ecad_model::geometry::Contour;
+use ecad_model::layer::Layer;
 
-use super::{BoardOptions, NetSelect, Pass, Rules, checked, fill_pours, route_board_with};
+use super::{
+    BoardError, BoardOptions, NetKind, NetSelect, OpenReason, PackageKind, Pass, PourSettings,
+    checked, fill_pours, route_board_with,
+};
 use crate::{CancelToken, Error, Progress, Router};
-
-impl From<&NetRule> for Rules {
-    fn from(rule: &NetRule) -> Self {
-        Self {
-            width: rule.track_width,
-            clearance: rule.clearance,
-            via_diameter: rule.via_diameter,
-            via_drill: rule.via_drill,
-        }
-    }
-}
-
-impl From<&ecad_edit::Rules> for BoardOptions {
-    /// The defaults with the sizes and distances of a board.
-    fn from(rules: &ecad_edit::Rules) -> Self {
-        let classes = rules.classes.iter();
-        Self {
-            rules: (&rules.default).into(),
-            class_rules: classes.map(|(name, r)| (name.clone(), r.into())).collect(),
-            edge_clearance: rules.edge_clearance,
-            hole_to_hole: rules.hole_to_hole,
-            ..Self::default()
-        }
-    }
-}
 
 /// What a host does with [`Progress`].
 pub type OnProgress = Box<dyn FnMut(Progress<'_>) + Send>;
@@ -70,7 +50,7 @@ pub struct Autoroute {
     pub errors: Vec<Error>,
     /// The chosen nets that still have open connections, by name, with the reason. After [`ecad_edit::run`] this is
     /// what was planned: [`settle`](Self::settle) makes it what is on the board.
-    pub open: BTreeMap<String, String>,
+    pub open: BTreeMap<String, OpenReason>,
     /// Nets whose pour was cut and that got tracks or vias to join it again. They need not be among the chosen ones.
     pub mended: BTreeSet<String>,
     /// Stops the routing. A token stays cancelled: give a new one before the next call.
@@ -119,13 +99,69 @@ impl PadName {
     }
 }
 
+/// A part in every version of a board: its designator and its place.
+struct PartName {
+    designator: String,
+    at: Point,
+}
+
+impl PartName {
+    fn of(board: &Board, part: usize) -> Option<Self> {
+        let part = board.components.get(part)?;
+        Some(Self {
+            designator: part.designator.clone(),
+            at: part.position,
+        })
+    }
+
+    fn find(&self, board: &Board) -> Option<usize> {
+        let parts = board.components.iter().enumerate();
+        let same = parts.filter(|(_, part)| part.designator == self.designator);
+        let far = |part: &Component| part.position.distance(self.at);
+        let nearest = same.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+        nearest.map(|(index, _)| index)
+    }
+}
+
+/// A pour in every version of a board: its layer, its net and its place.
+struct ZoneName {
+    layer: Layer,
+    net: Option<String>,
+    at: Point,
+}
+
+impl ZoneName {
+    fn of(board: &Board, zone: usize) -> Option<Self> {
+        let zone = board.zones.get(zone)?;
+        let net = zone.net.and_then(|net| board.nets.get(net));
+        Some(Self {
+            layer: zone.layer,
+            net: net.map(|net| net.name.clone()),
+            at: zone.outline.bbox().center(),
+        })
+    }
+
+    fn find(&self, board: &Board) -> Option<usize> {
+        let zones = (0..board.zones.len()).filter_map(|zone| Some((zone, Self::of(board, zone)?)));
+        let same = zones.filter(|(_, zone)| zone.layer == self.layer && zone.net == self.net);
+        let far = |zone: &Self| zone.at.distance(self.at);
+        let nearest = same.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+        nearest.map(|(index, _)| index)
+    }
+}
+
 /// What the options say by index, for a board where the pads and nets have other places in their lists.
 struct Named {
     /// The chosen nets.
     nets: BTreeSet<String>,
+    /// The middle of the outline.
+    outline: Option<Point>,
     connection: Option<[Option<PadName>; 2]>,
     vias_in_pads: Vec<PadName>,
     capacitors: Vec<[PadName; 2]>,
+    packages: Vec<(PartName, PackageKind)>,
+    zones: Vec<(ZoneName, PourSettings)>,
+    kinds: Vec<(String, NetKind)>,
     passes: Vec<(String, Pass)>,
 }
 
@@ -139,15 +175,27 @@ impl Named {
                 .and_then(|pad| pad.net)
                 .into_iter()
                 .collect(),
-            None => options.nets.nets(board),
+            None => options.chosen(board),
         };
         let names = nets.into_iter().filter_map(|net| board.nets.get(net));
         Self {
             nets: names.map(|net| net.name.clone()).collect(),
+            outline: (options.outline)
+                .and_then(|outline| board.outlines.get(outline))
+                .map(|outline| outline.bbox().center()),
             connection: options.connection.map(|ends| ends.map(|i| pad(&i))),
             vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([pad(a)?, pad(b)?]))
+                .collect(),
+            packages: (options.packages.iter())
+                .filter_map(|(part, kind)| Some((PartName::of(board, *part)?, *kind)))
+                .collect(),
+            zones: (options.zone_pours.iter())
+                .filter_map(|(zone, own)| Some((ZoneName::of(board, *zone)?, own.clone())))
+                .collect(),
+            kinds: (options.kinds.iter())
+                .filter_map(|(net, kind)| Some((board.nets.get(*net)?.name.clone(), *kind)))
                 .collect(),
             passes: passes
                 .filter_map(|(net, pass)| Some((board.nets.get(*net)?.name.clone(), *pass)))
@@ -163,16 +211,32 @@ impl Named {
         let find = |pad: &PadName| pad.find(board);
         let connection = self.connection.as_ref().map(|[a, b]| {
             let end = |pad: &Option<PadName>| pad.as_ref().and_then(find);
-            let gone = || Error::Invalid("a pad of the connection is gone".to_owned());
-            Ok([end(a).ok_or_else(gone)?, end(b).ok_or_else(gone)?])
+            let gone = || Error::from(BoardError::ConnectionGone);
+            Ok::<_, Error>([end(a).ok_or_else(gone)?, end(b).ok_or_else(gone)?])
         });
         let passes = self.passes.iter();
         let capacitors = self.capacitors.iter();
+        let outline = self.outline.and_then(|middle| {
+            let outlines = board.outlines.iter().enumerate();
+            let far = |outline: &Contour| outline.bbox().center().distance(middle);
+            let nearest = outlines.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
+            nearest.map(|(index, _)| index)
+        });
         Ok(BoardOptions {
+            outline: outline.or(options.outline),
             connection: connection.transpose()?,
             vias_in_pads: self.vias_in_pads.iter().filter_map(find).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([find(a)?, find(b)?]))
+                .collect(),
+            packages: (self.packages.iter())
+                .filter_map(|(part, kind)| Some((part.find(board)?, *kind)))
+                .collect(),
+            zone_pours: (self.zones.iter())
+                .filter_map(|(zone, own)| Some((zone.find(board)?, own.clone())))
+                .collect(),
+            kinds: (self.kinds.iter())
+                .filter_map(|(net, kind)| Some((board.net_by_name(net)?, *kind)))
                 .collect(),
             passes: passes
                 .filter_map(|(net, pass)| Some((board.net_by_name(net)?, *pass)))
@@ -224,19 +288,16 @@ impl Autoroute {
     /// arguments are those of the [`Report`](ecad_edit::Report) of a run or of a [preview](ecad_edit::preview).
     pub fn settle(&mut self, conflicts: &[Conflict], taken_back: bool) {
         let chosen = |name: &str| (self.named.as_ref()).is_some_and(|n| n.nets.contains(name));
-        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        let mut out: BTreeMap<String, OpenReason> = BTreeMap::new();
         for conflict in conflicts {
             if let Some(net) = &conflict.net {
-                let reason = format!("Its new copper was left out: {}", conflict.reason);
-                out.insert(net.clone(), reason);
+                let conflict = conflict.reason.clone();
+                out.insert(net.clone(), OpenReason::LeftOut { conflict });
             }
         }
         if taken_back {
             for net in self.laid.iter().filter_map(net_of) {
-                out.entry(net.to_owned()).or_insert_with(|| {
-                    "Its new copper was taken back, since the design tool's check found new errors"
-                        .to_owned()
-                });
+                out.entry(net.to_owned()).or_insert(OpenReason::TakenBack);
             }
         }
         for (net, reason) in out {
@@ -403,8 +464,8 @@ mod tests {
     use std::convert::Infallible;
 
     use ecad_edit::{Access, Applied, ApplyError, BoardIds, Reason, Target, merge, run};
-    use ecad_model::board::{Net, Pad, Track};
-    use ecad_model::geometry::{Contour, Point, Shape, Size};
+    use ecad_model::board::{Net, Pad, Track, Zone};
+    use ecad_model::geometry::{Contour, Point, Shape, Size, mm};
     use ecad_model::layer::Layer;
 
     use std::sync::{Arc, Mutex};
@@ -475,6 +536,7 @@ mod tests {
             },
             net: None,
             component: None,
+            id: None,
         });
         let mut asked = Vec::new();
         let report = run(
@@ -512,6 +574,7 @@ mod tests {
                 },
                 net: None,
                 component: None,
+                id: None,
             });
         }
         let options = BoardOptions {
@@ -521,13 +584,13 @@ mod tests {
         let mut router = Autoroute::new(options);
         assert_eq!(router.route(&start).unwrap(), []);
         assert_eq!(router.open.keys().collect::<Vec<_>>(), ["N1"]);
-        assert_ne!(router.open["N1"], "");
+        assert_ne!(router.open["N1"].blockers(), []);
 
         router.cancel.cancel();
         assert_eq!(router.route(&board()), Err(Error::Cancelled));
     }
 
-    /// AR-BRD-30
+    /// AR-BRD-51
     #[test]
     fn progress_and_an_early_end_reach_the_host() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -561,6 +624,7 @@ mod tests {
             },
             net: None,
             component: None,
+            id: None,
         }
     }
 
@@ -578,7 +642,7 @@ mod tests {
             pad.size.height = 300_000;
         }
         let mut router = Autoroute::new(BoardOptions {
-            pairs: super::super::Pairs::Coupled { gap: 200_000 },
+            pairs: super::super::Pairs::Coupled { gap: Some(200_000) },
             ..BoardOptions::from(&start.rules)
         });
         let changes = router.route(&start).unwrap();
@@ -634,5 +698,45 @@ mod tests {
         };
         assert_eq!(router.again(&target.0, &[conflict]), []);
         assert_eq!(router.errors.len(), 1);
+    }
+
+    /// AR-BRD-29, AR-BRD-49, AR-PR-12
+    #[test]
+    fn outlines_and_pours_are_found_after_their_lists_changed() {
+        let rect = |x: f64| Contour::rect(Point::from_mm(x, 0.0), Point::from_mm(x + 9.0, 9.0));
+        let zone = |x: f64| Zone {
+            layer: Layer::TOP_COPPER,
+            net: Some(0),
+            outline: rect(x),
+            holes: Vec::new(),
+            fill: Vec::new(),
+            priority: 0,
+            keepout: None,
+            component: None,
+            name: None,
+            id: None,
+        };
+        let mut board = Board {
+            outlines: vec![rect(0.0), rect(20.0)],
+            zones: vec![zone(0.0), zone(20.0)],
+            nets: vec![Net::new("GND")],
+            ..Board::default()
+        };
+        let own = PourSettings {
+            clearance: Some(mm(1.0)),
+            ..PourSettings::default()
+        };
+        let options = BoardOptions {
+            outline: Some(1),
+            zone_pours: [(1, own.clone())].into(),
+            ..BoardOptions::default()
+        };
+        let named = Named::new(&options, &board);
+        board.outlines.reverse();
+        board.zones.rotate_right(1);
+        board.zones.insert(0, zone(40.0));
+        let found = named.on(&board, &options).unwrap();
+        assert_eq!(found.outline, Some(0));
+        assert_eq!(found.zone_pours, [(1, own)].into());
     }
 }

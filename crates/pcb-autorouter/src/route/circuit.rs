@@ -1,3 +1,5 @@
+use crate::protocol::DecouplingStatus;
+
 use super::{
     Bounds, Copper, DecouplingResult, Error, Geometry, Grid, HashSet, Instant, Job, Net, Request,
     Search, Terminal, accept_path, anchors, component, group_distance, route_window,
@@ -85,11 +87,11 @@ impl CircuitSearch<'_, '_> {
                 id: pair.id.clone(),
                 ic_pad_id: pair.ic_pad_id.clone(),
                 capacitor_pad_id: pair.capacitor_pad_id.clone(),
-                status: "local_failed",
+                status: DecouplingStatus::LocalFailed,
                 layer: None,
                 direct_tracks: Vec::new(),
                 rail_vias: Vec::new(),
-                reason: Some("no bounded clearance-safe direct same-layer path"),
+                reason: Some("no bounded clearance-safe direct same-layer path".to_owned()),
             };
             let before = self.copper.tracks.len();
             if let (Some((a, source)), Some((b, target))) = (
@@ -100,7 +102,7 @@ impl CircuitSearch<'_, '_> {
                     result.layer = self.same_layer(router, &source, &target, false)?;
                 }
                 if result.layer.is_some() && self.copper.tracks.len() > before {
-                    result.status = "connected";
+                    result.status = DecouplingStatus::Connected;
                     result.reason = None;
                     result.direct_tracks = self.copper.tracks[before..].to_vec();
                     let a = component(&mut parents, a);
@@ -112,13 +114,14 @@ impl CircuitSearch<'_, '_> {
                     }
                     local.push((a, self.copper.decoupling.len()));
                 } else if a == b {
-                    result.status = "already_connected";
-                    result.reason =
-                        Some("native group is connected; no new direct local path was proven");
+                    result.status = DecouplingStatus::AlreadyConnected;
+                    result.reason = Some(
+                        "native group is connected; no new direct local path was proven".to_owned(),
+                    );
                 }
             } else {
                 result.reason =
-                    Some("one or both specified physical pads lack a captured terminal");
+                    Some("one or both specified physical pads lack a captured terminal".to_owned());
             }
             self.copper.decoupling.push(result);
         }
@@ -194,9 +197,10 @@ impl CircuitSearch<'_, '_> {
                 if attached {
                     result.rail_vias = self.copper.vias[via_start..].to_vec();
                 } else {
-                    result.status = "rail_failed";
-                    result.reason =
-                        Some("direct copper retained; no clearance-safe rail connection");
+                    result.status = DecouplingStatus::RailFailed;
+                    result.reason = Some(
+                        "direct copper retained; no clearance-safe rail connection".to_owned(),
+                    );
                 }
             }
             // Do not expose a merged island's pads for independent future rail

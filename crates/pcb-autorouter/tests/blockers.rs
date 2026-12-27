@@ -2,7 +2,7 @@
 
 mod round8_router_search_support;
 
-use pcb_autorouter::{Drill, Pass, Terminal};
+use pcb_autorouter::{BlockReason, Drill, Pass, Terminal};
 use round8_router_search_support::{F, MM, board, net, obstacle, rect, routed, terminal};
 
 #[test]
@@ -38,7 +38,9 @@ fn ar_core_4_a_hole_that_is_too_near_has_its_id() {
     request.nets.push(net("A", Pass::Other, ends));
     let reply = routed(&request);
     let blockers = &reply.unresolved[0].blockers;
-    let hole = blockers.iter().find(|b| b.reason == "drill_spacing");
+    let hole = blockers
+        .iter()
+        .find(|b| b.reason == BlockReason::DrillSpacing);
     assert_eq!(hole.unwrap().item_id.as_deref(), Some("hole:0"));
 }
 

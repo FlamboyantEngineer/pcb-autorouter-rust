@@ -5,8 +5,8 @@ its requirement and its tests in the same pull request.
 
 | File | Area | Main code | Tests |
 | --- | --- | --- | --- |
-| [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs`, `tests/pours.rs`, `tests/select.rs`, `tests/edit.rs`, `tests/holes_and_keep_outs.rs` |
-| [POURS.md](POURS.md) | Ground planes and pours: making and filling them | `board/pours.rs` | `tests/pours.rs` |
+| [BOARD.md](BOARD.md) | From a board of `ecad-model` to a job, and back | `board/` | `tests/board.rs`, `tests/pours.rs`, `tests/select.rs`, `tests/reasons.rs`, `tests/pairs_and_parts.rs`, `tests/panels.rs`, `tests/edit.rs`, `tests/holes_and_keep_outs.rs` |
+| [POURS.md](POURS.md) | Ground planes and pours: making and filling them | `board/pours.rs` | `tests/pours.rs`, `tests/panels.rs` |
 | [CHECKED.md](CHECKED.md) | Routing that keeps the pours whole | `board/checked.rs` | `tests/checked.rs` |
 | [REQUEST.md](REQUEST.md) | What a job holds, and its limits | `protocol/`, `validate.rs` | `tests.rs` |
 | [GEOMETRY.md](GEOMETRY.md) | Clearances, angles and grids that every track and via keeps | `geometry.rs`, `grid.rs` | `tests.rs` |
@@ -32,7 +32,7 @@ its requirement and its tests in the same pull request.
   It can be made from a flag that the host has already.
 - **AR-CORE-7** With `time_limit_ms`, and after `CancelToken::finish`, a job comes to an end with what it has. No new search
   starts. The reply has the copper that is laid, and each net that is not done is in `Reply::unresolved` with the
-  failure `search_budget`. Matched lengths are still checked, so a group with a net that is not done is open.
+  failure `search_budget`; a pair has it as its reason too. Matched lengths are still checked, so a group with a net that is not done is open.
 - **AR-CORE-8** `Router::set_threads` says how many threads a job may use. With one, all work is on the thread that calls. The
   copper is the same with any number.
 - **AR-CORE-9** A job reports its `Progress` on the thread that calls: each net once, with the number of nets so far and

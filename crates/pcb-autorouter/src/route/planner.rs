@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::geometry::{BlockerKey, cross};
 use crate::octilinear::{DIRECTIONS, is_segment};
-use crate::protocol::{Blocker, Fanout};
+use crate::protocol::{BlockReason, Blocker, Failure, Fanout};
 use crate::search::Frontier;
 
 use super::{
@@ -15,7 +15,7 @@ const GROUPS_PER_NET: usize = 48;
 const CROSSING_NET_LIMIT: usize = 256;
 
 /// The net and the id of a thing in the way, the layer, the rule, and whether this job laid it.
-type Met = (String, Option<String>, usize, &'static str, bool);
+type Met = (String, Option<String>, usize, BlockReason, bool);
 
 #[derive(Clone, Default)]
 pub(super) struct Evidence {
@@ -31,15 +31,15 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
-    pub(super) fn kind(&self) -> &'static str {
+    pub(super) fn kind(&self) -> Failure {
         if self.enclosed_anchors > 0 || (self.empty_anchors > 0 && self.frontier == 0) {
-            "pad_exit"
+            Failure::PadExit
         } else if self.budget_limited || (self.oversized > 0 && self.searched == 0) {
-            super::SEARCH_BUDGET
+            Failure::SearchBudget
         } else if self.frontier > 0 {
-            "blocked_frontier"
+            Failure::BlockedFrontier
         } else {
-            "no_path"
+            Failure::NoPath
         }
     }
 
@@ -65,7 +65,7 @@ impl Evidence {
                 net: net.clone(),
                 item_id: item_id.clone(),
                 layer: request.layers[*layer].clone(),
-                reason,
+                reason: *reason,
                 hits,
                 at,
             })

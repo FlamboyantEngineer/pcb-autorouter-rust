@@ -16,9 +16,10 @@ use crate::gpu::{Gpu, GpuOptions, WindowResult};
 use crate::grid::{Grid, grid_extent};
 use crate::octilinear::VIA_COST;
 use crate::protocol::{
-    AttemptProfile, Backend, DecouplingResult, Metrics, MovementEdit, Net, NetOutcome, NetProfile,
-    OptimizationMetrics, PadBreakout, Pass, Point, QualityRoute, Reply, Request, Ripup, Terminal,
-    Track, Unresolved, VERSION, Via, WindowProfile,
+    AttemptProfile, Backend, DecouplingResult, DecouplingStatus, Failure, Metrics, MovementEdit,
+    Net, NetOutcome, NetProfile, OptimizationMetrics, PadBreakout, PairFailure, PairStatus, Pass,
+    Point, QualityRoute, Reply, Request, Ripup, SearchMode, Terminal, Track, Unresolved, VERSION,
+    Via, WindowProfile,
 };
 use crate::router::{Progress, Stop};
 use crate::search::{Anchor, Frontier, Path, Search, anchors};
@@ -51,8 +52,6 @@ const NET_NODES: usize = 60_000_000;
 /// Ideas that the clean-up checks in one job. One takes some microseconds.
 const CLEANUP_PROBES: usize = 20_000;
 const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
-/// The [failure](Unresolved::failure) of a net that no more work was allowed for.
-const SEARCH_BUDGET: &str = "search_budget";
 const NOT_REACHED: &str = "the job ended before this net was done";
 mod circuit;
 mod corridor;
@@ -209,7 +208,7 @@ impl Job {
             },
             gpu_device_reused,
             gpu_grid_reuse: gpu.is_some() && options.reuse_grids,
-            selection_reason,
+            selection_reason: selection_reason.to_owned(),
             ..Metrics::default()
         };
         Ok(Self {
@@ -457,7 +456,7 @@ impl Job {
         {
             let nodes = search.grid.edges.len();
             let mut attempt = AttemptProfile {
-                mode: "gpu_batch",
+                mode: SearchMode::GpuBatch,
                 windows_built: 1,
                 windows_searched: usize::from(!search.is_empty()),
                 gpu_limited_windows: usize::from(result.limited),
@@ -943,9 +942,11 @@ impl Job {
                     self.metrics.passes.record(request.nets[member].pass);
                     self.metrics.net_attempts += 1;
                     self.metrics.connection_attempts += 1;
-                    unresolved[member] =
-                        result.reason.map(|reason| format!("{}: {reason}", pair.id));
-                    self.evidence[member].budget_limited = result.reason == Some(SEARCH_BUDGET);
+                    unresolved[member] = result
+                        .reason
+                        .map(|reason| format!("The pair {} was not routed: {reason}", pair.id));
+                    self.evidence[member].budget_limited =
+                        result.reason == Some(PairFailure::SearchBudget);
                 }
                 if let Some([positive, negative]) = copper {
                     routes[members[0]] = Some(positive);
@@ -1022,11 +1023,13 @@ impl Job {
                 if !std::mem::replace(&mut pair_attempted[pair_index], true) {
                     let pair = &request.differential_pairs[pair_index];
                     let members = pair_members[pair_index];
+                    let reason = PairFailure::SearchBudget;
                     for member in members {
                         self.evidence[member].budget_limited = true;
-                        unresolved[member] = Some(format!("{}: {SEARCH_BUDGET}", pair.id));
+                        unresolved[member] =
+                            Some(format!("The pair {} was not routed: {reason}", pair.id));
                     }
-                    pair_results.push(differential::unresolved(pair, SEARCH_BUDGET));
+                    pair_results.push(differential::unresolved(pair, reason));
                     pair_order.push(members);
                 }
                 continue;
@@ -1096,8 +1099,8 @@ impl Job {
             length::match_lengths(&active, &pair_members, &mut routes, &mut unresolved);
         for (result, members) in pair_results.iter_mut().zip(&pair_order) {
             if result.reason.is_none() && routes[members[0]].is_none() {
-                result.status = "unresolved";
-                result.reason = Some("pair_length_or_skew_unmet");
+                result.status = PairStatus::Unresolved;
+                result.reason = Some(PairFailure::PairLengthOrSkewUnmet);
             }
         }
         // One net's copper can go back only after that of another, so ask again after each step.
@@ -1112,7 +1115,11 @@ impl Job {
             let Some(candidate) = cleanup else { break };
             moves = candidate.moves;
         }
-        let backend = if self.gpu.is_some() { "gpu" } else { "cpu" };
+        let backend = if self.gpu.is_some() {
+            Backend::Gpu
+        } else {
+            Backend::Cpu
+        };
         self.metrics.profiled_net_count = self.profiles.len();
         self.profiles.sort_by(|a, b| {
             b.elapsed_us
@@ -1192,9 +1199,9 @@ impl Job {
                     failure: if pair_for_net[index].is_some()
                         && !self.evidence[index].budget_limited
                     {
-                        "differential_pair"
+                        Failure::DifferentialPair
                     } else if routed[index] {
-                        "length_match"
+                        Failure::LengthMatch
                     } else {
                         self.evidence[index].kind()
                     },
@@ -1217,7 +1224,7 @@ impl Job {
         unresolved: &mut [Option<String>],
     ) -> Result<(), Error> {
         let progress = |copper: &Copper| {
-            let fed = |pair: &&DecouplingResult| pair.status == "connected";
+            let fed = |pair: &&DecouplingResult| pair.status == DecouplingStatus::Connected;
             copper.branches.len() + copper.decoupling.iter().filter(fed).count()
         };
         let previous = routes[index].take();
@@ -1576,7 +1583,11 @@ impl Job {
         let started = Instant::now();
         let result = self.route_net_inner(board, bounds, index, routes, branch);
         let mut attempt = std::mem::take(&mut self.attempt);
-        attempt.mode = if self.gpu.is_some() { "gpu" } else { "cpu" };
+        attempt.mode = if self.gpu.is_some() {
+            SearchMode::Gpu
+        } else {
+            SearchMode::Cpu
+        };
         attempt.elapsed_us = started.elapsed().as_micros();
         self.record_attempt(index, attempt);
         result
@@ -1714,7 +1725,7 @@ impl Job {
         for &report in &island.reports {
             let rail_vias = copper.vias[vias..].to_vec();
             let result = &mut copper.decoupling[report];
-            result.status = "connected";
+            result.status = DecouplingStatus::Connected;
             result.reason = None;
             result.rail_vias = rail_vias;
         }
@@ -1791,7 +1802,7 @@ impl Job {
                 let reason = if self.attempt.gpu_limited_windows > 0 {
                     self.evidence[index].budget_limited = true;
                     "GPU window budget exhausted before routing the net"
-                } else if self.evidence[index].kind() == "pad_exit" {
+                } else if self.evidence[index].kind() == Failure::PadExit {
                     "no clearance-safe pad exit to the routing grid using horizontal, vertical, or 45-degree segments"
                 } else if had_window {
                     "no clearance-safe path found on the permitted layers within the bounded search"
@@ -2558,7 +2569,7 @@ fn emit_path(request: &Request, net: &Net, grid: &Grid, path: Path, copper: &mut
                 net: net.name.clone(),
                 pad_id: pad_id.clone(),
                 layer: request.layers[grid.layers[local]].clone(),
-                status,
+                status: *status,
             });
         }
     }

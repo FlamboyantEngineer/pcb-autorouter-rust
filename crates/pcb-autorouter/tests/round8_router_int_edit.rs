@@ -33,6 +33,7 @@ fn board() -> Board {
         },
         net: Some(1),
         component: None,
+        id: None,
     });
     Board {
         copper_layer_count: 2,
@@ -59,6 +60,7 @@ fn board() -> Board {
             }),
             component: None,
             name: None,
+            id: None,
         }],
         ..Board::default()
     }

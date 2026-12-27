@@ -3,27 +3,40 @@
 `pcb-autorouter` runs jobs for a program in another language.
 
 - **AR-PRG-1** Without arguments it reads one request as JSON from standard input and writes the reply as one
-  line of JSON to standard output. A request is at most 32 MiB.
+  line of JSON to standard output. A request can have any size.
 - **AR-PRG-2** For each net it starts, it writes `{"event":"route_net","net":…,"pass":…}` to standard error. The caller
   has to read or discard standard error, else the program waits when the pipe is full. When it is closed, the lines are
   lost and the job goes on.
-- **AR-PRG-3** On an error it writes `{"event":"error","message":…}` to standard error and ends with code 1.
-- **AR-PRG-4** `--session-probe` prints `session-v1` and ends.
-- **AR-PRG-5** Fields of version 1 are only added, never removed or given another meaning.
+- **AR-PRG-3** On an error it writes `{"event":"error","message":…,"code":…}` to standard error and ends with code 1.
+  The code says what is wrong: `usage` the arguments or the environment, `json` the text of the input, `invalid` a
+  value in a request, `board` a board or its options, `gpu` the GPU, `io` a pipe, `failed` anything else.
+- **AR-PRG-5** The types `Request` and `Reply` of the library read and write this JSON. Fields of version 1 are only added, never removed or given another meaning.
 
-## Session
+## Many jobs
 
-`--session` runs many jobs in one process, so that a GPU stays open. The files are in the working directory.
+- **AR-PRG-6** With `--lines` the program answers each line of standard input, one request as in AR-PRG-1 without line
+  breaks, with one line, in the same order. A GPU stays open between them. It ends with code 0 when standard input
+  closes. Killing the process stops a job.
+- **AR-PRG-7** The answer to a job that fails is `{"version":1,"error":…,"code":…}`, and the next line is read. An
+  empty line gets no answer.
 
-- **AR-PRG-6** The program writes `ready`. For each job the caller writes `request.json` and sends the line
-  `route`. The program writes `result.json` and answers `ok` or `error`. In the second case the file has
-  `{"version":1,"error":…}`.
-- **AR-PRG-7** After each job it writes the line `session-job-end` to standard error.
-- **AR-PRG-8** `request.json` must be a regular file, and the caller must have removed the last `result.json`.
-  A `result.json` or `result.json.part` that is there ends the session.
-- **AR-PRG-9** `result.json` appears complete: it is written under the name `result.json.part` first. It is
-  at most 128 MiB; a larger reply fails its job only.
-- **AR-PRG-10** The session ends when standard input closes. Killing the process stops a job.
+## Boards
+
+- **AR-PRG-8** With `--board` the program does what `route_board` does, and writes the lines of AR-PRG-2; a net that takes
+  another way later has one more. It reads
+  `{"board":…,"options":…}`: a `Board` of `ecad-model` and a [`BoardOptions`](BOARD.md), both as JSON. Fields that are
+  not there have their defaults.
+- **AR-PRG-9** The answer is one line, `{"version":1,…}` with these fields. Nets and zones are their numbers in the
+  lists of the board.
+
+| Field | Meaning |
+| --- | --- |
+| `tracks`, `vias` | New ones, as in the board |
+| `moves` | Tracks and vias of the board that shifted, as in a reply; `track:3` is the one with the number 3 |
+| `fills` | `{"zone":…,"fill":…}` for each pour whose fill is another one now |
+| `open` | `{"net":…,"name":…,"reason":…,"message":…}` for each chosen net that is not connected |
+| `mended` | Nets that got copper because a new track parted their pour |
+| `unmatched` | Names in the options that no net has |
 
 ## Environment
 

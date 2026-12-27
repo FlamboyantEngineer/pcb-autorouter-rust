@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::octilinear::is_segment;
 use crate::protocol::{
-    Blocks, CornerGuard, Costs, Net, Point, Polygon, Request, StraightTrack, Track, Via,
+    BlockReason, Blocks, CornerGuard, Costs, Net, Point, Polygon, Request, StraightTrack, Track,
+    Via,
 };
 
 #[derive(Clone, Copy)]
@@ -227,7 +228,7 @@ pub(crate) struct BlockerKey<'a> {
     pub net: &'a str,
     pub item_id: Option<&'a str>,
     pub layer: usize,
-    pub reason: &'static str,
+    pub reason: BlockReason,
     pub provisional: bool,
     pub segment: Option<[Point; 2]>,
 }
@@ -1019,7 +1020,7 @@ impl<'a> Geometry<'a> {
                 net: "",
                 item_id: None,
                 layer,
-                reason: "board_edge_or_cutout",
+                reason: BlockReason::BoardEdgeOrCutout,
                 provisional: false,
                 segment: None,
             }];
@@ -1030,9 +1031,9 @@ impl<'a> Geometry<'a> {
                 item_id: item.item_id.or(item.pad_id),
                 layer,
                 reason: if item.pad_id.is_some() {
-                    "pad_clearance"
+                    BlockReason::PadClearance
                 } else {
-                    "copper_clearance"
+                    BlockReason::CopperClearance
                 },
                 provisional: item.provisional,
                 segment: item.segment(),
@@ -1047,7 +1048,7 @@ impl<'a> Geometry<'a> {
                 net: "",
                 item_id: None,
                 layer,
-                reason: "board_edge_or_cutout",
+                reason: BlockReason::BoardEdgeOrCutout,
                 provisional: false,
                 segment: None,
             }];
@@ -1071,7 +1072,7 @@ impl<'a> Geometry<'a> {
                         net: item.net,
                         item_id: item.item_id.or(Some(id)),
                         layer,
-                        reason: "annulus_on_pad",
+                        reason: BlockReason::AnnulusOnPad,
                         provisional: false,
                         segment: None,
                     });
@@ -1083,7 +1084,7 @@ impl<'a> Geometry<'a> {
                         net: item.net,
                         item_id: item.item_id.or(item.pad_id),
                         layer,
-                        reason: "via_clearance",
+                        reason: BlockReason::ViaClearance,
                         provisional: item.provisional,
                         segment: item.segment(),
                     }),
@@ -1103,7 +1104,7 @@ impl<'a> Geometry<'a> {
                 net: hole.reusable_on.unwrap_or(""),
                 item_id: hole.item_id,
                 layer,
-                reason: "drill_spacing",
+                reason: BlockReason::DrillSpacing,
                 provisional: false,
                 segment: None,
             });

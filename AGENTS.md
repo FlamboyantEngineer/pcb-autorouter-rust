@@ -19,8 +19,7 @@
 - Wait for conflicting builds to finish. Investigate unknown files, locked outputs and redirects before
   retrying. Never bypass a failed cleanup or clean a sibling target. Keep reports outside `target`.
 
-- Test the delegate with `python -B scripts/test-clean-build.py`. Use the fixture helper
-  for synthetic spool files. Never prune PCBWorld data, input boards, reference routes,
+- Test the delegate with `python -B scripts/test-clean-build.py`. Never prune PCBWorld data, input boards, reference routes,
   benchmark histories or user outputs. Keep `CORPUS_OUT` unset unless explicitly
   exporting a new comparison report.
 

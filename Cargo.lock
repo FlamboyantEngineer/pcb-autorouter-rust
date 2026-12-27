@@ -42,6 +42,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 name = "autorouter-cli"
 version = "0.1.0"
 dependencies = [
+ "ecad-model",
  "pcb-autorouter",
  "serde",
  "serde_json",
@@ -154,11 +155,15 @@ name = "ecad-edit"
 version = "0.1.0"
 dependencies = [
  "ecad-model",
+ "serde",
 ]
 
 [[package]]
 name = "ecad-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "equivalent"
