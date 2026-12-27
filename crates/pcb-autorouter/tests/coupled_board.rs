@@ -7,8 +7,9 @@ use ecad_model::Point;
 use ecad_model::board::{Board, LengthRule, LengthRuleKind, Net, Pad, PadShape};
 use ecad_model::geometry::{Contour, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::rules::PairRule;
 use pcb_autorouter::board::{
-    BoardOptions, Impedance, NetSelect, PairSize, Pairs, Plan, Pour, Rules, add_pours,
+    BoardOptions, Impedance, NetRule, NetSelect, Pairs, Plan, Pour, add_pours,
 };
 use pcb_autorouter::{Reply, route};
 
@@ -35,8 +36,8 @@ fn board(end: Layer) -> Board {
             .iter()
             .enumerate()
             .map(|(net, name)| Net {
-                name: (*name).to_owned(),
                 class: (net < 2 * LANES).then(|| "100R".to_owned()),
+                ..Net::new(*name)
             })
             .collect(),
         ..Board::default()
@@ -54,20 +55,20 @@ fn board(end: Layer) -> Board {
 }
 
 fn options() -> BoardOptions {
-    let pair = Some(PairSize {
+    let pair = Some(PairRule {
         width: mm(0.18),
         gap: mm(0.16),
     });
-    let rules = Rules {
-        width: mm(0.25),
+    let rules = NetRule {
+        track_width: mm(0.25),
         clearance: mm(0.15),
         pair,
-        ..Rules::default()
+        ..NetRule::default()
     };
     BoardOptions {
         class_rules: [("100R".to_owned(), rules)].into(),
         nets: NetSelect::prefix("LANE"),
-        pairs: Pairs::ByRules,
+        pairs: Pairs::Coupled { gap: None },
         ..BoardOptions::default()
     }
 }

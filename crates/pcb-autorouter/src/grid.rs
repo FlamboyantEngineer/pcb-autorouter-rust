@@ -1,6 +1,6 @@
 use crate::geometry::{Bounds, Geometry};
-use crate::octilinear::{DIRECTIONS, HEADINGS, NO_HEADING, VIA_COST, step_cost};
-use crate::protocol::{Net, Point, Request};
+use crate::octilinear::{DIRECTIONS, HEADINGS, NO_HEADING, step_cost};
+use crate::protocol::{Costs, Net, Point, Request};
 
 const VIA_OUT: u32 = 1 << 8;
 const VIA_IN: u32 = 1 << 9;
@@ -36,6 +36,8 @@ pub struct Grid {
     // Optional CPU cost fields change preference without changing legality.
     entry_costs: Vec<u32>,
     via_costs: Vec<u32>,
+    pub(crate) via_price: u32,
+    turn_price: u32,
     origin: Point,
     pitch: i64,
     /// The length that costs a step in the ways out of the pads.
@@ -117,6 +119,8 @@ impl Grid {
             edges: Vec::with_capacity(cells),
             entry_costs: Vec::new(),
             via_costs: Vec::new(),
+            via_price: whole.via_price,
+            turn_price: whole.turn_price,
             origin,
             pitch,
             lead_pitch: pitch,
@@ -205,6 +209,7 @@ impl Grid {
     fn check(&mut self, x: usize, y: usize, geometry: &Geometry<'_>, net: &Net, board_clear: bool) {
         let at = self.point_xy(x, y);
         let can_via = self.layers.len() > 1
+            && geometry.takes_vias(net)
             && geometry.routing_via_at(net, at)
             && geometry.grid_via_clear(net, at, board_clear);
         for local in 0..self.layers.len() {
@@ -252,6 +257,7 @@ impl Grid {
         pitch: i64,
         layers: &[usize],
         grid_origin: Point,
+        costs: &Costs,
         limit: usize,
     ) -> Option<Self> {
         let (origin, width, height) = grid_extent(board, board, pitch, grid_origin)?;
@@ -263,6 +269,8 @@ impl Grid {
             edges: vec![0; cells],
             entry_costs: Vec::new(),
             via_costs: Vec::new(),
+            via_price: costs.via,
+            turn_price: costs.turn,
             origin,
             pitch,
             lead_pitch: pitch,
@@ -283,6 +291,8 @@ impl Grid {
             edges: self.edges.clone(),
             entry_costs: sum(&self.entry_costs, entry),
             via_costs: sum(&self.via_costs, vias),
+            via_price: self.via_price,
+            turn_price: self.turn_price,
             origin: self.origin,
             pitch: self.pitch,
             lead_pitch: self.lead_pitch,
@@ -404,6 +414,8 @@ impl Grid {
             edges: vec![0; cells],
             entry_costs: Vec::new(),
             via_costs: Vec::new(),
+            via_price: geometry.costs().via,
+            turn_price: geometry.costs().turn,
             origin,
             pitch,
             lead_pitch: pitch,
@@ -417,7 +429,8 @@ impl Grid {
         });
         let mut reused = GridReuse::default();
         let extent = Bounds::between(origin, grid.point_xy(width - 1, height - 1));
-        let board_clear = geometry.board_window_clear(net, extent, layers.len() > 1);
+        let takes_vias = layers.len() > 1 && geometry.takes_vias(net);
+        let board_clear = geometry.board_window_clear(net, extent, takes_vias);
         for y in 0..height {
             for x in 0..width {
                 let at = grid.point_xy(x, y);
@@ -428,7 +441,7 @@ impl Grid {
                         .node_if_in_grid(old_x, old_y, 0)
                         .map(|node| (cached, node))
                 });
-                let can_via = layers.len() > 1
+                let can_via = takes_vias
                     && match overlap {
                         Some((cached, node)) => {
                             reused.vias += 1;
@@ -495,6 +508,17 @@ impl Grid {
             for (existing, price) in self.entry_costs.iter_mut().zip(prices) {
                 *existing += price;
             }
+        }
+    }
+
+    /// Adds what a step on each layer costs more.
+    pub(crate) fn price_layers(&mut self, request: &Request) {
+        let prices = &request.costs.layers;
+        let prices: Vec<u32> = (self.layers.iter())
+            .map(|&layer| prices.get(&request.layers[layer]).copied().unwrap_or(0))
+            .collect();
+        if prices.iter().any(|&price| price > 0) {
+            self.price_entries(|grid, node| prices[grid.xyz(node).2]);
         }
     }
 
@@ -674,7 +698,7 @@ impl Grid {
         let edge = self.edges[node];
         for direction in 0..8 {
             if edge & (1 << direction) != 0
-                && let Some(cost) = step_cost(heading, direction)
+                && let Some(cost) = step_cost(heading, direction, self.turn_price)
             {
                 let next = self.neighbor(node, direction);
                 visit(next * HEADINGS + direction, cost + self.entry_cost(next));
@@ -687,7 +711,7 @@ impl Grid {
                 if to != node / plane && self.edges[next] & VIA_IN != 0 {
                     visit(
                         next * HEADINGS + NO_HEADING,
-                        VIA_COST + self.entry_cost(next) + self.via_cost(next),
+                        self.via_price + self.entry_cost(next) + self.via_cost(next),
                     );
                 }
             }
@@ -708,7 +732,7 @@ impl Grid {
                         for direction in 0..HEADINGS {
                             visit(
                                 previous + direction,
-                                VIA_COST + self.entry_cost(node) + self.via_cost(node),
+                                self.via_price + self.entry_cost(node) + self.via_cost(node),
                             );
                         }
                     }
@@ -719,7 +743,7 @@ impl Grid {
             if edge & (1 << opposite) != 0 {
                 let previous = self.step(node, opposite).expect("validated edge") * HEADINGS;
                 for direction in 0..HEADINGS {
-                    if let Some(cost) = step_cost(direction, heading) {
+                    if let Some(cost) = step_cost(direction, heading, self.turn_price) {
                         visit(previous + direction, cost + self.entry_cost(node));
                     }
                 }

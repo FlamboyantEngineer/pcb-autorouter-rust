@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::octilinear::is_segment;
 use crate::protocol::{
-    Blocks, CornerGuard, Net, Point, Polygon, Request, StraightTrack, Track, Via,
+    BlockReason, Blocks, CornerGuard, Costs, Net, Point, Polygon, Request, StraightTrack, Track,
+    Via,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,7 +228,7 @@ pub(crate) struct BlockerKey<'a> {
     pub net: &'a str,
     pub item_id: Option<&'a str>,
     pub layer: usize,
-    pub reason: &'static str,
+    pub reason: BlockReason,
     pub provisional: bool,
     pub segment: Option<[Point; 2]>,
 }
@@ -352,10 +353,6 @@ impl<'a> Layer<'a> {
             matches!(item.shape, Shape::Polygon(polygon)
                 if inside(at, polygon) || crosses_boundary(at, at, polygon, radius))
         })
-    }
-
-    fn blocked(&self, net: &Net, a: Point, b: Point, new: New) -> bool {
-        self.blockers(net, a, b, new).next().is_some()
     }
 
     fn blockers<'b>(
@@ -555,15 +552,36 @@ impl Boundary {
     }
 }
 
+struct Edges {
+    outline: Boundary,
+    cutouts: Vec<Boundary>,
+}
+
+/// What is on the board before the job, with an index by place. It takes long to make for a large board, so
+/// everything that looks at one request shares it.
+struct Fixed<'a> {
+    board: &'a Request,
+    edges: Arc<Edges>,
+    layers: Vec<Layer<'a>>,
+    holes: Holes<'a>,
+    corner_guards: Cells<Vec<&'a CornerGuard>>,
+}
+
+/// A request with the index of its copper.
+#[derive(Clone)]
+pub(crate) struct Prepared<'a> {
+    pub(crate) request: &'a Request,
+    fixed: Arc<Fixed<'a>>,
+}
+
+/// The copper of the board and that of the job.
 #[derive(Clone)]
 pub struct Geometry<'a> {
     board: &'a Request,
+    fixed: Arc<Fixed<'a>>,
+    /// Copper and holes that came later.
     layers: Vec<Layer<'a>>,
-    drills: Cells<Vec<Hole<'a>>>,
-    large_drills: Vec<Hole<'a>>,
-    corner_guards: Cells<Vec<&'a CornerGuard>>,
-    outline: Arc<Boundary>,
-    cutouts: Arc<[Boundary]>,
+    holes: Holes<'a>,
     legality_revision: usize,
 }
 
@@ -602,6 +620,33 @@ struct Hole<'a> {
     at: Point,
     diameter: i64,
     reusable_on: Option<&'a str>,
+    item_id: Option<&'a str>,
+}
+
+#[derive(Clone, Default)]
+struct Holes<'a> {
+    cells: Cells<Vec<Hole<'a>>>,
+    large: Vec<Hole<'a>>,
+}
+
+impl<'a> Holes<'a> {
+    fn add(&mut self, hole: Hole<'a>) {
+        let extent = Bounds::between(hole.at, hole.at).grow((hole.diameter + 1) / 2);
+        // Like large copper, a hole spanning many cells is checked by every query.
+        if buckets(extent).take(257).count() > 256 {
+            self.large.push(hole);
+        } else {
+            for key in buckets(extent) {
+                self.cells.entry(key).or_default().push(hole);
+            }
+        }
+    }
+
+    fn nearby(&self, area: Bounds) -> impl Iterator<Item = &Hole<'a>> {
+        self.large
+            .iter()
+            .chain(buckets(area).flat_map(|key| self.cells.get(&key).into_iter().flatten()))
+    }
 }
 
 pub fn drills_separate(
@@ -617,31 +662,31 @@ pub fn drills_separate(
     dx * dx + dy * dy >= minimum * minimum
 }
 
-impl<'a> Geometry<'a> {
-    pub fn without_obstacles(board: &'a Request) -> Self {
-        let layers = board.layers.iter().map(|_| Layer::default()).collect();
+#[cfg(test)]
+thread_local! {
+    /// How often this thread made an index of a whole board.
+    pub(crate) static INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> Fixed<'a> {
+    fn bare(board: &'a Request, edges: Arc<Edges>) -> Self {
         Self {
             board,
-            layers,
-            drills: Cells::default(),
-            large_drills: Vec::new(),
+            edges,
+            layers: board.layers.iter().map(|_| Layer::default()).collect(),
+            holes: Holes::default(),
             corner_guards: Cells::default(),
-            outline: Arc::new(Boundary::new(&board.outline)),
-            cutouts: board
-                .cutouts
-                .iter()
-                .map(|polygon| Boundary::new(polygon))
-                .collect(),
-            legality_revision: 0,
         }
     }
 
-    pub(crate) fn legality_revision(&self) -> usize {
-        self.legality_revision
-    }
-
-    pub fn new(board: &'a Request) -> Self {
-        let mut geometry = Self::without_obstacles(board);
+    fn new(board: &'a Request) -> Self {
+        #[cfg(test)]
+        INDEXED.with(|count| count.set(count.get() + 1));
+        let edges = Edges {
+            outline: Boundary::new(&board.outline),
+            cutouts: board.cutouts.iter().map(|p| Boundary::new(p)).collect(),
+        };
+        let mut fixed = Self::bare(board, Arc::new(edges));
         let widths: HashMap<_, _> = board
             .nets
             .iter()
@@ -671,7 +716,7 @@ impl<'a> Geometry<'a> {
                     Bounds::polygon(&item.polygon),
                 ),
             };
-            geometry.layers[layer].add(Copper {
+            fixed.layers[layer].add(Copper {
                 shape,
                 net: &item.net,
                 clearance: item.clearance_nm,
@@ -684,28 +729,102 @@ impl<'a> Geometry<'a> {
             });
         }
         for drill in &board.drills {
-            geometry.add_drill(
-                drill.at,
-                drill.diameter_nm,
-                drill.reusable.then_some(&drill.net),
-            );
+            fixed.holes.add(Hole {
+                at: drill.at,
+                diameter: drill.diameter_nm,
+                reusable_on: drill.reusable.then_some(&drill.net),
+                item_id: drill.item_id.as_deref(),
+            });
         }
         for guard in &board.corner_guards {
             let cell = (
                 guard.at[0].div_euclid(BUCKET_NM),
                 guard.at[1].div_euclid(BUCKET_NM),
             );
-            geometry.corner_guards.entry(cell).or_default().push(guard);
+            fixed.corner_guards.entry(cell).or_default().push(guard);
         }
-        geometry
+        fixed
+    }
+}
+
+impl<'a> Prepared<'a> {
+    pub(crate) fn new(request: &'a Request) -> Self {
+        Self {
+            request,
+            fixed: Arc::new(Fixed::new(request)),
+        }
+    }
+
+    /// The copper of the board alone.
+    pub(crate) fn geometry(&self) -> Geometry<'a> {
+        Geometry::over(Arc::clone(&self.fixed))
+    }
+}
+
+impl<'a> Geometry<'a> {
+    fn over(fixed: Arc<Fixed<'a>>) -> Self {
+        let board = fixed.board;
+        Self {
+            board,
+            fixed,
+            layers: board.layers.iter().map(|_| Layer::default()).collect(),
+            holes: Holes::default(),
+            legality_revision: 0,
+        }
+    }
+
+    /// The same board without any copper, holes and corner guards.
+    pub(crate) fn emptied(&self) -> Self {
+        let edges = Arc::clone(&self.fixed.edges);
+        Self::over(Arc::new(Fixed::bare(self.board, edges)))
+    }
+
+    pub(crate) fn legality_revision(&self) -> usize {
+        self.legality_revision
+    }
+
+    pub fn new(board: &'a Request) -> Self {
+        Prepared::new(board).geometry()
+    }
+
+    fn nearby(&self, layer: usize, area: Bounds) -> impl Iterator<Item = &Copper<'a>> {
+        let fixed = self.fixed.layers[layer].nearby(area);
+        fixed.chain(self.layers[layer].nearby(area))
+    }
+
+    fn blockers<'b>(
+        &'b self,
+        layer: usize,
+        net: &'b Net,
+        a: Point,
+        b: Point,
+        new: New,
+    ) -> impl Iterator<Item = &'b Copper<'a>> + 'b {
+        let fixed = self.fixed.layers[layer].blockers(net, a, b, new);
+        fixed.chain(self.layers[layer].blockers(net, a, b, new))
+    }
+
+    /// Whether there are [`blockers`](Self::blockers). A search asks this for each step, and most layers have no copper
+    /// of the job yet.
+    fn blocked(&self, layer: usize, net: &Net, a: Point, b: Point, new: New) -> bool {
+        let hit = |layer: &Layer<'_>| layer.blockers(net, a, b, new).next().is_some();
+        let later = &self.layers[layer];
+        hit(&self.fixed.layers[layer]) || !later.items.is_empty() && hit(later)
+    }
+
+    /// Whether a via stands on a pad that does not take one. Only the board has pads.
+    fn on_pad(&self, approvals: &[String], net: &Net, at: Point, radius: i64) -> bool {
+        let mut layers = self.fixed.layers.iter();
+        layers.any(|layer| layer.pad_blocks_via(approvals, net, at, radius))
     }
 
     pub fn corner_directions(&self, net: &Net, layer: usize, at: Point) -> Vec<Point> {
-        if self.corner_guards.is_empty() {
+        let guards = &self.fixed.corner_guards;
+        if guards.is_empty() {
             return Vec::new();
         }
         buckets(Bounds::between(at, at).grow(CORNER_JOIN_NM))
-            .flat_map(|key| self.corner_guards.get(&key).into_iter().flatten())
+            .flat_map(|key| guards.get(&key).into_iter().flatten())
             .filter(|guard| {
                 guard.net == net.name
                     && guard.layer == self.board.layers[layer]
@@ -713,10 +832,6 @@ impl<'a> Geometry<'a> {
             })
             .map(|guard| guard.direction)
             .collect()
-    }
-
-    pub fn add_track(&mut self, track: &'a Track, clearance: i64) {
-        self.add_generated_track(track, &track.net, clearance, None);
     }
 
     pub(crate) fn add_current_branch(&mut self, track: &Track, net: &'a Net) {
@@ -757,7 +872,17 @@ impl<'a> Geometry<'a> {
         });
     }
 
-    pub fn add_via(&mut self, via: &'a Via, clearance: i64) {
+    /// Adds what the job laid for a net.
+    pub(crate) fn add_net(&mut self, net: &'a Net, tracks: &[Track], vias: &[Via]) {
+        for track in tracks {
+            self.add_generated_track(track, &net.name, net.clearance_nm, None);
+        }
+        for via in vias {
+            self.add_generated_via(via, &net.name, net.clearance_nm);
+        }
+    }
+
+    fn add_generated_via(&mut self, via: &Via, net: &'a str, clearance: i64) {
         let radius = (via.diameter_nm + 1) / 2;
         let bounds = Bounds::between(via.at, via.at).grow(radius);
         let clearance = self
@@ -766,7 +891,7 @@ impl<'a> Geometry<'a> {
         for layer in &mut self.layers {
             layer.add(Copper {
                 shape: Shape::Stroke(via.at, via.at, via.diameter_nm),
-                net: &via.net,
+                net,
                 clearance,
                 blocks: Blocks::All,
                 bounds,
@@ -776,7 +901,7 @@ impl<'a> Geometry<'a> {
                 provisional: true,
             });
         }
-        self.add_drill(via.at, via.drill_nm, Some(&via.net));
+        self.add_drill(via.at, via.drill_nm, Some(net));
     }
 
     /// Keep unrelated later rail links from feeding a decoupling branch again,
@@ -831,36 +956,27 @@ impl<'a> Geometry<'a> {
 
     pub fn add_drill(&mut self, at: Point, diameter: i64, reusable_on: Option<&'a str>) {
         self.legality_revision += 1;
-        let extent = Bounds::between(at, at).grow((diameter + 1) / 2);
-        let hole = Hole {
+        self.holes.add(Hole {
             at,
             diameter,
             reusable_on,
-        };
-        // Like large copper, a hole spanning many cells is checked by every query.
-        if buckets(extent).take(257).count() > 256 {
-            self.large_drills.push(hole);
-        } else {
-            for key in buckets(extent) {
-                self.drills.entry(key).or_default().push(hole);
-            }
-        }
+            item_id: None,
+        });
     }
 
     fn drill_nearby(&self, at: Point, radius: i64) -> impl Iterator<Item = &Hole<'a>> {
-        self.large_drills.iter().chain(
-            buckets(Bounds::between(at, at).grow(radius))
-                .flat_map(|key| self.drills.get(&key).into_iter().flatten()),
-        )
+        let area = Bounds::between(at, at).grow(radius);
+        self.fixed.holes.nearby(area).chain(self.holes.nearby(area))
     }
 
     /// Whether copper of a net with this radius is on the board, with the distance to its edges.
     fn on_board(&self, net: &Net, a: Point, b: Point, radius: i64) -> bool {
         let clearance = net.clearance_nm.max(self.board.edge_clearance_nm);
-        self.outline.inside(a)
-            && self.outline.inside(b)
-            && !self.outline.near(a, b, radius, clearance)
-            && !self.cutouts.iter().any(|cutout| {
+        let Edges { outline, cutouts } = &*self.fixed.edges;
+        outline.inside(a)
+            && outline.inside(b)
+            && !outline.near(a, b, radius, clearance)
+            && !cutouts.iter().any(|cutout| {
                 cutout.inside(a) || cutout.inside(b) || cutout.near(a, b, radius, clearance)
             })
     }
@@ -904,21 +1020,20 @@ impl<'a> Geometry<'a> {
                 net: "",
                 item_id: None,
                 layer,
-                reason: "board_edge_or_cutout",
+                reason: BlockReason::BoardEdgeOrCutout,
                 provisional: false,
                 segment: None,
             }];
         }
-        self.layers[layer]
-            .blockers(net, a, b, New::track(net))
+        self.blockers(layer, net, a, b, New::track(net))
             .map(|item| BlockerKey {
                 net: item.net,
                 item_id: item.item_id.or(item.pad_id),
                 layer,
                 reason: if item.pad_id.is_some() {
-                    "pad_clearance"
+                    BlockReason::PadClearance
                 } else {
-                    "copper_clearance"
+                    BlockReason::CopperClearance
                 },
                 provisional: item.provisional,
                 segment: item.segment(),
@@ -933,15 +1048,15 @@ impl<'a> Geometry<'a> {
                 net: "",
                 item_id: None,
                 layer,
-                reason: "board_edge_or_cutout",
+                reason: BlockReason::BoardEdgeOrCutout,
                 provisional: false,
                 segment: None,
             }];
         }
         let area = Bounds::between(at, at).grow(radius);
         let mut keys = Vec::new();
-        for (layer, copper) in self.layers.iter().enumerate() {
-            for item in copper.nearby(area) {
+        for layer in 0..self.layers.len() {
+            for item in self.nearby(layer, area) {
                 let Some(id) = item.pad_id else { continue };
                 if (item.net != net.name
                     || !self
@@ -957,20 +1072,19 @@ impl<'a> Geometry<'a> {
                         net: item.net,
                         item_id: item.item_id.or(Some(id)),
                         layer,
-                        reason: "annulus_on_pad",
+                        reason: BlockReason::AnnulusOnPad,
                         provisional: false,
                         segment: None,
                     });
                 }
             }
             keys.extend(
-                copper
-                    .blockers(net, at, at, New::via(self.board, net))
+                self.blockers(layer, net, at, at, New::via(self.board, net))
                     .map(|item| BlockerKey {
                         net: item.net,
                         item_id: item.item_id.or(item.pad_id),
                         layer,
-                        reason: "via_clearance",
+                        reason: BlockReason::ViaClearance,
                         provisional: item.provisional,
                         segment: item.segment(),
                     }),
@@ -988,9 +1102,9 @@ impl<'a> Geometry<'a> {
         }) {
             keys.push(BlockerKey {
                 net: hole.reusable_on.unwrap_or(""),
-                item_id: None,
+                item_id: hole.item_id,
                 layer,
-                reason: "drill_spacing",
+                reason: BlockReason::DrillSpacing,
                 provisional: false,
                 segment: None,
             });
@@ -1008,7 +1122,7 @@ impl<'a> Geometry<'a> {
     ) -> bool {
         let radius = (net.width_nm + 1) / 2;
         (board_clear || self.on_board(net, a, b, radius))
-            && !self.layers[layer].blocked(net, a, b, New::track(net))
+            && !self.blocked(layer, net, a, b, New::track(net))
     }
 
     pub fn via_clear(&self, net: &Net, at: Point) -> bool {
@@ -1020,23 +1134,26 @@ impl<'a> Geometry<'a> {
             return true;
         }
         let drill_radius = (net.via_drill_nm + 1) / 2 + self.board.min_hole_to_hole_nm;
-        if self.drill_nearby(at, drill_radius).any(|hole| {
-            !drills_separate(
-                at,
-                net.via_drill_nm,
-                hole.at,
-                hole.diameter,
-                self.board.min_hole_to_hole_nm,
-            )
-        }) {
+        let near = |holes: &Holes<'_>| {
+            let area = Bounds::between(at, at).grow(drill_radius);
+            holes.nearby(area).any(|hole| {
+                !drills_separate(
+                    at,
+                    net.via_drill_nm,
+                    hole.at,
+                    hole.diameter,
+                    self.board.min_hole_to_hole_nm,
+                )
+            })
+        };
+        if near(&self.fixed.holes) || near(&self.holes) {
             return false;
         }
         let radius = (net.via_diameter_nm + 1) / 2;
         (board_clear || self.on_board(net, at, at, radius))
-            && self.layers.iter().all(|layer| {
-                !layer.pad_blocks_via(&self.board.via_in_pad_approved, net, at, radius)
-                    && !layer.blocked(net, at, at, New::via(self.board, net))
-            })
+            && !self.on_pad(&self.board.via_in_pad_approved, net, at, radius)
+            && (0..self.layers.len())
+                .all(|layer| !self.blocked(layer, net, at, at, New::via(self.board, net)))
     }
 
     pub fn reuses_drill(&self, net: &Net, at: Point) -> bool {
@@ -1052,17 +1169,22 @@ impl<'a> Geometry<'a> {
         (self.board.on_grid(at) && self.board.on_via_grid(at)) || self.reuses_drill(net, at)
     }
 
+    pub(crate) fn costs(&self) -> &'a Costs {
+        &self.board.costs
+    }
+
+    /// A net with a length to keep has to be one path on one layer.
+    pub(crate) fn takes_vias(&self, net: &Net) -> bool {
+        !self.board.has_length(&net.name)
+    }
+
     pub fn terminal_via_clear(&self, net: &Net, at: Point) -> bool {
         self.routing_via_at(net, at) && self.via_clear(net, at)
     }
 
     pub(crate) fn off_pad_via(&self, net: &Net, at: Point) -> bool {
         let radius = (net.via_diameter_nm + 1) / 2;
-        self.terminal_via_clear(net, at)
-            && self
-                .layers
-                .iter()
-                .all(|layer| !layer.pad_blocks_via(&[], net, at, radius))
+        self.terminal_via_clear(net, at) && !self.on_pad(&[], net, at, radius)
     }
 
     pub fn pad_polygons<'b>(
@@ -1072,15 +1194,13 @@ impl<'a> Geometry<'a> {
         pad_id: &'b str,
         at: Point,
     ) -> impl Iterator<Item = &'a [Point]> + 'b {
-        self.layers[layer]
-            .nearby(Bounds::between(at, at))
+        self.nearby(layer, Bounds::between(at, at))
             .filter(move |item| item.pad_id == Some(pad_id) && item.net == net.name)
             .filter_map(|item| item.pad_contact)
     }
 
     pub fn track_ends_at(&self, layer: usize, at: Point) -> bool {
-        self.layers[layer]
-            .nearby(Bounds::between(at, at))
+        self.nearby(layer, Bounds::between(at, at))
             .any(|item| match item.shape {
                 Shape::NativeTrack { track, .. } => track.start == at || track.end == at,
                 Shape::GeneratedTrack { start, end, .. } => start == at || end == at,
@@ -1095,8 +1215,7 @@ impl<'a> Geometry<'a> {
         at: Point,
         direction: [f64; 2],
     ) -> f64 {
-        self.layers[layer]
-            .nearby(Bounds::between(at, at))
+        self.nearby(layer, Bounds::between(at, at))
             .filter(|item| item.pad_id == Some(pad_id))
             .filter_map(|item| match item.shape {
                 Shape::Polygon(poly) => Some(poly),
@@ -1122,6 +1241,8 @@ impl<'a> Geometry<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
     use crate::protocol::Obstacle;
 
@@ -1206,7 +1327,7 @@ mod tests {
                 width_nm: b.width_nm,
             };
             let mut with_track = Geometry::new(&request);
-            with_track.add_track(&track, b.clearance_nm);
+            with_track.add_net(b, slice::from_ref(&track), &[]);
             assert_eq!(with_track.via_clear(a, at), clear);
             let via = Via {
                 net: b.name.clone(),
@@ -1215,7 +1336,7 @@ mod tests {
                 drill_nm: b.via_drill_nm,
             };
             let mut with_via = Geometry::new(&request);
-            with_via.add_via(&via, b.clearance_nm);
+            with_via.add_net(b, &[], slice::from_ref(&via));
             assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
             let next = [at[0] + 8 * NM + extra - nearer, at[1]];
             assert_eq!(with_via.via_clear(a, next), clear);
@@ -1239,7 +1360,7 @@ mod tests {
                 width_nm: b.width_nm,
             };
             let mut with_track = Geometry::new(&request);
-            with_track.add_track(&track, b.clearance_nm);
+            with_track.add_net(b, slice::from_ref(&track), &[]);
             assert_eq!(with_track.via_clear(a, at), clear);
             let via = Via {
                 net: b.name.clone(),
@@ -1248,7 +1369,7 @@ mod tests {
                 drill_nm: b.via_drill_nm,
             };
             let mut with_via = Geometry::new(&request);
-            with_via.add_via(&via, b.clearance_nm);
+            with_via.add_net(b, &[], slice::from_ref(&via));
             assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
         }
     }

@@ -2,17 +2,20 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::geometry::{BlockerKey, cross};
 use crate::octilinear::{DIRECTIONS, is_segment};
-use crate::protocol::{Blocker, Fanout};
+use crate::protocol::{BlockReason, Blocker, Failure, Fanout};
 use crate::search::Frontier;
 
 use super::{
-    Copper, Geometry, Grid, Instant, Metrics, Net, Pass, Point, Request, Reverse, Terminal,
-    routing_layers,
+    Copper, Geometry, Grid, Instant, Metrics, Net, Pass, Point, Prepared, Request, Reverse,
+    Terminal, routing_layers,
 };
 
 const TERMINALS_PER_GROUP: usize = 12;
 const GROUPS_PER_NET: usize = 48;
 const CROSSING_NET_LIMIT: usize = 256;
+
+/// The net and the id of a thing in the way, the layer, the rule, and whether this job laid it.
+type Met = (String, Option<String>, usize, BlockReason, bool);
 
 #[derive(Clone, Default)]
 pub(super) struct Evidence {
@@ -22,26 +25,27 @@ pub(super) struct Evidence {
     pub(super) frontier: usize,
     pub(super) budget_limited: bool,
     pub(super) searched: usize,
-    observed: BTreeMap<(String, Option<String>, usize, &'static str, bool), usize>,
+    /// How often each thing was met, and where first.
+    observed: BTreeMap<Met, (usize, Point)>,
     segments: BTreeMap<(String, usize, [Point; 2]), usize>,
 }
 
 impl Evidence {
-    pub(super) fn kind(&self) -> &'static str {
+    pub(super) fn kind(&self) -> Failure {
         if self.enclosed_anchors > 0 || (self.empty_anchors > 0 && self.frontier == 0) {
-            "pad_exit"
+            Failure::PadExit
         } else if self.budget_limited || (self.oversized > 0 && self.searched == 0) {
-            "search_budget"
+            Failure::SearchBudget
         } else if self.frontier > 0 {
-            "blocked_frontier"
+            Failure::BlockedFrontier
         } else {
-            "no_path"
+            Failure::NoPath
         }
     }
 
     pub(super) fn ranked_provisional(&self) -> Vec<(&str, usize)> {
         let mut by_net: BTreeMap<&str, usize> = BTreeMap::new();
-        for ((net, _, _, _, provisional), &hits) in &self.observed {
+        for ((net, _, _, _, provisional), &(hits, _)) in &self.observed {
             if *provisional && !net.is_empty() {
                 *by_net.entry(net).or_default() += hits;
             }
@@ -53,16 +57,17 @@ impl Evidence {
 
     pub(super) fn blockers(&self, request: &Request) -> Vec<Blocker> {
         let mut ranked: Vec<_> = self.observed.iter().collect();
-        ranked.sort_by_key(|(key, hits)| (Reverse(**hits), *key));
+        ranked.sort_by_key(|(key, (hits, _))| (Reverse(*hits), *key));
         ranked
             .into_iter()
             .take(24)
-            .map(|((net, item_id, layer, reason, _), &hits)| Blocker {
+            .map(|((net, item_id, layer, reason, _), &(hits, at))| Blocker {
                 net: net.clone(),
                 item_id: item_id.clone(),
                 layer: request.layers[*layer].clone(),
-                reason,
+                reason: *reason,
                 hits,
+                at,
             })
             .collect()
     }
@@ -101,7 +106,8 @@ impl Evidence {
         tracks + vias
     }
 
-    fn add<'a>(&mut self, keys: impl IntoIterator<Item = BlockerKey<'a>>) {
+    /// Adds what was met at a place.
+    fn add<'a>(&mut self, at: Point, keys: impl IntoIterator<Item = BlockerKey<'a>>) {
         for key in keys.into_iter().collect::<BTreeSet<_>>() {
             let item = (
                 key.net.to_owned(),
@@ -111,7 +117,7 @@ impl Evidence {
                 key.provisional,
             );
             if self.observed.len() < 512 || self.observed.contains_key(&item) {
-                *self.observed.entry(item).or_default() += 1;
+                self.observed.entry(item).or_insert((0, at)).0 += 1;
             }
             if let Some(segment) = key.segment {
                 let item = (key.net.to_owned(), key.layer, segment);
@@ -138,11 +144,12 @@ impl Evidence {
                     let next = grid
                         .transition(sample.node, direction)
                         .expect("in-grid frontier edge");
-                    self.add(geometry.trace_blockers(net, layer, at, grid.point(next)));
+                    let to = grid.point(next);
+                    self.add(to, geometry.trace_blockers(net, layer, at, to));
                 }
             }
             if sample.rejected & (1 << 8) != 0 {
-                self.add(geometry.via_blockers(net, layer, at));
+                self.add(at, geometry.via_blockers(net, layer, at));
             }
         }
     }
@@ -167,9 +174,9 @@ impl Evidence {
                             at[0] + i64::from(dx) * distance,
                             at[1] + i64::from(dy) * distance,
                         ];
-                        self.add(geometry.trace_blockers(net, layer, at, to));
+                        self.add(to, geometry.trace_blockers(net, layer, at, to));
                         if layers.len() > 1 || terminal.via_only {
-                            self.add(geometry.via_blockers(net, layer, to));
+                            self.add(to, geometry.via_blockers(net, layer, to));
                         }
                     }
                 }
@@ -258,9 +265,10 @@ fn crossing([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
     opposite(cross(a, b, c), cross(a, b, d)) && opposite(cross(c, d, a), cross(c, d, b))
 }
 
-pub(super) fn order(request: &Request, metrics: &mut Metrics) -> Vec<usize> {
+pub(super) fn order(board: &Prepared<'_>, metrics: &mut Metrics) -> Vec<usize> {
     let started = Instant::now();
-    let geometry = Geometry::new(request);
+    let request = board.request;
+    let geometry = board.geometry();
     let mut multiway_pass = [false; 3];
     for net in &request.nets {
         multiway_pass[net.pass as usize] |= net.groups.len() > 2;

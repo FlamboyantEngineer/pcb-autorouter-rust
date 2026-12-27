@@ -1,8 +1,8 @@
 //! Pairs that bend, change layer and get equal lengths.
 
 use pcb_autorouter::{
-    Backend, DifferentialPair, LengthMatch, Net, Obstacle, Pass, Point, Polygon, Reply, Request,
-    Terminal, route,
+    Backend, DifferentialPair, LengthMatch, LengthStatus, Net, Obstacle, Pass, Point, Polygon,
+    Reply, Request, Terminal, route,
 };
 
 const GAP: i64 = 150_000;
@@ -371,7 +371,7 @@ fn pairs_of_a_bus_get_the_same_length() {
     let mut all: Vec<f64> = (0..3).flat_map(|index| lengths(&reply, index)).collect();
     all.sort_by(f64::total_cmp);
     assert!(all[5] - all[0] <= 200_000.0, "{all:?}");
-    assert_eq!(reply.length_matches[0].status, "matched");
+    assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
     assert_eq!(reply.length_tuning.len(), 4);
 }
 

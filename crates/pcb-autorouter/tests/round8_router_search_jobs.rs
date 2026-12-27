@@ -4,7 +4,7 @@ mod round8_router_search_support;
 
 use std::time::{Duration, Instant};
 
-use pcb_autorouter::{CancelToken, DifferentialPair, Error, Pass, Router};
+use pcb_autorouter::{CancelToken, DifferentialPair, Error, Pass, Progress, Router};
 use round8_router_search_support::{F, MM, board, net, obstacle, random, rect, routed, terminal};
 
 #[test]
@@ -25,8 +25,10 @@ fn ar_core_5_pairs_report_progress_and_can_be_cancelled() {
     let mut started = Vec::new();
     let mut router = Router::new();
     router
-        .route_with(&request, &CancelToken::new(), |name, pass| {
-            started.push((name.to_owned(), pass));
+        .route_with(&request, &CancelToken::new(), |event| {
+            if let Progress::Net { name, pass, .. } = event {
+                started.push((name.to_owned(), pass));
+            }
         })
         .unwrap();
     assert_eq!(
@@ -37,12 +39,12 @@ fn ar_core_5_pairs_report_progress_and_can_be_cancelled() {
     request.nets.truncate(2);
     let cancel = CancelToken::new();
     cancel.cancel();
-    let reply = router.route_with(&request, &cancel, |_, _| panic!("a cancelled net starts"));
+    let reply = router.route_with(&request, &cancel, |_| panic!("a cancelled net starts"));
     assert_eq!(reply.unwrap_err(), Error::Cancelled);
 
     // Asked for during the last net, which needs no search.
     let cancel = CancelToken::new();
-    let reply = router.route_with(&request, &cancel, |_, _| cancel.cancel());
+    let reply = router.route_with(&request, &cancel, |_| cancel.cancel());
     assert_eq!(reply.unwrap_err(), Error::Cancelled);
 }
 
@@ -79,7 +81,7 @@ fn ar_core_5_a_second_round_can_be_cancelled() {
     let mut started = 0;
     let mut asked = None;
     std::thread::scope(|scope| {
-        let result = Router::new().route_with(&request, &cancel, |_, _| {
+        let result = Router::new().route_with(&request, &cancel, |_| {
             started += 1;
             if started == 80 {
                 asked = Some(Instant::now());

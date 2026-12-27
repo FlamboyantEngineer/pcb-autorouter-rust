@@ -2,7 +2,9 @@
 
 mod round8_router_search_support;
 
-use pcb_autorouter::{Decoupling, Net, Obstacle, Pass, Point, Request, Terminal};
+use pcb_autorouter::{
+    Decoupling, DecouplingStatus, Failure, Net, Obstacle, Pass, Point, Request, Terminal,
+};
 use round8_router_search_support::{
     B, F, MM, board, bus, complete, length, net, obstacle, pad, rect, routed, terminal,
 };
@@ -131,7 +133,7 @@ fn ar_rt_11_a_pair_is_fed_from_a_rail_that_is_far_away() {
             let mut supply = net("VCC", Pass::Power, ends);
             supply.decoupling.push(decoupling("1", "U1.1", "C1.1"));
             let reply = complete(&with(request, supply));
-            assert_eq!(reply.decoupling[0].status, "connected");
+            assert_eq!(reply.decoupling[0].status, DecouplingStatus::Connected);
             assert_eq!(reply.decoupling[0].reason, None);
             assert_eq!(reply.decoupling[0].rail_vias, reply.vias);
             assert_eq!(reply.metrics.routed_nets, 1);
@@ -168,7 +170,7 @@ fn ar_rt_11_every_pair_has_searches_of_its_own() {
             reply
                 .decoupling
                 .iter()
-                .all(|pair| pair.status == "connected" && pair.rail_vias.len() == 1)
+                .all(|pair| pair.status == DecouplingStatus::Connected && pair.rail_vias.len() == 1)
         );
     }
 }
@@ -200,7 +202,7 @@ fn ar_rt_7_a_pad_takes_a_free_place_on_its_plane_when_the_nearest_are_blocked() 
         request.obstacles[0].polygon = rect(10 * MM, 10 * MM, 30 * MM, 30 * MM);
         let reply = routed(&with(request, ground));
         assert_eq!(reply.unresolved.len(), 1);
-        assert_eq!(reply.unresolved[0].failure, "pad_exit");
+        assert_eq!(reply.unresolved[0].failure, Failure::PadExit);
         assert!(
             reply.unresolved[0]
                 .blockers
@@ -220,7 +222,7 @@ fn ar_core_4_a_power_net_says_what_is_in_its_way() {
     let ends = [5, 8, 16].map(|x| terminal(x * MM, 5 * MM, F));
     let reply = routed(&with(request, net("VCC", Pass::Power, ends.into())));
     assert_eq!(reply.unresolved.len(), 1);
-    assert_eq!(reply.unresolved[0].failure, "blocked_frontier");
+    assert_eq!(reply.unresolved[0].failure, Failure::BlockedFrontier);
     assert!(
         reply.unresolved[0]
             .blockers

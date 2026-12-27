@@ -5,11 +5,12 @@ use std::collections::{BinaryHeap, HashMap};
 
 use super::meander::{self, Teeth};
 use super::{
-    Bounds, CancelToken, Copper, Geometry, Net, Point, Request, Terminal, Track, Via, add_accepted,
+    Bounds, Copper, Geometry, Net, Point, Request, Terminal, Track, Via, add_accepted,
     distance_between, drills_separate, routing_layers,
 };
 use crate::geometry::distance_squared;
-use crate::protocol::{DifferentialPair, Obstacle};
+use crate::protocol::{DifferentialPair, Obstacle, PairFailure};
+use crate::router::Stop;
 
 /// The eight directions of the line, one step each.
 const DIRECTIONS: [[i64; 2]; 8] = [
@@ -764,7 +765,7 @@ impl Search<'_> {
         ends: &[Launch],
         (window, estimate): (Bounds, &Estimate),
         (weight, limit): (i64, usize),
-        cancel: &CancelToken,
+        stop: &Stop,
     ) -> Option<Way> {
         // The line comes to an end from outside.
         let mut goals: HashMap<Place, (i64, usize)> = HashMap::new();
@@ -859,7 +860,7 @@ impl Search<'_> {
                 continue;
             }
             expanded += 1;
-            if expanded > limit || expanded % 1024 == 0 && cancel.is_cancelled() {
+            if expanded > limit || expanded % 1024 == 0 && stop.ended() {
                 return None;
             }
             if let Some((exit, _)) = goals.get(&place) {
@@ -1339,14 +1340,14 @@ pub(super) fn route(
     indices: [usize; 2],
     routes: &[Option<Copper>],
     limits: Lengths,
-    cancel: &CancelToken,
-) -> Result<Coupled, &'static str> {
+    stop: &Stop,
+) -> Result<Coupled, PairFailure> {
     let nets = indices.map(|index| &request.nets[index]);
     if nets
         .iter()
         .any(|net| net.groups.len() < 2 || !net.decoupling.is_empty())
     {
-        return Err("unsupported_pair_topology");
+        return Err(PairFailure::UnsupportedPairTopology);
     }
     let (mut all_sites, mut rest) = sites(nets);
     let allowed = nets.map(|net| routing_layers(request, net));
@@ -1370,7 +1371,7 @@ pub(super) fn route(
         .collect();
     let mut layers = layers;
     if !layers.any(common) {
-        return Err("no_common_pair_layer");
+        return Err(PairFailure::NoCommonPairLayer);
     }
     let sized: Vec<(Size, i64)> = request
         .layers
@@ -1428,6 +1429,11 @@ pub(super) fn route(
         links.push(link);
     }
     links.sort_unstable_by_key(|link| Reverse(*link));
+    let near_nets = nets.map(|net| Net {
+        clearance_nm: clearance,
+        groups: Vec::new(),
+        ..net.clone()
+    });
     let mut done = false;
     let mut fixed = vec![false; all_sites.len()];
     // A site that gave a pad to another one is part of that one.
@@ -1474,13 +1480,8 @@ pub(super) fn route(
                         .filter(|(index, _)| !indices.contains(index)),
                 );
                 let mut own = Geometry::new(&within);
-                for copper in &laid {
-                    for track in &copper.tracks {
-                        own.add_track(track, clearance);
-                    }
-                    for via in &copper.vias {
-                        own.add_via(via, clearance);
-                    }
+                for (net, copper) in near_nets.iter().zip(&laid) {
+                    own.add_net(net, &copper.tracks, &copper.vias);
                 }
                 Side {
                     nets: clone(nets[net].clearance_nm),
@@ -1506,7 +1507,7 @@ pub(super) fn route(
             } else {
                 limits
             };
-            link(&search, nets, &ends, limits, cancel)
+            link(&search, nets, &ends, limits, stop)
         };
         match result {
             Ok(Link {
@@ -1570,14 +1571,17 @@ fn link(
     nets: [&Net; 2],
     sites: &[Vec<[usize; 2]>; 2],
     limits: Lengths,
-    cancel: &CancelToken,
-) -> Result<Link, &'static str> {
+    stop: &Stop,
+) -> Result<Link, PairFailure> {
     let request = search.request;
     let mut points = sites
         .iter()
         .flatten()
         .flat_map(|site| (0..2).flat_map(|net| &nets[net].groups[site[net]]));
-    let first = points.next().ok_or("unsupported_pair_topology")?.position();
+    let first = points
+        .next()
+        .ok_or(PairFailure::UnsupportedPairTopology)?
+        .position();
     let around = points.fold(Bounds::between(first, first), |area, pad| {
         area.union(Bounds::between(pad.position(), pad.position()))
     });
@@ -1587,14 +1591,17 @@ fn link(
         .sum::<i64>();
     let most = PLACES + (long / 1_000_000) as usize * PLACES_MM;
     let board = Bounds::polygon(&request.outline);
-    let mut reason = "no_clear_coupled_corridor";
+    let mut reason = PairFailure::NoClearCoupledCorridor;
     let near = around.grow(WINDOW);
     let mut last: Option<(Bounds, Estimate)> = None;
     for (window, (weight, limit)) in [near, near, board].into_iter().zip(EFFORTS) {
+        if stop.ended() {
+            return Err(PairFailure::SearchBudget);
+        }
         let effort = (weight, limit.min(most));
         let launches = [0, 1].map(|end| search.launches(nets, &sites[end], window));
         if launches.iter().any(Vec::is_empty) {
-            reason = "pair_pads_closed_in";
+            reason = PairFailure::PairPadsClosedIn;
             continue;
         }
         if last.as_ref().is_none_or(|(known, _)| *known != window) {
@@ -1604,7 +1611,7 @@ fn link(
             continue;
         };
         let [starts, ends] = &launches;
-        let Some(mut way) = search.find(starts, ends, (window, estimate), effort, cancel) else {
+        let Some(mut way) = search.find(starts, ends, (window, estimate), effort, stop) else {
             continue;
         };
         let untuned = Lengths {
@@ -1614,7 +1621,7 @@ fn link(
         };
         let Some((lines, lengths)) = search.tune(&mut way, limits) else {
             if search.tune(&mut way, untuned).is_some() {
-                reason = "pair_length_or_skew_unmet";
+                reason = PairFailure::PairLengthOrSkewUnmet;
             }
             continue;
         };
@@ -1646,5 +1653,9 @@ fn link(
             sites: way.sites,
         });
     }
-    Err(reason)
+    Err(if stop.ended() {
+        PairFailure::SearchBudget
+    } else {
+        reason
+    })
 }

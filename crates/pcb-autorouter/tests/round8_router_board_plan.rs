@@ -8,19 +8,13 @@ use ecad_model::board::*;
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::*;
-use pcb_autorouter::{Error, route};
+use pcb_autorouter::{Error, LengthStatus, route};
 
 fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -69,6 +63,7 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
         },
         net: Some(net),
         component: None,
+        id: None,
     }
 }
 
@@ -82,11 +77,14 @@ fn via(net: usize, x: f64, y: f64) -> Via {
         mask: [ViaMask::Covered; 2],
         layer_diameters: Vec::new(),
         protection: ViaProtection::default(),
+        component: None,
+        id: None,
     }
 }
 
 fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(
@@ -99,6 +97,7 @@ fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone 
         keepout: None,
         component: None,
         name: None,
+        id: None,
     }
 }
 
@@ -230,7 +229,7 @@ fn a_connection_that_cannot_be_made_is_open() {
     for (mut board, reason) in [(paste, "no copper"), (shared, "no name")] {
         let plan = Plan::new(&board, &options).unwrap();
         assert!(
-            plan.skipped[0].reason.contains(reason),
+            plan.skipped[0].reason.to_string().contains(reason),
             "{:?}",
             plan.skipped
         );
@@ -326,7 +325,11 @@ fn a_net_in_one_piece_gets_a_via_to_its_plane() {
     wide.rules.via_diameter = mm(12.0);
     let plan = Plan::new(&board, &wide).unwrap();
     assert_eq!(job(&plan), [""; 0]);
-    assert!(plan.skipped[0].reason.contains("via"), "{:?}", plan.skipped);
+    assert!(
+        plan.skipped[0].reason.to_string().contains("via"),
+        "{:?}",
+        plan.skipped
+    );
     let routed = route_board(&mut board, &wide).unwrap();
     assert_eq!(routed.open, plan.skipped);
 }
@@ -388,6 +391,7 @@ fn graphic(shape: Shape) -> Graphic {
         net: None,
         component: None,
         keepout: None,
+        id: None,
     }
 }
 
@@ -491,7 +495,7 @@ fn a_net_that_the_board_does_not_have_is_no_net() {
     };
     board.length_rules = vec![length];
     let pairs = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     assert_routed(&board, &pairs, "net 9 of 2");
@@ -504,7 +508,10 @@ fn a_net_that_the_board_does_not_have_is_no_net() {
 fn numbers_that_no_board_has_are_an_error() {
     let invalid = |board: &Board, options: &BoardOptions| {
         let plan = Plan::new(board, options);
-        assert!(matches!(plan, Err(Error::Invalid(_))), "{plan:?}");
+        assert!(
+            matches!(plan, Err(Error::Invalid(_) | Error::Board(_))),
+            "{plan:?}"
+        );
         let mut board = board.clone();
         assert!(route_board(&mut board, options).is_err());
     };
@@ -566,17 +573,14 @@ fn a_rule_that_nothing_can_meet_leaves_its_nets_open() {
     ];
     for rule in bad {
         let mut board = two();
-        board.nets.push(Net {
-            name: "C".to_owned(),
-            class: None,
-        });
+        board.nets.push(Net::new("C"));
         board.pads.extend([pad(2, 2.0, 8.0), pad(2, 18.0, 8.0)]);
         board.length_rules = vec![rule];
         let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
         assert_eq!(job(&plan), ["C"]);
         assert_eq!(plan.skipped.len(), 1);
         assert!(
-            plan.skipped[0].reason.contains("rule Lengths"),
+            plan.skipped[0].reason.to_string().contains("rule Lengths"),
             "{:?}",
             plan.skipped
         );
@@ -662,7 +666,7 @@ fn pair_board() -> Board {
 #[test]
 fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     let mut board = pair_board();
@@ -688,7 +692,7 @@ fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
     let plan = Plan::new(&board, &options).unwrap();
     assert_eq!((plan.request.nets.len(), plan.skipped.len()), (0, 2));
     assert!(
-        plan.skipped[0].reason.contains("rule Lengths"),
+        plan.skipped[0].reason.to_string().contains("rule Lengths"),
         "{:?}",
         plan.skipped
     );
@@ -698,15 +702,12 @@ fn a_pair_has_the_length_inside_its_parts_and_rules_that_can_be_met() {
 #[test]
 fn a_matched_group_can_have_half_of_a_pair() {
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     let mut board = pair_board();
     let single = board.nets.len();
-    board.nets.push(Net {
-        name: "DQ".to_owned(),
-        class: None,
-    });
+    board.nets.push(Net::new("DQ"));
     board.pads.extend([pad(2, 3.0, 8.0), pad(2, 17.0, 8.0)]);
     board.length_rules = vec![LengthRule {
         kind: LengthRuleKind::Matched,
@@ -718,7 +719,7 @@ fn a_matched_group_can_have_half_of_a_pair() {
     assert_eq!(plan.request.length_matches[0].nets, ["DQ", "D_N", "D_P"]);
     let reply = route(&plan.request).unwrap();
     assert_eq!(reply.unresolved, []);
-    assert_eq!(reply.length_matches[0].status, "matched");
+    assert_eq!(reply.length_matches[0].status, LengthStatus::Matched);
     assert_eq!(reply.length_tuning[0].net, "DQ");
 
     // The single net joins three pads, so it has no length, and the pair waits for it.
@@ -751,4 +752,26 @@ fn a_fill_with_holes_of_its_own_is_a_pour() {
     }];
     let plan = Plan::new(&board, &top_only()).unwrap();
     assert_eq!(route(&plan.request).unwrap().unresolved.len(), 1);
+}
+
+/// AR-BRD-48
+#[test]
+fn a_board_with_rounded_corners_has_one_obstacle_for_each() {
+    let mut board = Board {
+        copper_layer_count: 2,
+        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(200.0, 200.0))],
+        ..Board::default()
+    };
+    board.tracks.extend((0..5_000).map(|index| {
+        let [x, y] = [index % 80, index / 80].map(|n| 2.0 + f64::from(n) * 2.4);
+        let shape = Shape::Arc {
+            center: Point::from_mm(x, y),
+            radius: mm(1.0),
+            start_angle: 0.0,
+            sweep: 90.0,
+        };
+        Track::new(Layer::TOP_COPPER, mm(0.2), shape)
+    }));
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    assert_eq!(plan.request.obstacles.len(), 5_000);
 }

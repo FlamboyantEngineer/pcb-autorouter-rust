@@ -5,9 +5,11 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Board
 
-- **AR-BRD-1** The board needs exactly one outline that is not inside another. Its cut-outs are kept out, also
-  one that crosses the edge.
+- **AR-BRD-1** A job is for one outline. Its cut-outs are kept out, also one that crosses the edge.
   Arcs become lines that are at most 0.5 µm off, and clearances make up for it.
+- **AR-BRD-49** With several outlines, such as those of a panel or of a board in a cut-out of its frame, `outline` says which one
+  to route in. Without it that is an error, as is a board without an outline. Pads and copper on the other boards are in the way but do not
+  count as open. After a change of the board, `Autoroute` takes the outline that is nearest to the place of the first one.
 - **AR-BRD-2** Pads, tracks, vias, holes, copper drawings and copper texts are obstacles with their own shape
   on each layer. A text counts as a box, where it is drawn: one with a frame at its place in the frame. A drawing that erases copper is not used. A pad's hole that is not all
   inside its land is in the way by itself, on every layer: with the net of the pad when it is plated, else for all nets.
@@ -21,7 +23,7 @@ The module `board` (feature `board`, on by default) makes a request from a board
   plated hole counts with the width of its ring, so it only matters where the ring is narrow. The rules of an
   `ecad_edit::Snapshot` do not have this distance.
 - **AR-BRD-40** A pad of several shapes is an obstacle for each of them, and a track can end on each.
-- **AR-BRD-41** Track corners are on a grid ten times finer than `grid`, when that divides it. Only the ways out of pads use
+- **AR-BRD-41** Track corners are on a grid ten times finer than `grid`, when that divides it, or on `track_grid`. Only the ways out of pads use
   the points between ([AR-RT-22](ROUTING.md#ways-out-of-a-pad)).
 - **AR-BRD-30** The direction in which an outline or a hole is drawn has no meaning.
 - **AR-BRD-31** One odd item does not refuse the board. A hole of size 0 is no hole. Copper more than 2 m from the
@@ -31,6 +33,9 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Nets
 
+- **AR-BRD-48** An arc of a track or a drawing is one obstacle on its layer: a ring that is nowhere inside the true copper
+  and not more than 1.5 µm outside it, for tracks up to 0.25 mm. An arc whose radius is not larger than half its width, or whose
+  ends meet, is a row of lines.
 - **AR-BRD-6** Copper of a net is connected when it touches on a layer, or through a plated hole. A net is in
   the job when its pads are in more than one connected part. New tracks can start at a pad, and at vias and
   track ends on the grid.
@@ -40,17 +45,21 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-8** Pads outside a pour of their net can reach it with a via. Up to 256 places for one are offered,
   near the pads and clear of everything. After 500,000 places of one net that do not fit the search ends with what it
   has.
-- **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: named `GND`, `AGND`, `DGND`, `PGND`, `VSS` or
-  `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a clock name (`CLK`, `SCK`,
-  `SCLK`, `MCLK`) or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
-  supplies are in the power pass, clocks and fast classes in the fast pass. `passes` replaces the pass.
-- **AR-BRD-10** With `capacitors_first`, a supply pin of a part `U…` is paired with a capacitor `C…` on the same side
+- **AR-BRD-9** Every net has one kind, the first of these that fits. Ground: what
+  `ecad_model::nets::is_ground` takes for one, such as `GND`, `AGND`, `GND1`, `GND_ISO`, `VSSA`, `EARTH` or `0V`. Supply: any other net that `ecad-model` takes for a rail. Pair: half of a differential pair. Fast: a name with the word `CLK`, `SCK`,
+  `SCLK` or `MCLK`, also with a number behind it, or a class with `fast`, `high speed` or `clock` in its name. Signal: the rest. Ground and
+  supplies are in the power pass, clocks and fast classes in the fast pass. `kinds` replaces the kind of a net wherever
+  this module looks at it, and `passes` the pass.
+- **AR-BRD-10** With `capacitors_first`, a supply pin of a part is paired with a capacitor `C…` on the same side
   that has its other pad on ground, at most 4 mm away. No pair is made when a second one is nearly as
-  close, or when two pins want the same one. The model has no pin types, so every pad of the part on
-  a supply net counts as a supply pin.
+  close, or when two pins want the same one. The model has no pin types, so every pad on
+  a supply net counts as a supply pin when its part is a `U…` or `IC…`, or has four pads or more and none of the letters of
+  connectors, passive parts, transistors and the like. A `$` can be between the letters and the number.
 - **AR-BRD-11** Differential pairs come from the board, or from the net names when it lists none. By default they
-  stay open. With a gap they are routed as pairs, and length and skew rules of the board apply to them. With `Pairs::ByRules`
-  each pair has the width and the gap of its rules, and one whose rules have none stays open with that reason.
+  stay open. With a gap they are routed as pairs: with that of `Pairs::Coupled` when it has one, else with that of the
+  first class of the pair in `class_gaps`, else with the width and the gap of `NetRule::pair` in the rules of its nets. A pair
+  without a gap, or whose two nets have different sizes, stays open with that reason. The length and skew rules of the board
+  apply to those that are routed as pairs.
 - **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
   inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
   are open have to be in the same call. A net with a rule stays open when it joins more than two pads
@@ -74,6 +83,18 @@ The module `board` (feature `board`, on by default) makes a request from a board
   sequence of its own: the caller makes one call after the other, each on the board that the last one left.
 - **AR-BRD-36** `NetSelect::unmatched` names each name, class and part of a choice that no net has, also in what the choice
   leaves out.
+- **AR-BRD-42** The names in `net_rules`, `class_rules`, `class_order` and `impedance` fit as in AR-BRD-15. For sizes and
+  impedances the whole name of a net counts first, then its part after the last `/`, then the pattern with the most
+  letters. A net in several classes has the sizes of the first that has some. `BoardOptions::unmatched` names what no
+  net has in any of these options, and `Plan::unmatched` and `Routed::unmatched` repeat it.
+- **AR-BRD-43** A net whose sizes no copper can have stays open with that as the reason, and the others are routed: a width or
+  a via of 0 or more than 20 mm, a clearance below 0 or above 20 mm, or a hole that is not smaller than its via. With
+  one copper layer the sizes of vias do not count. Copper of a net with such a clearance keeps the nearest that is possible.
+- **AR-BRD-44** The reason of an open net is data, `OpenReason`, with the pad, net, rule or layer that it is about, and can be
+  written as JSON and read. Its text is a sentence made from that. When the router found no way, it has what was in
+  the way, with the place and with ids as in `Plan`, also of holes, and the groups of the request that are joined. When a pair or length group failed, it has the reason of that. A refusal
+  of the board itself is a `BoardError`.
+- **AR-BRD-45** The gap of a pair need not fit any grid. `track_grid` sets the grid for track corners of the other nets.
 - **AR-BRD-37** A `NetSelect` and a `NetKind` can be read from JSON and written, with the names of the kinds in lower case.
 - **AR-BRD-38** `BoardOptions::set_width` gives all nets one track width, also those with sizes of their class or their own.
 - **AR-BRD-16** With `fast_beside_ground`, the nets of the fast pass stay on the track layers beside one ground plane, when
@@ -81,13 +102,15 @@ The module `board` (feature `board`, on by default) makes a request from a board
   the one counts beside which the most islands of the net can be reached.
 
 - **AR-BRD-19** With `connection`, a call routes between two pads of one net and leaves the rest of the net as it is. `nets`
-  does not count then. Pads that are connected already give an empty job.
+  does not count then. `BoardOptions::connect` finds the two pads by names such as `U1.3`: of several with one name the
+  nearest two on one net. Pads that are connected already give an empty job.
 - **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#making-room), in a
   region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
   the pads to connect are taken.
 - **AR-BRD-21** `capacitors` names pairs of a supply pin and a capacitor. They come before those of AR-BRD-10. A pair whose pads
   are not both open on one net is ignored.
 - **AR-BRD-22** Copper on the board keeps the clearance of its own net from new copper, when that is the larger one.
+- **AR-BRD-50** `costs` go to the [request](ROUTING.md#search), with layers by their `Layer::key`.
 - **AR-BRD-23** `negotiate` is on: nets are [laid at once](ROUTING.md#all-nets-at-once) first. In a plain request it is off.
 - **AR-BRD-32** A net stays open when one of its pads should have copper but has a size of 0 or is more than 2 m from the
   origin. So does `connection` when one of its pads has no copper.
@@ -96,24 +119,33 @@ The module `board` (feature `board`, on by default) makes a request from a board
 
 ## Packages
 
-- A footprint name with a word that ends in `bga` is a ball grid array, if its pads are on a regular grid from 0.15 to
-  2.54 mm. Words that end in `qfn` or `dfn`, and `son`, are packages without leads. Their pads leave as in
+- **AR-BRD-46** A footprint name with a word that ends in `bga` is a ball grid array, if its pads are on a regular grid from 0.15 to
+  2.54 mm. Words that end in `qfn` or `dfn`, and `son`, are packages without leads. With another name a part is a grid
+  array when its pads have one size and fill at least half of such a grid, with some that others surround. `packages`
+  says it for a part where that is wrong. Their pads leave as in
   [AR-RT-3 and AR-RT-4](ROUTING.md#ways-out-of-a-pad).
+
+## As JSON
+
+- **AR-BRD-47** `BoardOptions` is read from an object with only the fields that differ from the default, so `{}` is the
+  default. A field with an unknown name is an error. Nets, pads and parts are their numbers in the lists of the board, and
+  a choice of nets is written as in AR-BRD-37. `Plan` and `Routed` are written and read too.
 
 ## Result
 
 - **AR-BRD-13** `Plan::apply` shifts what made room and adds the tracks and vias, with the simpler version of a net where the clean-up found
   one. A second plan for the same board then has only the nets that the reply calls unresolved.
-- **AR-BRD-14** New vias are covered by solder mask.
+- **AR-BRD-14** New vias have the solder mask and the closed holes that `via_mask` and `via_protection` say. By default the mask
+  covers them and the holes stay open.
 - **AR-BRD-34** `Plan::bonds` names the nets that are routed together or not at all.
 
 ## Boards that change meanwhile
 
 With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.
 
-- **AR-BRD-25** `BoardOptions` made from the rules of an `ecad_edit::Snapshot` has their sizes and distances, and else
-  the defaults. `Autoroute::route` gives the new copper as changes, and
-  `routed` is the board with them.
+- **AR-BRD-25** `BoardOptions` made from `ecad_model::rules::Rules`, such as those of an `ecad_edit::Snapshot`, has their
+  sizes and distances, and else the defaults. That needs no feature. `Autoroute::route` gives the new copper as changes.
+  `routed` is the board with that copper.
 - **AR-BRD-24** `Autoroute` moves nothing on the board, whatever `movable` says.
 - **AR-BRD-27** `Autoroute` keeps pours whole as in [CHECKED.md](CHECKED.md). `open` has the reason for each net that is
   not complete, `mended` the nets that joined a cut pour again, and `cancel` stops it.
@@ -122,7 +154,9 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   that the copper of the chosen nets parted. When the router fails it gives no changes for the nets, and `errors` has the reason.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
-- **AR-BRD-29** `again` finds the pads and nets that the options name by index by their part, number and name, since the lists of
+- **AR-BRD-51** `Autoroute::progress` gets what `route_board` reports, and `cancel` can finish the work. `time_limit_ms` counts
+  for each call of `route` and of `again`.
+- **AR-BRD-29** `again` finds the pads, nets, parts, pours and the outline that the options name by index by their name or place, since the lists of
   the board can have another order by then. When a pad of `connection` is gone, that is an error.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
   in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed

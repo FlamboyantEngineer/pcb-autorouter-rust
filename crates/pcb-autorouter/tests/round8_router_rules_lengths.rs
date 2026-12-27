@@ -1,8 +1,8 @@
 //! Nets with a length to keep.
 
 use pcb_autorouter::{
-    Backend, DifferentialPair, LengthMatch, Net, Obstacle, Pass, Point, Polygon, Reply, Request,
-    Terminal, route,
+    Backend, DifferentialPair, LengthFailure, LengthMatch, LengthStatus, Net, Obstacle, Pass,
+    Point, Polygon, Reply, Request, Terminal, route,
 };
 
 const MM: i64 = 1_000_000;
@@ -61,7 +61,7 @@ fn matched(reply: &Reply) -> bool {
         && reply
             .length_matches
             .iter()
-            .all(|group| group.status == "matched")
+            .all(|group| group.status == LengthStatus::Matched)
 }
 
 #[test]
@@ -160,7 +160,10 @@ fn a_bump_adds_length_between_the_pads() {
         ..group(&["S"])
     }];
     let reply = route(&request).unwrap();
-    assert_eq!(reply.length_matches[0].reason, Some("too_short"));
+    assert_eq!(
+        reply.length_matches[0].reason,
+        Some(LengthFailure::TooShort)
+    );
     assert_eq!(reply.tracks, []);
     // With 6 mm there is.
     let mut request = between_pads(10 * MM, [2 * MM, 2 * MM]);
@@ -286,4 +289,31 @@ fn single_nets_and_pairs_of_a_group_get_longer() {
     let pair = &reply.differential_pairs[0];
     assert!(pair.positive_length_nm.unwrap() >= 12_500_000.0);
     assert!(pair.skew_nm.unwrap() < 1_000.0);
+}
+
+/// With two vias under the wall the way would be shorter, but it would not count.
+#[test]
+fn ar_len_2_a_net_with_a_length_goes_around_a_wall_on_its_layer() {
+    let mut request = Request::new(rect(0, 0, 40 * MM, 40 * MM), vec!["F".into(), "B".into()]);
+    request.nets = vec![
+        net("A", [[10 * MM, 20 * MM], [30 * MM, 20 * MM]]),
+        net("Z", [[10 * MM, 36 * MM], [30 * MM, 36 * MM]]),
+    ];
+    request.obstacles.push(Obstacle {
+        layer: "F".into(),
+        net: "W".into(),
+        polygon: rect(19 * MM, 10 * MM, 21 * MM, 30 * MM),
+        ..Obstacle::default()
+    });
+    request.length_matches = vec![LengthMatch {
+        max_length_nm: Some(200 * MM),
+        ..group(&["A"])
+    }];
+    for negotiate in [false, true] {
+        request.negotiate = negotiate;
+        let reply = route(&request).unwrap();
+        assert!(matched(&reply), "{:?}", reply.unresolved);
+        assert_eq!(reply.vias, []);
+        assert!(reply.tracks.iter().all(|track| track.layer == "F"));
+    }
 }

@@ -68,10 +68,11 @@ fn a_refused_request_names_the_item() {
         let mut request = board();
         request.obstacles.push(pad("P1", 40_000));
         change(&mut request);
-        let Err(Error::Invalid(reason)) = route(&request) else {
+        let Err(Error::Invalid(invalid)) = route(&request) else {
             panic!("the request is accepted")
         };
-        reason
+        assert_eq!(request.validate(), Err(invalid.clone()));
+        invalid.message
     };
     let reason = refused(|request| request.obstacles[0].clearance_nm = -1);
     assert!(reason.contains("pad \"P1\" of net \"A\""), "{reason}");

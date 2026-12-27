@@ -62,7 +62,7 @@ impl Target for Memory {
         });
         Ok(Applied {
             added: added.collect(),
-            notes: Vec::new(),
+            diagnostics: Vec::new(),
         })
     }
 
@@ -88,10 +88,7 @@ fn pad(net: usize, x: f64, y: f64, layer: Layer) -> Pad {
 /// A ground pour on top joins two pads. A has to cross it on one layer. Two more ground pads, on the bottom, are
 /// open.
 fn board() -> Snapshot {
-    let net = |name: &str| Net {
-        name: name.to_owned(),
-        class: None,
-    };
+    let net = Net::new;
     let (top, bottom) = (Layer::TOP_COPPER, Layer::BOTTOM_COPPER);
     let mut board = Board {
         copper_layer_count: 2,
@@ -240,6 +237,7 @@ fn wall(board: &mut Board) {
         },
         net: None,
         component: None,
+        id: None,
     });
 }
 
@@ -253,7 +251,11 @@ fn a_net_whose_copper_was_taken_back_is_open() {
     );
     assert!(report.taken_back, "{report:?}");
     assert_eq!(router.open.keys().collect::<Vec<_>>(), ["A"]);
-    assert!(router.open["A"].contains("taken back"), "{:?}", router.open);
+    assert!(
+        router.open["A"].to_string().contains("taken back"),
+        "{:?}",
+        router.open
+    );
     assert!(router.mended.is_empty());
 }
 
@@ -268,7 +270,11 @@ fn a_net_whose_copper_was_left_out_is_open_with_the_reason() {
             .any(|c| c.net.as_deref() == Some("A"))
     );
     assert_eq!(router.open.keys().collect::<Vec<_>>(), ["A"]);
-    assert!(router.open["A"].contains("in the way"), "{:?}", router.open);
+    assert!(
+        router.open["A"].to_string().contains("in the way"),
+        "{:?}",
+        router.open
+    );
     // With all copper on the board, nothing is.
     let (router, report, now) = open_after(|_| None, 3, |_| {});
     assert_eq!(report.conflicts, []);
@@ -336,6 +342,7 @@ fn a_text_in_a_frame_is_in_the_way_where_it_is_drawn() {
         role: TextRole::Plain,
         component: None,
         knockout: false,
+        id: None,
     });
     let mut router = Autoroute::new(only_a());
     let changes = router.route(&start).unwrap();
@@ -368,6 +375,7 @@ fn a_net_that_someone_else_completed_is_not_open() {
         drill: mm(0.3),
         span: LayerSpan::THROUGH,
         net: Some("A".into()),
+        finish: None,
     };
     target.board = target.board.with(&[via]).unwrap();
     assert_eq!(router.again(&target.board, &[conflict("A")]), []);

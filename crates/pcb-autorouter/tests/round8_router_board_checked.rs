@@ -12,13 +12,7 @@ fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -67,11 +61,13 @@ fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
         },
         net: Some(net),
         component: None,
+        id: None,
     }
 }
 
 fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
     Zone {
+        settings: None,
         layer,
         net,
         outline: Contour::rect(
@@ -84,6 +80,7 @@ fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone 
         keepout: None,
         component: None,
         name: None,
+        id: None,
     }
 }
 
@@ -321,7 +318,7 @@ fn a_plan_names_the_nets_that_belong_together() {
         ..LengthRule::default()
     }];
     let options = BoardOptions {
-        pairs: Pairs::Coupled { gap: mm(0.2) },
+        pairs: Pairs::Coupled { gap: Some(mm(0.2)) },
         ..BoardOptions::default()
     };
     let plan = Plan::new(&board, &options).unwrap();
@@ -370,7 +367,7 @@ fn random_holes_keep_their_distances() {
             max_ripups: 1,
             ..BoardOptions::default()
         };
-        let pours = suggest_pours(&board);
+        let pours = suggest_pours(&board, &options);
         add_pours(&mut board, &pours, &options).unwrap();
         let routed = route_board(&mut board, &options).unwrap();
         nets_done += 4 - routed.open.len();

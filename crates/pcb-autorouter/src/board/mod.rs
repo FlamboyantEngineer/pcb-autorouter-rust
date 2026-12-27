@@ -2,6 +2,7 @@
 
 mod areas;
 mod checked;
+mod connect;
 #[cfg(feature = "edit")]
 mod edit;
 mod islands;
@@ -9,35 +10,45 @@ mod lengths;
 mod movable;
 mod packages;
 mod pours;
+mod reason;
 mod select;
 mod shapes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ecad_model::board::{
-    Board, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask, ViaProtection,
+    Board, ComponentId, DiffPair, LengthRuleKind, NetId, Track, Via, ViaMask, ViaProtection,
 };
-use ecad_model::geometry::Shape;
+use ecad_model::geometry::{Contour, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::length::infer_diff_pairs;
-use ecad_model::outline::board_regions;
+use ecad_model::outline::{board_polygons, board_regions};
+pub use ecad_model::rules::NetRule;
+use ecad_model::rules::Rules;
+
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "edit")]
-pub use edit::Autoroute;
+pub use edit::{Autoroute, OnProgress};
 
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry};
 use crate::protocol::{
-    Backend, Blocks, CornerGuard, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass, Point,
-    Polygon, Reply, Request, StraightTrack, Terminal,
+    Backend, Blocks, CornerGuard, Costs, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass,
+    Point, Polygon, Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
+pub use connect::NoConnection;
 use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
-pub use pours::{Pour, PourRules, Thermal, add_pours, fill_pours, suggest_pours};
-pub use select::{NetKind, NetSelect, Unmatched, UnmatchedKind};
+pub use packages::PackageKind;
+pub use pours::{
+    PadJoin, Pour, PourRules, PourSettings, Thermal, add_pours, fill_pours, suggest_pours,
+};
+pub use reason::{BoardError, LengthRuleProblem, OpenReason, PathProblem, SizeProblem};
+pub use select::{NetKind, NetSelect, Unmatched, UnmatchedIn, UnmatchedKind};
 use shapes::{Region, point};
 
 const MAX_GROUPS: usize = 1024;
@@ -52,72 +63,48 @@ const LIMIT: Bounds = Bounds {
     max: [MAX_COORDINATE; 2],
 };
 
-/// Sizes of new copper, in nanometres. The board model has none, so they come from you.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rules {
-    /// Track width.
-    pub width: i64,
-    /// Clearance to other nets.
-    pub clearance: i64,
-    /// Copper diameter of vias.
-    pub via_diameter: i64,
-    /// Hole diameter of vias.
-    pub via_drill: i64,
-    /// Sizes of differential pairs, for [`Pairs::ByRules`].
-    pub pair: Option<PairSize>,
-}
-
-/// Sizes of a differential pair, in nanometres.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PairSize {
-    /// Width of each track.
-    pub width: i64,
-    /// Space between the two, edge to edge.
-    pub gap: i64,
-}
-
-impl Default for Rules {
-    /// 0.2 mm tracks and clearance, 0.6 mm vias with a 0.3 mm hole.
-    fn default() -> Self {
-        Self {
-            width: 200_000,
-            clearance: 200_000,
-            via_diameter: 600_000,
-            via_drill: 300_000,
-            pair: None,
-        }
-    }
-}
-
 /// What to do with differential pairs. They come from [`Board::diff_pairs`], or from the net names when
 /// that is empty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Pairs {
     /// Leave them open. [`Plan::skipped`] names them.
     #[default]
     Skip,
-    /// Side by side, with this space between the tracks.
+    /// Side by side, with a space between the tracks.
     Coupled {
-        /// Edge to edge, in nanometres.
-        gap: i64,
+        /// The space of all pairs, edge to edge, in nanometres. `None`: that of the class of each pair in
+        /// [`BoardOptions::class_gaps`], or else the width and the space in the [rules](NetRule::pair) of its nets.
+        gap: Option<i64>,
     },
-    /// Side by side, with the [width and the space](Rules::pair) of their rules.
-    ByRules,
     /// As two nets that have nothing to do with each other.
     Single,
 }
 
 /// How to route a board.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// As JSON it is an object with these fields. One that is not there has its default, and an unknown one is an error.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BoardOptions {
-    /// Sizes for nets without their own.
-    pub rules: Rules,
-    /// Sizes for net classes, by [`Net::class`](ecad_model::board::Net::class).
-    pub class_rules: BTreeMap<String, Rules>,
+    /// Sizes for nets without their own. The board model has none, so they come from you or from the
+    /// [`Rules`] of a reader.
+    pub rules: NetRule,
+    /// Sizes for net classes, by name. The first of [`Net::all_classes`](ecad_model::board::Net::all_classes) that has
+    /// some counts. The names of nets and classes here and below can have `*` and `?` as in [`NetSelect::Name`], and
+    /// a net can be named by the part after the last `/`: the whole name counts first, then that part, then the
+    /// pattern with the most letters. [`unmatched`](Self::unmatched) has the names that no net has.
+    pub class_rules: BTreeMap<String, NetRule>,
     /// Sizes for nets, by name. They win over those of the class.
-    pub net_rules: BTreeMap<String, Rules>,
+    pub net_rules: BTreeMap<String, NetRule>,
+    /// The space between the two tracks of a pair, by net class, in nanometres.
+    pub class_gaps: BTreeMap<String, i64>,
     /// Net classes to route first within a pass, in this order.
     pub class_order: Vec<String>,
+    /// The outline to route in, as an index into [`Board::outlines`], for a panel or a file with several boards. Pads
+    /// and copper on the others do not count as open. `None` is an error when there are several. Pours are filled on
+    /// all of them.
+    pub outline: Option<usize>,
     /// The nets to route. The copper of all others stays and is in the way.
     pub nets: NetSelect,
     /// Route only between these two pads, as indices into [`Board::pads`], in place of `nets`. The rest of their
@@ -125,12 +112,18 @@ pub struct BoardOptions {
     pub connection: Option<[usize; 2]>,
     /// Tracks and vias on the board that may shift to make room.
     pub movable: Option<Movable>,
-    /// The pass of nets where the choice by name is wrong.
+    /// What nets are for, where their names do not say it, such as a ground with a name of its own. It counts for
+    /// everything that looks at the kind: the passes, planes, capacitors, [`NetSelect::Kind`] and [`suggest_pours`].
+    pub kinds: BTreeMap<NetId, NetKind>,
+    /// The pass of nets where that of their kind is wrong.
     pub passes: BTreeMap<NetId, Pass>,
     /// Layers for new tracks. `None`: all without a plane. An inner layer with a pour and no tracks is a plane.
     pub routing_layers: Option<Vec<Layer>>,
     /// Pitch of the grid for tracks and vias.
     pub grid: i64,
+    /// Pitch for the corners of tracks, for X and Y. Each must divide `grid`. A pair whose gap does not fit the grid
+    /// needs a finer one here. `None`: a tenth of `grid`, when that is a whole number.
+    pub track_grid: Option<[i64; 2]>,
     /// A point of the grid.
     pub grid_origin: ecad_model::Point,
     /// Least distance to the board edge.
@@ -147,6 +140,9 @@ pub struct BoardOptions {
     /// A supply pin and its capacitor, as indices into [`Board::pads`], to connect with each other first. They are in
     /// addition to those that `capacitors_first` finds.
     pub capacitors: Vec<[usize; 2]>,
+    /// What parts are, as indices into [`Board::components`], where the names of their footprints and the places of
+    /// their pads do not say it. The way out of their pads depends on it.
+    pub packages: BTreeMap<ComponentId, PackageKind>,
     /// Connect a supply pin to the capacitor beside it first.
     pub capacitors_first: bool,
     /// Nets with a set impedance, by name, with the sizes for each layer that they may use.
@@ -155,34 +151,49 @@ pub struct BoardOptions {
     pub ignore_length_rules: bool,
     /// Where the search runs.
     pub backend: Backend,
+    /// What vias, turns and layers cost. The names of layers are those of [`Layer::key`].
+    pub costs: Costs,
     /// How many times the job may take up its own copper. At most 64.
     pub max_ripups: usize,
     /// Lay the nets at once and let them give way to each other, before what is left is tried one by one.
     pub negotiate: bool,
     /// Look for simpler routes afterwards.
     pub optimize: bool,
+    /// Time for the routing, in milliseconds: see [`Request::time_limit_ms`]. [`route_board`] shares it between its
+    /// jobs, and when it is over it only makes sure that the pours stay whole. `None`: no limit.
+    pub time_limit_ms: Option<u32>,
     /// Keep fast nets on layers beside a ground plane, when the board has one. All tracks of a net use the same
     /// plane, so a via does not change it.
     pub fast_beside_ground: bool,
+    /// The solder mask over new vias, on top and at the bottom.
+    pub via_mask: [ViaMask; 2],
+    /// How the holes of new vias are closed.
+    pub via_protection: ViaProtection,
     /// How [`fill_pours`] fills pours.
     pub pours: PourRules,
+    /// What is different for single pours, as indices into [`Board::zones`].
+    pub zone_pours: BTreeMap<usize, PourSettings>,
 }
 
 impl Default for BoardOptions {
-    /// [`Rules::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes and from holes to
+    /// [`NetRule::default`], all nets on a 0.1 mm grid, 0.3 mm to the edge, 0.25 mm between holes and from holes to
     /// copper, no pairs.
     fn default() -> Self {
         Self {
-            rules: Rules::default(),
+            rules: NetRule::default(),
             class_rules: BTreeMap::new(),
             net_rules: BTreeMap::new(),
+            class_gaps: BTreeMap::new(),
             class_order: Vec::new(),
+            outline: None,
             nets: NetSelect::All,
             connection: None,
             movable: None,
+            kinds: BTreeMap::new(),
             passes: BTreeMap::new(),
             routing_layers: None,
             grid: 100_000,
+            track_grid: None,
             grid_origin: ecad_model::Point::ZERO,
             edge_clearance: 300_000,
             hole_to_hole: 250_000,
@@ -190,15 +201,34 @@ impl Default for BoardOptions {
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
             capacitors: Vec::new(),
+            packages: BTreeMap::new(),
             capacitors_first: true,
             impedance: BTreeMap::new(),
             ignore_length_rules: false,
             backend: Backend::Auto,
+            costs: Costs::default(),
             max_ripups: 3,
             negotiate: true,
             optimize: true,
+            time_limit_ms: None,
             fast_beside_ground: true,
+            via_mask: [ViaMask::Covered; 2],
+            via_protection: ViaProtection::default(),
             pours: PourRules::default(),
+            zone_pours: BTreeMap::new(),
+        }
+    }
+}
+
+impl From<&Rules> for BoardOptions {
+    /// The defaults with the sizes and distances of a board.
+    fn from(rules: &Rules) -> Self {
+        Self {
+            rules: rules.default,
+            class_rules: rules.classes.clone(),
+            edge_clearance: rules.edge_clearance,
+            hole_to_hole: rules.hole_to_hole,
+            ..Self::default()
         }
     }
 }
@@ -210,7 +240,7 @@ impl BoardOptions {
         let own = self.class_rules.values_mut();
         let own = own.chain(self.net_rules.values_mut());
         for rules in std::iter::once(&mut self.rules).chain(own) {
-            rules.width = width;
+            rules.track_width = width;
             if let Some(pair) = &mut rules.pair {
                 pair.width = width;
             }
@@ -219,24 +249,30 @@ impl BoardOptions {
 }
 
 /// A net that has open connections and is not in the job.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Skipped {
     /// The net.
     pub net: NetId,
     /// Why.
-    pub reason: String,
+    pub reason: OpenReason,
 }
 
 /// A routing job for a board.
 ///
 /// Ids in the request say what an item is: `pad:4`, `track:0`, `via:2`, `zone:1`, `graphic:7`, `text:3` and
 /// `hole:5` are indices into the lists of the board.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Plan {
     /// The job. Change it as you like before you route it.
     pub request: Request,
     /// Nets that stay as they are.
     pub skipped: Vec<Skipped>,
+    /// Names in the options that no net of the board has, see [`BoardOptions::unmatched`].
+    pub unmatched: Vec<Unmatched>,
+    /// [`BoardOptions::via_mask`].
+    pub via_mask: [ViaMask; 2],
+    /// [`BoardOptions::via_protection`].
+    pub via_protection: ViaProtection,
 }
 
 impl Plan {
@@ -244,9 +280,10 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the board has no outline or several, or when nothing can be routed on it.
+    /// [`Error::Board`] when the board has no outline, or several and [`BoardOptions::outline`] names none of them, or
+    /// when nothing can be routed on it.
     pub fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
-        Planner::new(board, options)?.plan()
+        Planner::new(board, options).plan()
     }
 
     /// The new tracks and vias of a reply, with the simpler version of a net where there is one.
@@ -276,6 +313,7 @@ impl Plan {
                 },
                 net: Some(*nets.get(track.net.as_str())?),
                 component: None,
+                id: None,
             })
         });
         let vias = reply.vias.iter().filter_map(|via| {
@@ -285,9 +323,11 @@ impl Plan {
                 drill: via.drill_nm,
                 span: LayerSpan::THROUGH,
                 net: Some(*nets.get(via.net.as_str())?),
-                mask: [ViaMask::Covered; 2],
+                mask: self.via_mask,
                 layer_diameters: Vec::new(),
-                protection: ViaProtection::default(),
+                protection: self.via_protection,
+                component: None,
+                id: None,
             })
         });
         (tracks.collect(), vias.collect())
@@ -312,6 +352,15 @@ impl Plan {
     }
 }
 
+/// The corners of an outline that can be in a request.
+fn edge(outline: &Contour) -> Result<Polygon, BoardError> {
+    let edge = shapes::ring(outline);
+    if edge.len() < 3 || !edge.iter().all(|&at| LIMIT.contains(at)) {
+        return Err(BoardError::OutlineShape);
+    }
+    Ok(edge)
+}
+
 struct Planner<'a> {
     board: &'a Board,
     options: &'a BoardOptions,
@@ -319,50 +368,32 @@ struct Planner<'a> {
     request: Request,
     /// Net names that belong to one net only. Copper of other nets keeps everything away.
     names: Vec<Option<&'a str>>,
+    /// The sizes of each net.
+    sizes: Vec<NetRule>,
     /// Copper with a net.
     pieces: Vec<Piece>,
     claims: Vec<Claim>,
-    skipped: BTreeMap<NetId, String>,
+    skipped: BTreeMap<NetId, OpenReason>,
     /// Nets in one piece that only need a via to their plane.
     loose: BTreeSet<NetId>,
     kinds: Vec<NetKind>,
+    /// The boards beside the one of [`BoardOptions::outline`].
+    others: Vec<Region>,
 }
 
 impl<'a> Planner<'a> {
-    fn new(board: &'a Board, options: &'a BoardOptions) -> Result<Self, Error> {
+    /// Without an outline. [`edge`](Self::edge) adds it.
+    fn new(board: &'a Board, options: &'a BoardOptions) -> Self {
         let layers = board.copper_layers();
-        let regions = board_regions(&board.outlines, &board.cutouts);
-        let [region] = regions.as_slice() else {
-            return Err(Error::Invalid(format!(
-                "the board needs one outline, it has {}",
-                regions.len()
-            )));
-        };
-        let outline = &board.outlines[region.outline];
-        // A notch is a cut-out that crosses the edge.
-        let cutouts: Vec<_> = (region.cutouts.iter())
-            .chain(&region.notches)
-            .map(|&index| &board.cutouts[index])
-            .collect();
-        let edge = shapes::ring(outline);
-        if edge.len() < 3 || !edge.iter().all(|&at| LIMIT.contains(at)) {
-            return Err(Error::Invalid(
-                "the board outline is not an area within 2 m of the origin".to_owned(),
-            ));
-        }
-        let mut request = Request::new(edge, layers.iter().map(|layer| layer.key()).collect());
-        request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
+        let mut request =
+            Request::new(Vec::new(), layers.iter().map(|layer| layer.key()).collect());
         request.backend = options.backend;
         request.grid_nm = options.grid;
-        if options.grid % 10 == 0 {
-            // For pads beside each other that have their middle off the grid.
-            request.track_grid_nm = Some([options.grid / 10; 2]);
-        }
+        // For pads beside each other that have their middle off the grid.
+        let finer = (options.grid % 10 == 0).then_some([options.grid / 10; 2]);
+        request.track_grid_nm = options.track_grid.or(finer);
         request.grid_origin_nm = point(options.grid_origin);
         request.edge_clearance_nm = options.edge_clearance;
-        if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
-            request.edge_clearance_nm = options.edge_clearance.saturating_add(shapes::TOLERANCE);
-        }
         let heights = ecad_model::length::copper_heights(board);
         let depth = |layer: &Layer| {
             let found = heights.iter().find(|(other, _)| other == layer);
@@ -374,6 +405,8 @@ impl<'a> Planner<'a> {
         request.min_hole_to_copper_nm = options.hole_to_copper;
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
+        request.costs = options.costs.clone();
+        request.time_limit_ms = options.time_limit_ms;
         request.negotiate = options.negotiate;
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for net in &board.nets {
@@ -387,20 +420,74 @@ impl<'a> Planner<'a> {
                     .then_some(net.name.as_str())
             })
             .collect();
+        let others = options.outline.map(|own| {
+            let regions = board_polygons(&board.outlines, &board.cutouts);
+            let others = regions.iter().enumerate();
+            others
+                .filter(|(index, _)| *index != own)
+                .filter_map(|(_, polygon)| Region::polygon(polygon))
+                .collect()
+        });
         let mut planner = Self {
             board,
             options,
             layers,
             request,
             names,
+            sizes: board.nets.iter().map(|net| options.sizes(net)).collect(),
             pieces: Vec::new(),
             claims: Vec::new(),
             skipped: BTreeMap::new(),
             loose: BTreeSet::new(),
-            kinds: NetKind::all(board),
+            kinds: options.net_kinds(board),
+            others: others.unwrap_or_default(),
         };
         planner.request.routing_layers = planner.routing_layers();
-        Ok(planner)
+        planner
+    }
+
+    /// Puts the outline to route in into the request.
+    fn edge(&mut self) -> Result<(), BoardError> {
+        let board = self.board;
+        let regions = board_regions(&board.outlines, &board.cutouts);
+        let count = regions.len();
+        let region = match (self.options.outline, regions.as_slice()) {
+            (None, [region]) => region,
+            (None, _) => return Err(BoardError::Outlines { count }),
+            (Some(outline), regions) => {
+                (regions.get(outline)).ok_or(BoardError::NoSuchOutline { outline, count })?
+            }
+        };
+        let outline = &board.outlines[region.outline];
+        // A notch is a cut-out that crosses the edge.
+        let cutouts: Vec<_> = (region.cutouts.iter())
+            .chain(&region.notches)
+            .map(|&index| &board.cutouts[index])
+            .collect();
+        self.request.outline = edge(outline)?;
+        self.request.cutouts = cutouts.iter().map(|cutout| shapes::ring(cutout)).collect();
+        if shapes::has_arcs(outline) || cutouts.iter().any(|cutout| shapes::has_arcs(cutout)) {
+            let clearance = self
+                .options
+                .edge_clearance
+                .saturating_add(shapes::TOLERANCE);
+            self.request.edge_clearance_nm = clearance;
+        }
+        Ok(())
+    }
+
+    /// Whether a pad is on another board than the one to route.
+    fn is_elsewhere(&self, pad: usize) -> bool {
+        let at = self.board.pads.get(pad).map(|pad| point(pad.position));
+        at.is_some_and(|at| self.others.iter().any(|other| other.covers(at)))
+    }
+
+    /// The copper of the board as obstacles, without its pours.
+    fn copper(&mut self) {
+        self.pads();
+        self.tracks();
+        self.vias();
+        self.drawings();
     }
 
     fn is_negative(&self, layer: Layer) -> bool {
@@ -456,7 +543,8 @@ impl<'a> Planner<'a> {
         if polygon.len() < 3 || shapes::double_area(&polygon) == 0 {
             return None;
         }
-        let clearance_nm = net.map_or(0, |net| self.rules(net).clearance);
+        // A number that no request can hold is no reason to refuse the board.
+        let clearance_nm = net.map_or(0, |net| self.rules(net).clearance.clamp(0, MAX_TRACK));
         let net = self.name(net).to_owned();
         self.request.obstacles.push(Obstacle {
             clearance_nm,
@@ -480,6 +568,10 @@ impl<'a> Planner<'a> {
     fn piece(&mut self, net: Option<NetId>, piece: Piece) {
         if let Some(net) = net.filter(|&net| !self.name(Some(net)).is_empty())
             && !piece.copper.is_empty()
+            && !(self.others.iter()).any(|other| {
+                let mut copper = piece.copper.iter();
+                copper.all(|(_, area)| area.corners_in(other))
+            })
         {
             self.pieces.push(Piece { net, ..piece });
         }
@@ -491,7 +583,7 @@ impl<'a> Planner<'a> {
         drill: &ecad_model::board::Drill,
         net: Option<NetId>,
         reusable: bool,
-        item_id: Option<&str>,
+        id: Option<&str>,
     ) {
         let net = self.name(net).to_owned();
         let at = point(at);
@@ -504,7 +596,7 @@ impl<'a> Planner<'a> {
             diameter_nm: diameter.min(2 * MAX_COORDINATE),
             reusable: reusable && !net.is_empty() && drill.slot_length.is_none(),
             net,
-            item_id: item_id.map(str::to_owned),
+            item_id: id.map(str::to_owned),
         });
     }
 
@@ -568,7 +660,7 @@ impl<'a> Planner<'a> {
                     drill,
                     pad.net,
                     full && barrel && center == pad.position,
-                    None,
+                    Some(&id),
                 );
             }
             self.piece(
@@ -786,8 +878,7 @@ impl<'a> Planner<'a> {
             if bounds.is_empty() {
                 continue;
             }
-            let polygon =
-                shapes::ring(&ecad_model::geometry::Contour::rect(bounds.min, bounds.max));
+            let polygon = shapes::ring(&Contour::rect(bounds.min, bounds.max));
             for layer in self.indices(text.layer) {
                 self.obstacle(&format!("text:{index}"), layer, None, polygon.clone());
             }
@@ -796,13 +887,14 @@ impl<'a> Planner<'a> {
             if hole.drill.diameter <= 0 {
                 continue;
             }
+            let id = format!("hole:{index}");
             let polygon = shapes::hole(&hole.drill, hole.position, 0.0);
             for layer in 0..self.layers.len() {
                 if hole
                     .span
                     .is_none_or(|span| span.contains(self.layers[layer]))
                 {
-                    self.hole(&format!("hole:{index}"), layer, None, polygon.clone());
+                    self.hole(&id, layer, None, polygon.clone());
                 }
             }
             self.drill(
@@ -810,7 +902,7 @@ impl<'a> Planner<'a> {
                 &hole.drill,
                 None,
                 false,
-                None,
+                Some(&id),
             );
         }
     }
@@ -827,13 +919,32 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// The board without its edge.
-    fn inside(&self) -> Area {
-        let request = &self.request;
-        let cutouts = Area::union(request.cutouts.iter().map(Vec::as_slice));
-        Area::union([request.outline.as_slice()])
-            .minus(&cutouts)
-            .grow(-request.edge_clearance_nm)
+    /// All boards without their edges. Without an outline it is the box of the copper and of the pours.
+    fn inside(&self) -> Result<Area, BoardError> {
+        let board = self.board;
+        let mut inside = Area::default();
+        if board.outlines.is_empty() {
+            let pours = board.zones.iter().filter(|zone| is_pour(zone));
+            let pours = pours.map(|zone| shapes::ring(&zone.outline));
+            let copper = self.request.obstacles.iter().map(|item| &item.polygon);
+            let corners: Polygon = copper.flatten().copied().chain(pours.flatten()).collect();
+            if !corners.is_empty() {
+                let Bounds { min, max } = Bounds::polygon(&corners);
+                let sides = [min, [max[0], min[1]], max, [min[0], max[1]]];
+                inside = Area::union([sides.as_slice()]);
+            }
+            return Ok(inside);
+        }
+        for polygon in board_polygons(&board.outlines, &board.cutouts) {
+            edge(&polygon.outline)?;
+            let arcs = std::iter::once(&polygon.outline)
+                .chain(&polygon.holes)
+                .any(shapes::has_arcs);
+            let slack = if arcs { shapes::TOLERANCE } else { 0 };
+            let clearance = self.options.edge_clearance.saturating_add(slack);
+            inside = inside.plus(&Area::polygon(&polygon).grow(-clearance));
+        }
+        Ok(inside)
     }
 
     /// The layers for fast nets: for each ground plane, those beside it.
@@ -867,25 +978,15 @@ impl<'a> Planner<'a> {
     }
 
     /// The sizes of a net. One that the board does not have gets those of the board.
-    fn rules(&self, net: NetId) -> Rules {
-        let Some(net) = self.board.nets.get(net) else {
-            return self.options.rules;
-        };
-        let class = net.class.as_ref();
-        *self
-            .options
-            .net_rules
-            .get(&net.name)
-            .or_else(|| self.options.class_rules.get(class?))
-            .unwrap_or(&self.options.rules)
+    fn rules(&self, net: NetId) -> NetRule {
+        *self.sizes.get(net).unwrap_or(&self.options.rules)
     }
 
     fn plan(mut self) -> Result<Plan, Error> {
         if self.request.routing_layers.is_empty() {
-            return Err(Error::Invalid(
-                "the board has no layer for tracks".to_owned(),
-            ));
+            return Err(BoardError::NoTrackLayer.into());
         }
+        self.edge()?;
         // Before anything is measured with these numbers.
         crate::validate::validate(&self.request).map_err(Error::Invalid)?;
         self.pads();
@@ -929,6 +1030,9 @@ impl<'a> Planner<'a> {
             .nets
             .retain(|net| !out.contains(net.name.as_str()));
         Ok(Plan {
+            unmatched: self.options.unmatched(self.board),
+            via_mask: self.options.via_mask,
+            via_protection: self.options.via_protection,
             request: self.request,
             skipped: self
                 .skipped
@@ -940,11 +1044,11 @@ impl<'a> Planner<'a> {
 
     /// The open nets, each with its islands.
     fn nets(&mut self) -> Result<(), Error> {
-        let fanouts = packages::fanouts(self.board);
+        let fanouts = packages::fanouts(self.board, &self.options.packages);
         let islands = islands::islands(&self.pieces, &self.claims);
         // Pads that should have copper, but whose shape is nothing or far away.
         let known: BTreeSet<usize> = self.pieces.iter().filter_map(|piece| piece.pad).collect();
-        let mut shapeless: BTreeSet<NetId> = BTreeSet::new();
+        let mut shapeless: BTreeMap<NetId, usize> = BTreeMap::new();
         for (index, pad) in self.board.pads.iter().enumerate() {
             let copper = self
                 .layers
@@ -952,14 +1056,16 @@ impl<'a> Planner<'a> {
                 .any(|&layer| pad.copper_on(layer).is_some());
             let meant = match self.options.connection {
                 Some(pads) => pads.contains(&index),
-                None => copper,
+                None => copper && !self.is_elsewhere(index),
             };
             let there = known.contains(&index) && LIMIT.contains(point(pad.position));
-            shapeless.extend(pad.net.filter(|_| meant && !there));
+            if let Some(net) = pad.net.filter(|_| meant && !there) {
+                shapeless.entry(net).or_insert(index);
+            }
         }
         let chosen: BTreeSet<NetId> = match self.options.connection {
             Some(pads) => self.connected_net(pads)?.into_iter().collect(),
-            None => self.options.nets.nets(self.board).into_iter().collect(),
+            None => self.options.chosen(self.board).into_iter().collect(),
         };
         let beside_ground = if self.options.fast_beside_ground {
             self.beside_ground()
@@ -978,14 +1084,15 @@ impl<'a> Planner<'a> {
                     .count()
                     > 1
             {
-                self.skipped.insert(
-                    id,
-                    "The net has no name, or shares it with another".to_owned(),
-                );
+                self.skipped.insert(id, OpenReason::NoName);
             }
-            if wanted && self.names[id].is_some() && shapeless.contains(&id) {
-                let reason = "A pad has no copper on the board".to_owned();
-                self.skipped.insert(id, reason);
+            let place = |pad: usize| self.board.pads[pad].position;
+            if wanted
+                && self.names[id].is_some()
+                && let Some(&pad) = shapeless.get(&id)
+            {
+                let at = place(pad);
+                (self.skipped).insert(id, OpenReason::PadWithoutCopper { pad, at });
                 continue;
             }
             let Some(all) = islands.get(&id).filter(|_| wanted) else {
@@ -1004,9 +1111,12 @@ impl<'a> Planner<'a> {
                 .iter()
                 .map(|island| self.terminals(island, &fanouts))
                 .collect();
-            if groups.iter().any(Vec::is_empty) {
-                self.skipped
-                    .insert(id, "A pad has no copper on a layer for tracks".to_owned());
+            if let Some(empty) = groups.iter().position(Vec::is_empty) {
+                let mut pads = islands[empty].iter().map(|&piece| self.pieces[piece].pad);
+                if let Some(pad) = pads.find_map(|pad| pad) {
+                    let at = place(pad);
+                    (self.skipped).insert(id, OpenReason::NoTrackLayer { pad, at });
+                }
                 continue;
             }
             let points: Vec<Vec<Point>> = groups
@@ -1028,17 +1138,22 @@ impl<'a> Planner<'a> {
                 ));
             }
             if groups.len() > MAX_GROUPS || groups.iter().any(|group| group.len() > MAX_TERMINALS) {
-                self.skipped
-                    .insert(id, "The net has too many pads for one job".to_owned());
+                self.skipped.insert(id, OpenReason::TooManyPads);
                 continue;
             }
-            let rules = self.rules(id);
-            let class = net.class.as_deref();
-            let order = self
-                .options
-                .class_order
-                .iter()
-                .position(|name| Some(name.as_str()) == class)
+            let mut rules = self.rules(id);
+            if self.layers.len() == 1 {
+                // There are no vias, and so nothing that their sizes can say.
+                rules.via_diameter = NetRule::default().via_diameter;
+                rules.via_drill = NetRule::default().via_drill;
+            }
+            if let Some(problem) = impossible(&rules) {
+                self.skipped.insert(id, OpenReason::Sizes { problem });
+                continue;
+            }
+            let mut order = self.options.class_order.iter();
+            let order = order
+                .position(|class| net.all_classes().any(|own| select::matches(class, own)))
                 .unwrap_or(self.options.class_order.len());
             self.request.netclass_order.insert(net.name.clone(), order);
             let pass = self.pass(id);
@@ -1062,7 +1177,7 @@ impl<'a> Planner<'a> {
                 name: net.name.clone(),
                 pass,
                 allowed_layers,
-                width_nm: rules.width,
+                width_nm: rules.track_width,
                 clearance_nm: rules.clearance,
                 via_diameter_nm: rules.via_diameter,
                 via_drill_nm: rules.via_drill,
@@ -1099,10 +1214,10 @@ impl<'a> Planner<'a> {
     fn connected_net(&self, pads: [usize; 2]) -> Result<Option<NetId>, Error> {
         let [from, to] = pads.map(|pad| self.board.pads.get(pad).and_then(|pad| pad.net));
         if from.is_none() || from != to || pads[0] == pads[1] {
-            return Err(Error::Invalid(format!(
-                "pads {} and {} are not two pads of one net",
-                pads[0], pads[1]
-            )));
+            return Err(BoardError::Connection { pads }.into());
+        }
+        if let Some(pad) = pads.into_iter().find(|&pad| self.is_elsewhere(pad)) {
+            return Err(BoardError::OtherBoard { pad }.into());
         }
         Ok(from)
     }
@@ -1151,10 +1266,10 @@ impl<'a> Planner<'a> {
             .collect()
     }
 
-    fn skip(&mut self, net: NetId, reason: &str) {
+    fn skip(&mut self, net: NetId, reason: &OpenReason) {
         let name = self.name(Some(net));
         if !name.is_empty() && self.request.nets.iter().any(|other| other.name == name) {
-            self.skipped.entry(net).or_insert_with(|| reason.to_owned());
+            self.skipped.entry(net).or_insert_with(|| reason.clone());
         }
     }
 
@@ -1179,10 +1294,8 @@ impl<'a> Planner<'a> {
             });
             let reason = match (self.options.pairs, nets) {
                 (_, [None, None]) => continue,
-                (Pairs::Skip | Pairs::Single, _) => {
-                    "Half of a differential pair, and the options have no gap for pairs"
-                }
-                (Pairs::Coupled { .. } | Pairs::ByRules, [Some(positive), Some(negative)])
+                (Pairs::Skip | Pairs::Single, _) => OpenReason::PairsNotAsked,
+                (Pairs::Coupled { .. }, [Some(positive), Some(negative)])
                     if members.iter().all(|&member| used.insert(member)) =>
                 {
                     let copper = self
@@ -1190,7 +1303,7 @@ impl<'a> Planner<'a> {
                         .iter()
                         .any(|piece| piece.pad.is_none() && members.contains(&piece.net));
                     if copper {
-                        "Half of a differential pair that is partly routed"
+                        OpenReason::PairPartlyRouted
                     } else {
                         let result = self.couple(&pair, [positive, negative]);
                         if let Err(reason) = result {
@@ -1201,49 +1314,74 @@ impl<'a> Planner<'a> {
                         continue;
                     }
                 }
-                _ => "Half of a differential pair whose other half is not in the job",
+                _ => {
+                    for (member, other) in [(0, 1), (1, 0)] {
+                        let net = self.name(Some(members[other])).to_owned();
+                        self.skip(members[member], &OpenReason::OtherHalfMissing { net });
+                    }
+                    continue;
+                }
             };
             for member in members {
-                self.skip(member, reason);
+                self.skip(member, &reason);
             }
         }
     }
 
+    /// The space between two nets that the first of their classes has.
+    fn gap(&self, members: [NetId; 2]) -> Option<i64> {
+        let nets = members.iter().filter_map(|&net| self.board.nets.get(net));
+        let mut classes = nets.flat_map(ecad_model::board::Net::all_classes);
+        classes
+            .find_map(|class| select::find(&self.options.class_gaps, &[class]))
+            .copied()
+    }
+
     /// Makes a pair of two nets, or says why the rules of the board do not allow it.
-    fn couple(&mut self, pair: &DiffPair, nets: [usize; 2]) -> Result<(), String> {
+    fn couple(&mut self, pair: &DiffPair, nets: [usize; 2]) -> Result<(), OpenReason> {
         let members = [pair.positive, pair.negative];
         let sizes = members.map(|member| self.rules(member).pair);
-        let given = nets.map(|net| self.options.impedance.get(&self.request.nets[net].name));
-        let gaps = given.map(|sizes| {
+        let gaps = nets.map(|net| {
+            let names = select::names(&self.request.nets[net].name);
+            let sizes = select::find(&self.options.impedance, &names);
             let gap = |size: &Impedance| Some((size.layer.key(), size.gap?));
             let sizes = sizes.into_iter().flatten();
             sizes.filter_map(gap).collect::<BTreeMap<String, i64>>()
         });
         if gaps[0] != gaps[1] {
-            return Err("Its two nets have different gaps for their impedance".to_owned());
+            return Err(OpenReason::PairSizesDiffer);
         }
         let [layer_gaps_nm, _] = gaps;
-        let gap = match (self.options.pairs, sizes) {
-            (Pairs::Coupled { gap }, _) => gap,
-            (_, [Some(first), Some(second)]) if first == second => {
-                for net in nets {
-                    self.request.nets[net].width_nm = first.width;
-                }
+        let own = match self.options.pairs {
+            Pairs::Coupled { gap: Some(gap) } => Some(gap),
+            Pairs::Coupled { gap: None } | Pairs::Skip | Pairs::Single => self.gap(members),
+        };
+        let mut width = None;
+        let gap = match (own, sizes) {
+            (Some(gap), _) => gap,
+            (None, [Some(first), Some(second)]) if first == second => {
+                width = Some(first.width);
                 first.gap
             }
-            (_, [Some(_), Some(_)]) => {
-                return Err("The rules of its two nets have different sizes for pairs".to_owned());
-            }
-            _ => match layer_gaps_nm.values().max() {
-                Some(&gap) => gap,
-                None => {
-                    return Err(
-                        "Half of a differential pair, and its rules have no width and gap for pairs"
-                            .to_owned(),
-                    );
-                }
-            },
+            (None, [Some(_), Some(_)]) => return Err(OpenReason::PairSizesDiffer),
+            (None, _) => *layer_gaps_nm.values().max().ok_or(OpenReason::NoPairGap)?,
         };
+        let possible = 1..=MAX_TRACK;
+        let mut all = layer_gaps_nm.values().copied().chain([gap]);
+        let wrong = all.find(|gap| !possible.contains(gap));
+        if let Some(gap) = wrong {
+            let problem = SizeProblem::Gap { gap };
+            return Err(OpenReason::Sizes { problem });
+        }
+        if let Some(width) = width {
+            if !possible.contains(&width) {
+                let problem = SizeProblem::TrackWidth { width };
+                return Err(OpenReason::Sizes { problem });
+            }
+            for net in nets {
+                self.request.nets[net].width_nm = width;
+            }
+        }
         let mut request = DifferentialPair {
             id: format!("pair:{}", self.request.differential_pairs.len()),
             positive_net: self.request.nets[nets[0]].name.clone(),
@@ -1263,8 +1401,8 @@ impl<'a> Planner<'a> {
             if covered == 0 || is_length && rule.within_pairs || !is_length && covered < 2 {
                 continue;
             }
-            let limits = lengths::Limits::of(rule)
-                .map_err(|reason| format!("The rule {} is not met: {reason}", rule.name))?;
+            let limits =
+                lengths::Limits::of(rule).map_err(|problem| lengths::not_kept(rule, problem))?;
             match rule.kind {
                 LengthRuleKind::Length => {
                     request.min_length_nm = request.min_length_nm.max(limits.min);
@@ -1280,7 +1418,7 @@ impl<'a> Planner<'a> {
         if let (Some(min), Some(max)) = (request.min_length_nm, request.max_length_nm)
             && min > max
         {
-            return Err("The length rules of its two nets contradict each other".to_owned());
+            return Err(OpenReason::PairLengthRules);
         }
         for net in nets {
             let offset = self.length_inside(&self.request.nets[net].groups);
@@ -1363,7 +1501,7 @@ impl<'a> Planner<'a> {
             let name = self.name(Some(net));
             let mut nets = self.request.nets.iter();
             if nets.any(|other| other.name == name && other.groups.len() == 1) {
-                self.skip(net, "There is no place for a via to its plane");
+                self.skip(net, &OpenReason::NoPlaneVia);
             }
         }
     }
@@ -1377,7 +1515,11 @@ impl<'a> Planner<'a> {
             .filter(|(pin, _)| *pin < self.board.pads.len())
             .collect();
         if self.options.capacitors_first {
-            let found = packages::capacitors(self.board, |net| self.pass(net) == Pass::Power);
+            let found = packages::capacitors(
+                self.board,
+                |net| self.pass(net) == Pass::Power,
+                |net| self.kinds.get(net) == Some(&NetKind::Ground),
+            );
             let free = |&(a, b): &(usize, usize)| {
                 let taken = pairs.iter().flat_map(|&(pin, capacitor)| [pin, capacitor]);
                 !taken.clone().any(|pad| pad == a) && !taken.clone().any(|pad| pad == b)
@@ -1430,6 +1572,25 @@ fn regions<P: AsRef<[Point]>>(
         .into_iter()
         .filter_map(|(layer, ring)| Some((layer, Region::ring(ring.as_ref())?)))
         .collect()
+}
+
+/// Why no copper can have these sizes.
+fn impossible(rules: &NetRule) -> Option<SizeProblem> {
+    let size = |n: i64| (1..=MAX_TRACK).contains(&n);
+    if !size(rules.track_width) {
+        let width = rules.track_width;
+        Some(SizeProblem::TrackWidth { width })
+    } else if !(0..=MAX_TRACK).contains(&rules.clearance) {
+        let clearance = rules.clearance;
+        Some(SizeProblem::Clearance { clearance })
+    } else if !size(rules.via_diameter) || !(1..rules.via_diameter).contains(&rules.via_drill) {
+        Some(SizeProblem::Via {
+            diameter: rules.via_diameter,
+            drill: rules.via_drill,
+        })
+    } else {
+        None
+    }
 }
 
 fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> {

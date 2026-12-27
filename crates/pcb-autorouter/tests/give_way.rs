@@ -2,7 +2,7 @@
 
 mod round8_router_search_support;
 
-use pcb_autorouter::{Backend, DifferentialPair, Pass, Reply, Request};
+use pcb_autorouter::{Backend, DifferentialPair, PairStatus, Pass, Reply, Request};
 use round8_router_search_support::{
     F, MM, board, complete, net, obstacle, pad, rect, routed, terminal,
 };
@@ -154,7 +154,7 @@ fn ar_dp_10_a_pair_with_a_small_step_at_a_pad_can_have_a_bump() {
     });
     let reply = complete(&request);
     let pair = &reply.differential_pairs[0];
-    assert_eq!((pair.status, pair.reason), ("routed", None));
+    assert_eq!((pair.status, pair.reason), (PairStatus::Routed, None));
     assert!(pair.positive_length_nm.unwrap() >= 12_300_000.0);
 }
 
@@ -181,6 +181,6 @@ fn ar_rt_1_a_pair_without_a_pass_is_laid_before_the_fast_nets() {
             ..DifferentialPair::default()
         });
         let reply = complete(&request);
-        assert_eq!(reply.differential_pairs[0].status, "routed");
+        assert_eq!(reply.differential_pairs[0].status, PairStatus::Routed);
     }
 }

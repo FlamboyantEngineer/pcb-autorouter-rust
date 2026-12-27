@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::{Point, Polygon, VERSION};
+use crate::octilinear::{TURN_COST, VIA_COST};
 
 /// Where the search runs.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -88,9 +89,12 @@ pub struct Request {
     /// Ends of existing tracks that a new track must not meet at a sharp angle.
     #[serde(default)]
     pub corner_guards: Vec<CornerGuard>,
-    /// Places where copper would cut a pour, priced so that routes avoid them.
+    /// Areas that cost more, such as those where copper would cut a pour, so that routes avoid them.
     #[serde(default)]
     pub refill_risks: Vec<RefillRisk>,
+    /// What vias, turns and layers cost against the length of a track.
+    #[serde(default)]
+    pub costs: Costs,
     /// The nets to route.
     pub nets: Vec<Net>,
     /// Order of nets within a pass, by net name: lower first.
@@ -118,7 +122,12 @@ pub struct Request {
     /// Look for shorter routes with fewer vias and corners afterwards, in [`Reply::quality_routes`](super::Reply::quality_routes).
     #[serde(default)]
     pub optimize: bool,
-    /// Time for that clean-up. `None`: 250 ms.
+    /// Time for the whole job. When it is over, no new search starts and the reply has the copper that is laid. The
+    /// other nets are in [`Reply::unresolved`](super::Reply::unresolved), with the failure `search_budget`. `None`: no
+    /// limit. With one, the result depends on how fast the machine is.
+    #[serde(default)]
+    pub time_limit_ms: Option<u32>,
+    /// Time for that clean-up, beside its limit on the work. With one, the result depends on how fast the machine is.
     #[serde(default)]
     pub optimization_budget_ms: Option<u32>,
 }
@@ -146,6 +155,7 @@ impl Request {
             via_in_pad_approved: Vec::new(),
             corner_guards: Vec::new(),
             refill_risks: Vec::new(),
+            costs: Costs::default(),
             nets: Vec::new(),
             netclass_order: HashMap::new(),
             protected_nets: HashSet::new(),
@@ -155,6 +165,7 @@ impl Request {
             max_ripups: default_ripups(),
             movement: None,
             optimize: false,
+            time_limit_ms: None,
             optimization_budget_ms: None,
         }
     }
@@ -236,10 +247,45 @@ pub struct LengthMatch {
     pub max_skew_nm: Option<i64>,
 }
 
-/// A box in which new copper would cut a pour or leave a sliver.
+/// What a route costs. The router takes the cheapest one it finds. A straight step of the grid costs 1000, so each
+/// price is in thousandths of the pitch: at 0.1 mm, a via for 500,000 is worth a detour of 50 mm.
+///
+/// ```
+/// use pcb_autorouter::Costs;
+///
+/// // Each via is a wire that someone solders, and tracks shall run on the bottom.
+/// let mut costs = Costs::default();
+/// costs.via = 500_000;
+/// costs.layers.insert("F.Cu".to_owned(), 1_000);
+/// ```
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Costs {
+    /// A via, up to 1,000,000. By default 6000. In the step that lays [all nets at once](Request::negotiate) it costs
+    /// 4/3 of this more, since it takes room on all layers. A detour that saves vias is found up to 400 steps of the grid
+    /// to the side there, and up to 64 for a net on its own.
+    pub via: u32,
+    /// A turn of 45 degrees, up to 100,000. By default 500.
+    pub turn: u32,
+    /// What a step costs more on a layer, by its name, up to 16,000. By default nothing.
+    pub layers: BTreeMap<String, u32>,
+}
+
+impl Default for Costs {
+    fn default() -> Self {
+        Self {
+            via: VIA_COST,
+            turn: TURN_COST,
+            layers: BTreeMap::new(),
+        }
+    }
+}
+
+/// A box in which new copper costs more, for example since it would cut a pour or leave a sliver.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RefillRisk {
-    /// Layer of the pour.
+    /// Its layer.
     pub layer: String,
     /// `[x min, y min, x max, y max]`.
     #[serde(rename = "box")]
@@ -256,10 +302,15 @@ fn default_refill_penalty() -> u32 {
     4000
 }
 
+fn movement_version() -> u32 {
+    1
+}
+
 /// Existing copper that the router may push aside.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct MovementScope {
-    /// Must be 1.
+    /// Must be 1, or left out.
+    #[serde(default = "movement_version")]
     pub version: u32,
     /// `[x min, y min, x max, y max]`. Nothing moves outside it.
     pub region: [i64; 4],
@@ -275,7 +326,8 @@ pub struct MovementItem {
     /// The [`Obstacle::item_id`] of its copper.
     pub id: String,
     /// Any text. It comes back in [`MovementEdit::fingerprint`](super::MovementEdit::fingerprint), to check that
-    /// the item is still the one that was planned.
+    /// the item is still the one that was planned. It may be empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
     /// Net name.
     pub net: String,
@@ -338,7 +390,8 @@ pub struct Drill {
     /// The hole is plated and joins all copper layers, so a route may change layer there.
     #[serde(default)]
     pub reusable: bool,
-    /// The [`Obstacle::item_id`] of its copper, when that can move.
+    /// The [`Obstacle::item_id`] of its copper or wall, or another id to find it by in
+    /// [`Blocker::item_id`](super::Blocker::item_id). A via that can move needs it.
     #[serde(default)]
     pub item_id: Option<String>,
 }
