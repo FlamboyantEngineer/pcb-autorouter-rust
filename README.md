@@ -83,7 +83,7 @@ use pcb_autorouter::board::{BoardOptions, Plan, Rules};
 
 let mut board = Board { copper_layer_count: 2, ..Board::default() }; // or from a reader
 board.outlines.push(Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0)));
-board.nets.push(Net { name: "CLK".into(), class: None });
+board.nets.push(Net::new("CLK"));
 for x in [2.0, 18.0] {
     let size = Size::new(mm(1.0), mm(1.0));
     board.pads.push(Pad { position: Point::from_mm(x, 5.0), size, net: Some(0), ..Pad::default() });

@@ -14,13 +14,7 @@ fn blank(nets: &[&str], layers: u8) -> Board {
     Board {
         copper_layer_count: layers,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets
-            .iter()
-            .map(|name| Net {
-                name: (*name).to_owned(),
-                class: None,
-            })
-            .collect(),
+        nets: nets.iter().map(|name| Net::new(*name)).collect(),
         ..Board::default()
     }
 }
@@ -566,10 +560,7 @@ fn a_rule_that_nothing_can_meet_leaves_its_nets_open() {
     ];
     for rule in bad {
         let mut board = two();
-        board.nets.push(Net {
-            name: "C".to_owned(),
-            class: None,
-        });
+        board.nets.push(Net::new("C"));
         board.pads.extend([pad(2, 2.0, 8.0), pad(2, 18.0, 8.0)]);
         board.length_rules = vec![rule];
         let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
@@ -703,10 +694,7 @@ fn a_matched_group_can_have_half_of_a_pair() {
     };
     let mut board = pair_board();
     let single = board.nets.len();
-    board.nets.push(Net {
-        name: "DQ".to_owned(),
-        class: None,
-    });
+    board.nets.push(Net::new("DQ"));
     board.pads.extend([pad(2, 3.0, 8.0), pad(2, 17.0, 8.0)]);
     board.length_rules = vec![LengthRule {
         kind: LengthRuleKind::Matched,

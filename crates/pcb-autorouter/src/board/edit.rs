@@ -421,10 +421,7 @@ mod tests {
             ..Board::default()
         };
         for (net, y) in [5.0, 10.0, 15.0].into_iter().enumerate() {
-            board.nets.push(Net {
-                name: format!("N{net}"),
-                class: None,
-            });
+            board.nets.push(Net::new(format!("N{net}")));
             for x in [3.0, 17.0] {
                 board.pads.push(Pad {
                     position: Point::from_mm(x, y),
