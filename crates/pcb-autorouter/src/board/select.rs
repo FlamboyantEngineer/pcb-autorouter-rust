@@ -1,5 +1,6 @@
 //! Which nets a call routes.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -29,11 +30,8 @@ pub enum NetKind {
 impl NetKind {
     /// The kind of every net of a board by its name, by net id. See [`BoardOptions::net_kinds`].
     pub fn all(board: &Board) -> Vec<Self> {
-        let pairs = if board.diff_pairs.is_empty() {
-            infer_diff_pairs(board)
-        } else {
-            board.diff_pairs.clone()
-        };
+        let inferred = board.diff_pairs.is_empty().then(|| infer_diff_pairs(board));
+        let pairs = inferred.as_ref().unwrap_or(&board.diff_pairs);
         let paired: BTreeSet<NetId> = pairs
             .iter()
             .flat_map(|pair| [pair.positive, pair.negative])
@@ -129,8 +127,15 @@ impl NetSelect {
     /// The nets of a board that it has, in the order of the board. What they are for comes from their names; see
     /// [`BoardOptions::chosen`].
     pub fn nets(&self, board: &Board) -> Vec<NetId> {
-        let kinds = NetKind::all(board);
-        self.find(board, &kinds).into_iter().collect()
+        self.selected(board, || NetKind::all(board))
+    }
+
+    fn selected(&self, board: &Board, classify: impl FnOnce() -> Vec<NetKind>) -> Vec<NetId> {
+        // Inferring pairs and classifying every net is only needed for a choice by kind.
+        let kinds = LazyCell::new(classify);
+        self.find_with(board, &|| kinds.as_slice())
+            .into_iter()
+            .collect()
     }
 
     /// The names, classes and parts in this choice, also those it leaves out, that no net of the board has: typing
@@ -157,6 +162,14 @@ impl NetSelect {
     }
 
     pub(super) fn find(&self, board: &Board, kinds: &[NetKind]) -> BTreeSet<NetId> {
+        self.find_with(board, &|| kinds)
+    }
+
+    fn find_with<'a>(
+        &self,
+        board: &Board,
+        kinds: &'a dyn Fn() -> &'a [NetKind],
+    ) -> BTreeSet<NetId> {
         let all = 0..board.nets.len();
         match self {
             Self::All => all.collect(),
@@ -168,7 +181,7 @@ impl NetSelect {
             Self::Name(pattern) => all
                 .filter(|&net| {
                     let names = names(&board.nets[net].name);
-                    names.iter().any(|name| matches(pattern, name))
+                    distinct(&names).iter().any(|name| matches(pattern, name))
                 })
                 .collect(),
             Self::Class(pattern) => all
@@ -177,7 +190,10 @@ impl NetSelect {
                     classes.any(|class| matches(pattern, class))
                 })
                 .collect(),
-            Self::Kind(kind) => all.filter(|&net| kinds[net] == *kind).collect(),
+            Self::Kind(kind) => {
+                let kinds = kinds();
+                all.filter(|&net| kinds[net] == *kind).collect()
+            }
             Self::Component(pattern) => board
                 .pads
                 .iter()
@@ -191,18 +207,24 @@ impl NetSelect {
                 .collect(),
             Self::Any(parts) => parts
                 .iter()
-                .flat_map(|part| part.find(board, kinds))
+                .flat_map(|part| part.find_with(board, kinds))
                 .collect(),
             Self::Every(parts) => {
-                let mut nets: BTreeSet<NetId> = all.collect();
-                for part in parts {
-                    let found = part.find(board, kinds);
+                let Some((first, rest)) = parts.split_first() else {
+                    return all.collect();
+                };
+                let mut nets = first.find_with(board, kinds);
+                for part in rest {
+                    if nets.is_empty() {
+                        break;
+                    }
+                    let found = part.find_with(board, kinds);
                     nets.retain(|net| found.contains(net));
                 }
                 nets
             }
             Self::Not(part) => {
-                let found = part.find(board, kinds);
+                let found = part.find_with(board, kinds);
                 all.filter(|net| !found.contains(net)).collect()
             }
         }
@@ -278,8 +300,7 @@ impl BoardOptions {
 
     /// The nets of a board that [`nets`](Self::nets) has, in the order of the board.
     pub fn chosen(&self, board: &Board) -> Vec<NetId> {
-        let kinds = self.net_kinds(board);
-        self.nets.find(board, &kinds).into_iter().collect()
+        self.nets.selected(board, || self.net_kinds(board))
     }
 
     /// The names, classes and parts in these options that no net of the board has: typing errors, most likely. With a
@@ -319,8 +340,16 @@ pub(super) fn names(net: &str) -> [&str; 2] {
     [net, net.rsplit('/').next().unwrap_or(net)]
 }
 
+fn distinct<'a>(names: &'a [&'a str]) -> &'a [&'a str] {
+    match names {
+        [full, short] if full == short => std::slice::from_ref(full),
+        _ => names,
+    }
+}
+
 /// The entry for the first of these names that has one, else that of the longest pattern that fits one.
 pub(super) fn find<'a, T>(entries: &'a BTreeMap<String, T>, names: &[&str]) -> Option<&'a T> {
+    let names = distinct(names);
     let own = names.iter().find_map(|name| entries.get(*name));
     own.or_else(|| {
         let fits = |pattern: &String| names.iter().any(|name| matches(pattern, name));
@@ -363,6 +392,9 @@ pub(super) fn is_fast(board: &Board, net: NetId) -> bool {
 
 /// Whether a text fits a pattern with `*` and `?`.
 pub(super) fn matches(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
     let (pattern, text): (Vec<char>, Vec<char>) =
         (pattern.chars().collect(), text.chars().collect());
     let (mut at, mut from) = (0, 0);
@@ -393,7 +425,72 @@ pub(super) fn matches(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{Board, BoardOptions, Net, NetKind, NetSelect, infer_diff_pairs, matches};
+
+    // AR-BRD-9, AR-BRD-11, AR-BRD-15
+    #[test]
+    fn nested_choices_keep_board_order_with_inferred_and_listed_pairs() {
+        let names = [
+            "GND", "D1", "/amp/D0", "CLK", "/amp/β", "LANE_P", "LANE_N", "OTHER",
+        ];
+        let choice = NetSelect::names(["D?", "/amp/β", "LANE_*", "CLK", "GND"]).except(
+            NetSelect::Any(vec![
+                NetSelect::Kind(NetKind::Ground),
+                NetSelect::Kind(NetKind::Pair),
+            ]),
+        );
+        let options = BoardOptions {
+            nets: choice,
+            kinds: [(0, NetKind::Ground)].into(),
+            ..BoardOptions::default()
+        };
+        for subset in 0..1_usize << names.len() {
+            let mut board = Board::default();
+            for (i, name) in names.iter().enumerate() {
+                if subset & (1 << i) != 0 {
+                    board.nets.push(Net::new(*name));
+                }
+            }
+            let paired =
+                board.net_by_name("LANE_P").is_some() && board.net_by_name("LANE_N").is_some();
+            let mut expected = Vec::new();
+            for (i, net) in board.nets.iter().enumerate() {
+                let name = net.name.as_str();
+                if matches!(name, "D1" | "/amp/D0" | "/amp/β" | "CLK")
+                    || !paired && matches!(name, "LANE_P" | "LANE_N")
+                {
+                    expected.push(i);
+                }
+            }
+            assert_eq!(options.nets.nets(&board), expected, "{subset}");
+            board.diff_pairs = infer_diff_pairs(&board);
+            assert_eq!(options.nets.nets(&board), expected, "{subset}");
+            expected.retain(|&net| net != 0);
+            assert_eq!(options.chosen(&board), expected, "{subset}");
+        }
+    }
+
+    // AR-BRD-15
+    #[test]
+    fn every_starts_with_all_nets_and_stops_at_an_empty_intersection() {
+        let board = Board {
+            nets: vec![Net::new("/amp/β"), Net::new("β")],
+            ..Board::default()
+        };
+        assert_eq!(NetSelect::Every(vec![]).nets(&board), [0, 1]);
+        let choice = NetSelect::Every(vec![
+            NetSelect::Name("β".into()),
+            NetSelect::Name("missing".into()),
+            NetSelect::Kind(NetKind::Signal),
+        ]);
+        let mut classified = false;
+        let result = choice.selected(&board, || {
+            classified = true;
+            NetKind::all(&board)
+        });
+        assert_eq!(result, [] as [usize; 0]);
+        assert!(!classified);
+    }
 
     #[test]
     fn patterns() {
@@ -407,6 +504,10 @@ mod tests {
             ("", "", true),
             ("", "x", false),
             ("**", "é", true),
+            ("R?", "RΩ", true),
+            ("R??", "RΩ", false),
+            ("Σ", "Σ", true),
+            ("Σ", "σ", false),
             ("d0", "D0", false),
         ] {
             assert_eq!(matches(pattern, text), expected, "{pattern} {text}");
