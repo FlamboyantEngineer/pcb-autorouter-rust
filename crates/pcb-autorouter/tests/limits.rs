@@ -12,7 +12,7 @@ use pcb_autorouter::{
     CancelToken, DifferentialPair, Error, Failure, Net, PairFailure, Pass, Progress, Reply,
     Request, Router,
 };
-use round8_router_search_support::{F, MM, board, net, terminal, violations};
+use round8_router_search_support::{F, MM, board, net, terminal, two_gaps, violations};
 
 /// Nets with nothing in their way: each goes from the left to the right and a bit up.
 fn rows(count: usize) -> Request {
@@ -63,10 +63,7 @@ fn milliseconds() -> Duration {
     Duration::from_millis(CALLS.fetch_add(1, Ordering::Relaxed))
 }
 
-#[test]
-fn ar_core_2_the_copper_does_not_depend_on_how_long_it_takes() {
-    let mut request = rows(12);
-    request.negotiate = true;
+fn compare_clocks(mut request: Request) -> usize {
     request.optimize = true;
     let quick = Router::new().route(&request).unwrap();
     let mut router = Router::new();
@@ -78,7 +75,18 @@ fn ar_core_2_the_copper_does_not_depend_on_how_long_it_takes() {
     assert_eq!(slow.unresolved, []);
     let cleanup = slow.metrics.optimization.unwrap();
     assert!(!cleanup.deadline_reached);
-    assert!(cleanup.probes > 0);
+    assert_eq!(cleanup.probes, quick.metrics.optimization.unwrap().probes);
+    cleanup.probes
+}
+
+#[test]
+fn ar_core_2_the_copper_does_not_depend_on_how_long_it_takes() {
+    let mut request = rows(12);
+    request.negotiate = true;
+    // The rows have no improving shortcuts. Exercise the clearance checks
+    // too, on a board with room to remove two bends.
+    assert_eq!(compare_clocks(request), 0);
+    assert!(compare_clocks(two_gaps()) > 0);
 }
 
 #[test]

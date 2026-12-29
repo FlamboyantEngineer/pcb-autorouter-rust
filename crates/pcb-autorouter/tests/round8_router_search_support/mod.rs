@@ -63,6 +63,22 @@ pub fn obstacle(net: &str, layer: &str, polygon: Vec<Point>) -> Obstacle {
     }
 }
 
+/// The two gaps force the search onto x - y = 3 mm and 4 mm in turn.
+/// The finer track grid admits a single diagonal at 3.5 mm through both.
+pub fn two_gaps() -> Request {
+    let mut request = board(20 * MM, 12 * MM, 1);
+    request.grid_nm = MM;
+    request.track_grid_nm = Some([MM / 2; 2]);
+    let ends = [[2, 2], [16, 8]].map(|[x, y]| terminal(x * MM, y * MM, F));
+    request.nets.push(net("signal", Pass::Other, ends.into()));
+    for [x0, y0, x1, y1] in [[0, 3, 5, 4], [6, 1, 10, 2], [4, 6, 9, 8], [12, 6, 16, 7]] {
+        request
+            .obstacles
+            .push(obstacle("", F, rect(x0 * MM, y0 * MM, x1 * MM, y1 * MM)));
+    }
+    request
+}
+
 /// Puts a rectangular pad on the board and returns its terminal.
 pub fn pad(
     request: &mut Request,

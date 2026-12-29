@@ -11,6 +11,8 @@ use crate::protocol::{
 use crate::router::Stop;
 use crate::search::{heading, lead_ins};
 
+mod shortcuts;
+
 const MAX_TRACKS: usize = 512;
 const MAX_EDITS: usize = 8;
 const MAX_PROBES: usize = 64;
@@ -86,6 +88,16 @@ impl<'a> Native<'a> {
             guards: guards.filter(|guard| guard.net == net.name).collect(),
         }
     }
+
+    fn touches_track(&self, track: &Track) -> bool {
+        touches_native(
+            self,
+            Some(&track.layer),
+            track.start,
+            track.end,
+            track.width_nm,
+        )
+    }
 }
 
 /// Looks for simpler copper of a net. `probes` is how many ideas the job may still check. It counts them, so that the
@@ -119,12 +131,28 @@ pub fn simplify(
             break;
         }
         let copper = Copper::new(&tracks, &vias);
-        let candidates = (0..tracks.len())
-            .flat_map(|index| via_bypasses(&copper, index))
-            .chain((0..tracks.len()).flat_map(|index| smooth_bends(&copper, index)));
         let Some(edit) = pad_tail_prune(&native, &copper, stop).or_else(|| {
-            candidates
-                .take(budget)
+            if tracks.len() < 2 && vias.len() < 2 {
+                return None;
+            }
+            // Overlapping shortcuts can cover the same long run. Test its
+            // original contacts only once, before spending the probe budget.
+            let mut fixed = Vec::with_capacity(tracks.len());
+            for track in &tracks {
+                if stop.ended() {
+                    return None;
+                }
+                fixed.push(native.touches_track(track));
+            }
+            let limit = budget;
+            let bypasses = (0..tracks.len())
+                .flat_map(|index| via_bypasses(&copper, index))
+                .filter(|edit| !edit.remove_tracks.iter().any(|&i| fixed[i]));
+            let shortcuts =
+                std::iter::once_with(|| shortcuts::rank(request, &copper, &fixed, stop, limit));
+            bypasses
+                .chain(shortcuts.flatten())
+                .take(limit)
                 .take_while(|_| !stop.ended())
                 .find(|edit| {
                     budget -= 1;
@@ -266,48 +294,6 @@ fn track_between(template: &Track, layer: &str, a: Point, b: Point) -> Track {
     }
 }
 
-fn smooth_bends(copper: &Copper<'_>, index: usize) -> Vec<Edit> {
-    let first = &copper.tracks[index];
-    let mut edits = Vec::new();
-    for (start, mut end) in [(first.start, first.end), (first.end, first.start)] {
-        let mut chain = vec![index];
-        let mut length = track_length(first);
-        while let Some(next) = next_track(copper, first, &chain, end) {
-            let track = &copper.tracks[next];
-            chain.push(next);
-            length += track_length(track);
-            end = other_end(track, end);
-            if start == end {
-                break;
-            }
-            // Both traversal directions describe the same chain.
-            if index < next {
-                for path in lead_ins(start, end) {
-                    let tracks: Vec<_> = path
-                        .windows(2)
-                        .map(|ends| track_between(first, &first.layer, ends[0], ends[1]))
-                        .collect();
-                    let new_length: f64 = tracks.iter().map(track_length).sum();
-                    let identical = tracks.len() == chain.len()
-                        && tracks.iter().zip(&chain).all(|(new, &old)| {
-                            let old = &copper.tracks[old];
-                            (new.start == old.start && new.end == old.end)
-                                || (new.start == old.end && new.end == old.start)
-                        });
-                    if !identical && new_length <= length + LENGTH_TOLERANCE_NM {
-                        edits.push(Edit {
-                            remove_tracks: chain.clone(),
-                            remove_vias: Vec::new(),
-                            tracks,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    edits
-}
-
 fn next_track(copper: &Copper<'_>, first: &Track, chain: &[usize], at: Point) -> Option<usize> {
     if chain.len() >= MAX_CHAIN {
         return None;
@@ -402,7 +388,11 @@ pub fn measure(tracks: &[Track], vias: &[Via]) -> QualityMetrics {
 }
 
 fn track_length(track: &Track) -> f64 {
-    ((track.start[0] - track.end[0]) as f64).hypot((track.start[1] - track.end[1]) as f64)
+    segment_length(track.start, track.end)
+}
+
+fn segment_length(a: Point, b: Point) -> f64 {
+    ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
 }
 
 fn contact(a: &Track, b: &Track) -> bool {
@@ -503,20 +493,7 @@ fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit
         .iter()
         .map(|&index| &copper.tracks[index])
         .collect();
-    if removed_tracks
-        .iter()
-        .copied()
-        .chain(&edit.tracks)
-        .any(|track| {
-            touches_native(
-                native,
-                Some(&track.layer),
-                track.start,
-                track.end,
-                track.width_nm,
-            )
-        })
-    {
+    if edit.tracks.iter().any(|track| native.touches_track(track)) {
         return false;
     }
     for &index in &edit.remove_vias {
@@ -749,6 +726,107 @@ mod tests {
             ]
         );
         assert_eq!(alternative.vias, []);
+    }
+
+    #[test]
+    fn spends_one_probe_on_the_whole_zigzag_before_local_fixes() {
+        let board = request();
+        let mut path = vec![point(1, 2)];
+        for i in 0..12 {
+            let height = if matches!(i % 4, 1 | 2) { 400_000 } else { 0 };
+            path.push([2_000_000 + i * 400_000, 2_000_000 + height]);
+        }
+        path.push(point(8, 2));
+        let mut tracks: Vec<_> = path
+            .windows(2)
+            .map(|p| segment("F.Cu", p[0], p[1]))
+            .collect();
+        // Track storage order and orientation need not follow the path.
+        tracks.swap(2, 9);
+        for track in tracks.iter_mut().step_by(2) {
+            std::mem::swap(&mut track.start, &mut track.end);
+        }
+        let mut budget = 1;
+        let result = super::simplify(
+            &board,
+            &board.nets[0],
+            &Geometry::new(&board),
+            &tracks,
+            &[],
+            &Stop::default(),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(budget, 0);
+        assert_eq!(measure(&tracks, &[]).bends, 12);
+        let after = measure(&result.tracks, &result.vias);
+        assert_eq!((after.bends, after.tracks), (0, 3));
+        assert!((after.length_nm - 7_000_000.0).abs() < LENGTH_TOLERANCE_NM);
+    }
+
+    #[test]
+    fn tightens_a_detour_only_as_far_as_the_clearance_allows() {
+        let mut board = request();
+        board.grid_nm = 1_000_000;
+        board.track_grid_nm = Some([250_000, 500_000]);
+        let tracks = jog();
+        let blocked = |height| Obstacle {
+            net: "fixed".to_owned(),
+            layer: "F.Cu".to_owned(),
+            polygon: vec![
+                [3_500_000, 1_000_000],
+                [4_500_000, 1_000_000],
+                [4_500_000, height],
+                [3_500_000, height],
+            ],
+            ..Obstacle::default()
+        };
+        board.obstacles.push(blocked(2_350_000));
+        let result =
+            simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).unwrap();
+        let after = measure(&result.tracks, &result.vias);
+        assert_eq!(after.bends, 4);
+        assert!(after.length_nm < measure(&tracks, &[]).length_nm);
+        assert!(
+            result
+                .tracks
+                .iter()
+                .any(|track| track.start[1] == 2_500_000 && track.end[1] == 2_500_000)
+        );
+
+        board.obstacles[0] = blocked(2_850_000);
+        assert!(simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).is_none());
+    }
+
+    #[test]
+    fn keeps_the_required_detour_and_flattens_the_next_one() {
+        let mut board = request();
+        board.outline = vec![point(0, 0), point(16, 0), point(16, 6), point(0, 6)];
+        board.nets[0].groups[1][0].x_nm = 14_000_000;
+        let mut tracks = jog();
+        tracks.extend(jog().into_iter().skip(1).map(|mut track| {
+            track.start[0] += 6_000_000;
+            track.end[0] += 6_000_000;
+            track
+        }));
+        for (x, bottom, top) in [(4_000_000, 0, 2_850_000), (7_000_000, 2_150_000, 6_000_000)] {
+            board.obstacles.push(Obstacle {
+                net: "fixed".to_owned(),
+                layer: "F.Cu".to_owned(),
+                polygon: vec![
+                    [x - 100_000, bottom],
+                    [x + 100_000, bottom],
+                    [x + 100_000, top],
+                    [x - 100_000, top],
+                ],
+                ..Obstacle::default()
+            });
+        }
+        let result =
+            simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).unwrap();
+        assert_eq!(measure(&result.tracks, &result.vias).bends, 4);
+        assert!(result.tracks.contains(&tracks[2]));
+        assert!(!result.tracks.contains(&tracks[6]));
     }
 
     #[test]

@@ -90,7 +90,13 @@
 - **AR-RT-15** With `optimize`, the router looks for the same connections with fewer vias, corners or tracks,
   or less length. A route is offered only when none of these gets worse. Only nets of the pass other
   that are complete, have no pairs and are not in `protected_nets` are changed, and only when every net of the
-  job was routed and nothing moved.
+  job was routed and nothing moved. Nets with [length rules](LENGTHS.md) keep their routes.
+- **AR-RT-24** For track shortcuts, the router tries to remove the most bends first, counting the turns
+  where the shortcut joins the rest of the route. Ties favour more length saved, then more tracks removed.
+  It tries a whole run of one width on one layer and spans of up to eight tracks within it. Vias, branches
+  and tracks touching existing connections bound the run. Besides straight lines and single corners,
+  it tries sliding the middle leg of a two-bend path across the track grid and reducing the height of a
+  detour. Only shortcuts that keep the connections, angles and clearances of the route are offered.
 - **AR-RT-16** The result is in `Reply::quality_routes`, beside the first version.
 
 ## Limits
@@ -109,7 +115,7 @@ before its next window, in the second round too, and a pair before the next plac
 | Searches for the pairs of a net | 8 for each pair and each way to the rail, and 96 more for all; 30,000 grid points each | the second round goes on |
 | Laying all nets at once, each time | 600 million search states, windows of 6 million grid points | the best result so far counts |
 | Grids of the board for that, one for each combination of track and via sizes | 80 million grid points in all | nets of the other sizes only get the space right around them, up to 40 million grid points for the windows of all nets; those without room are routed one by one |
-| Clean-up | 64 ideas for a net, 20,000 for the job; `optimization_budget_ms`, when it is set | the rest keeps its first version |
+| Clean-up | 64 candidate checks and 8 changes per net, 20,000 checks for the job, `optimization_budget_ms` when set | the rest keeps its first version |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
 | Straight part of a differential pair to the side | 64 grid steps | it is looked for with turns |

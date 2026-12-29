@@ -189,6 +189,17 @@ impl Request {
         self.track_grid_nm.unwrap_or([self.grid_nm; 2])
     }
 
+    /// A diagonal advances both coordinates by the least common multiple
+    /// of the two pitches. Both divide the search pitch.
+    pub(crate) fn diagonal_pitch(&self) -> i64 {
+        let [x, y] = self.track_pitch();
+        let (mut a, mut b) = (x, y);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        x / a * y
+    }
+
     pub(crate) fn on_via_grid(&self, point: Point) -> bool {
         let pitch = self.via_grid_nm.unwrap_or([self.grid_nm; 2]);
         (0..2).all(|i| (point[i] - self.grid_origin_nm[i]).rem_euclid(pitch[i]) == 0)

@@ -40,7 +40,7 @@ gives the same to other languages, as JSON.
 | Impedance | A width, and a gap for pairs, on each layer beside a ground plane, when you give them |
 | Capacitors | Supply pin to capacitor first, then one via for both |
 | No room | Takes up tracks that it laid itself, and can shift tracks and vias that the job allows to move |
-| Clean-up | Fewer vias, corners and tracks where the connection stays the same |
+| Clean-up | Straighten zigzags, slide diagonals through gaps and shorten detours while keeping the same connections |
 | GPU | Optional search with DirectX 12, Vulkan or Metal |
 
 It does not do buried or blind vias, or rounded corners. It does not replace the design rule check of the design tool: run that on the
@@ -113,6 +113,12 @@ assert_eq!(board.tracks.len(), 1);
 `BoardOptions` also has sizes for net classes and nets, the grid, the layers, the nets to route and what to do
 with differential pairs. `outline` chooses one board of a panel, and `zone_pours` has the clearance and the bridges of
 single pours. All of it can be read from JSON. `Plan::skipped` names the nets that were left out.
+
+`BoardOptions::optimize` is on by default. After a complete job with no moves, the router looks for
+shortcuts on ordinary signals. It counts bends at both ends of each shortcut and checks the new copper
+against the board and the other routes. `Plan::apply` uses the simpler tracks automatically.
+For a plain `Request`, set `optimize = true` and call `reply.apply_quality_routes()` to use the alternatives.
+`reply.metrics.optimization` gives the bend counts and lengths before and after.
 
 Choose the nets of each call to route in the order you want, and make pours between two calls:
 

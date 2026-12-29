@@ -104,11 +104,7 @@ pub(crate) fn pad_access_segment(request: &Request, contact: Point, vertex: Poin
     } else if dx == 0 {
         py
     } else {
-        let (mut a, mut b) = (px, py);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        px / a * py
+        i128::from(request.diagonal_pitch())
     };
     dx.max(dy) < first_step && dx * dx + dy * dy <= px * px + py * py
 }
