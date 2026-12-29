@@ -567,6 +567,8 @@ fn a_rule_that_nothing_can_meet_leaves_its_nets_open() {
     let bad = [
         limit(Some(40.0), None, Some(20.0)),
         limit(None, Some(40.0), Some(20.0)),
+        limit(Some(-1.0), None, None),
+        limit(None, Some(-1.0), None),
         limit(None, None, Some(-1.0)),
         limit(Some(5000.0), None, None),
         skew,
@@ -589,6 +591,13 @@ fn a_rule_that_nothing_can_meet_leaves_its_nets_open() {
     let mut board = two();
     board.length_rules = vec![limit(None, None, Some(5000.0))];
     assert_routed(&board, &BoardOptions::default(), "a limit of 5 m");
+    // The extra margin for measuring a track cannot take its lower bound beyond the request limit.
+    board.length_rules = vec![limit(Some(4000.0), None, None)];
+    let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+    assert_eq!(
+        plan.request.length_matches[0].min_length_nm,
+        Some(mm(4000.0))
+    );
 }
 
 /// AR-BRD-12

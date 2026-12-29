@@ -1010,9 +1010,16 @@ impl<'a> Planner<'a> {
         self.zones();
         self.drawings();
         self.nets()?;
-        self.pairs();
+        let rules = if self.options.ignore_length_rules
+            && !matches!(self.options.pairs, Pairs::Coupled { .. })
+        {
+            Vec::new()
+        } else {
+            lengths::applied(self.board)
+        };
+        self.pairs(&rules);
         self.impedances();
-        self.length_rules();
+        self.length_rules(&rules);
         self.pours();
         self.capacitors();
         self.movable();
@@ -1066,7 +1073,7 @@ impl<'a> Planner<'a> {
             }
         }
         let chosen: BTreeSet<NetId> = match self.options.connection {
-            Some(pads) => self.connected_net(pads)?.into_iter().collect(),
+            Some(pads) => [self.connected_net(pads)?].into(),
             None => self.options.chosen(self.board).into_iter().collect(),
         };
         let beside_ground = if self.options.fast_beside_ground {
@@ -1213,15 +1220,12 @@ impl<'a> Planner<'a> {
     }
 
     /// The net that two pads share.
-    fn connected_net(&self, pads: [usize; 2]) -> Result<Option<NetId>, Error> {
-        let [from, to] = pads.map(|pad| self.board.pads.get(pad).and_then(|pad| pad.net));
-        if from.is_none() || from != to || pads[0] == pads[1] {
-            return Err(BoardError::Connection { pads }.into());
-        }
+    fn connected_net(&self, pads: [usize; 2]) -> Result<NetId, Error> {
+        let net = connect::shared_net(self.board, pads).ok_or(BoardError::Connection { pads })?;
         if let Some(pad) = pads.into_iter().find(|&pad| self.is_elsewhere(pad)) {
             return Err(BoardError::OtherBoard { pad }.into());
         }
-        Ok(from)
+        Ok(net)
     }
 
     /// Whether an island has a pad that is to be connected.
@@ -1275,7 +1279,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn pairs(&mut self) {
+    fn pairs(&mut self, rules: &[lengths::Applied<'_>]) {
         if self.options.pairs == Pairs::Single {
             return;
         }
@@ -1307,7 +1311,7 @@ impl<'a> Planner<'a> {
                     if copper {
                         OpenReason::PairPartlyRouted
                     } else {
-                        let result = self.couple(&pair, [positive, negative]);
+                        let result = self.couple(&pair, [positive, negative], rules);
                         if let Err(reason) = result {
                             for member in members {
                                 self.skip(member, &reason);
@@ -1340,7 +1344,12 @@ impl<'a> Planner<'a> {
     }
 
     /// Makes a pair of two nets, or says why the rules of the board do not allow it.
-    fn couple(&mut self, pair: &DiffPair, nets: [usize; 2]) -> Result<(), OpenReason> {
+    fn couple(
+        &mut self,
+        pair: &DiffPair,
+        nets: [usize; 2],
+        rules: &[lengths::Applied<'_>],
+    ) -> Result<(), OpenReason> {
         let members = [pair.positive, pair.negative];
         let sizes = members.map(|member| self.rules(member).pair);
         let gaps = nets.map(|net| {
@@ -1392,29 +1401,31 @@ impl<'a> Planner<'a> {
             layer_gaps_nm,
             ..DifferentialPair::default()
         };
-        let applied = lengths::applied(self.board);
-        for (rule, governed) in &applied {
+        for (rule, governed) in rules {
             let covered = members
                 .iter()
                 .filter(|member| governed.contains(member))
                 .count();
-            let is_length = rule.kind == LengthRuleKind::Length;
+            let is_length = matches!(rule.kind, LengthRuleKind::Length | LengthRuleKind::Delay);
             // A rule within pairs has no say over how long they are.
             if covered == 0 || is_length && rule.within_pairs || !is_length && covered < 2 {
                 continue;
             }
-            let limits =
-                lengths::Limits::of(rule).map_err(|problem| lengths::not_kept(rule, problem))?;
+            let problem = |problem| lengths::not_kept(rule, problem);
+            let limits = lengths::Limits::of(rule).map_err(problem)?;
             match rule.kind {
                 LengthRuleKind::Length => {
                     request.min_length_nm = request.min_length_nm.max(limits.min);
                     request.max_length_nm = least(request.max_length_nm, limits.max);
                 }
                 LengthRuleKind::Skew | LengthRuleKind::Matched => {
-                    request.max_skew_nm =
-                        least(request.max_skew_nm, limits.max.or(limits.tolerance));
+                    let skew = limits
+                        .max
+                        .or(limits.tolerance)
+                        .ok_or_else(|| problem(LengthRuleProblem::NoTolerance))?;
+                    request.max_skew_nm = least(request.max_skew_nm, Some(skew));
                 }
-                LengthRuleKind::Delay => {}
+                LengthRuleKind::Delay => return Err(problem(LengthRuleProblem::Delay)),
             }
         }
         if let (Some(min), Some(max)) = (request.min_length_nm, request.max_length_nm)

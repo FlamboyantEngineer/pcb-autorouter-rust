@@ -581,6 +581,7 @@ fn nets_that_cannot_be_one_path_stay_open_with_their_group() {
     assert_eq!(plan.request.length_matches, []);
 }
 
+/// AR-BRD-19, AR-BRD-31
 #[test]
 fn only_two_pads_are_connected() {
     let mut board = blank(&["A", "B"]);
@@ -624,6 +625,12 @@ fn only_two_pads_are_connected() {
             Err(Error::Board(BoardError::Connection { .. }))
         ));
     }
+    board.pads[0].net = Some(usize::MAX);
+    board.pads[1].net = Some(usize::MAX);
+    assert!(matches!(
+        Plan::new(&board, &options([0, 1])),
+        Err(Error::Board(BoardError::Connection { .. }))
+    ));
 }
 
 #[test]

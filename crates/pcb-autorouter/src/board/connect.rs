@@ -75,6 +75,12 @@ fn pads(board: &Board, name: &str) -> Result<Vec<usize>, NoConnection> {
     Ok(pads)
 }
 
+/// Two distinct pads must share a net that is still on the board.
+pub(super) fn shared_net(board: &Board, [a, b]: [usize; 2]) -> Option<NetId> {
+    let net = board.pads.get(a)?.net?;
+    (a != b && net < board.nets.len() && board.pads.get(b)?.net == Some(net)).then_some(net)
+}
+
 impl BoardOptions {
     /// Routes only between two pads, by names such as `U1.3`: sets [`connection`](Self::connection) and
     /// [`nets`](Self::nets), and gives the net. Of several pads with one name the two nearest on one net count.
@@ -84,20 +90,29 @@ impl BoardOptions {
     /// When there are no such two pads. The options stay as they are then.
     pub fn connect(&mut self, board: &Board, from: &str, to: &str) -> Result<NetId, NoConnection> {
         let (starts, ends) = (pads(board, from)?, pads(board, to)?);
+        self.connect_pads(board, &starts, &ends)
+            .ok_or_else(|| NoConnection::NotOneNet {
+                from: from.into(),
+                to: to.into(),
+            })
+    }
+
+    /// Like [`connect`](Self::connect), with candidate pad indices for each end. Chooses the nearest
+    /// distinct pads on one board net. Ignores invalid indices. With no such pair, returns `None`
+    /// and leaves the options unchanged.
+    pub fn connect_pads(
+        &mut self,
+        board: &Board,
+        starts: &[usize],
+        ends: &[usize],
+    ) -> Option<NetId> {
         let pad = |index: usize| &board.pads[index];
         let pairs = starts.iter().flat_map(|a| ends.iter().map(|b| [*a, *b]));
-        let joined = pairs.filter_map(|[a, b]| {
-            let net = pad(a).net.filter(|net| pad(b).net == Some(*net))?;
-            (a != b).then_some(([a, b], net))
-        });
+        let joined = pairs.filter_map(|pair| Some((pair, shared_net(board, pair)?)));
         let length = |[a, b]: [usize; 2]| pad(a).position.distance(pad(b).position);
-        let nearest = joined.min_by(|(a, _), (b, _)| length(*a).total_cmp(&length(*b)));
-        let (pads, net) = nearest.ok_or_else(|| NoConnection::NotOneNet {
-            from: from.into(),
-            to: to.into(),
-        })?;
+        let (pads, net) = joined.min_by(|(a, _), (b, _)| length(*a).total_cmp(&length(*b)))?;
         self.connection = Some(pads);
         self.nets = NetSelect::Nets(vec![net]);
-        Ok(net)
+        Some(net)
     }
 }
