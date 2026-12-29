@@ -193,7 +193,13 @@ fn a_connection_can_be_given_by_the_names_of_two_pads() {
     assert_eq!(options.connect(&board, "U1.7", "J1.1"), Ok(0));
     assert_eq!(options.connection, Some([0, 8]));
     assert_eq!(options.nets, NetSelect::Nets(vec![0]));
-    let set = options.clone();
+    let set = options;
+    let mut options = BoardOptions::default();
+    assert_eq!(
+        options.connect_pads(&board, &[99, 0], &[0, 1, 99, 8]),
+        Some(0)
+    );
+    assert_eq!(options, set);
     for (from, to, words) in [
         ("U1", "J1.1", "a part and a number"),
         ("U9.1", "J1.1", "no part U9"),
@@ -205,4 +211,14 @@ fn a_connection_can_be_given_by_the_names_of_two_pads() {
         assert!(error.to_string().contains(words), "{error}");
         assert_eq!(options, set);
     }
+
+    // Even two matching numbers are not a net when the net has disappeared.
+    board.pads[0].net = Some(usize::MAX);
+    board.pads[8].net = Some(usize::MAX);
+    assert_eq!(options.connect_pads(&board, &[0], &[8, 99]), None);
+    assert!(matches!(
+        options.connect(&board, "U1.7", "J1.1"),
+        Err(NoConnection::NotOneNet { .. })
+    ));
+    assert_eq!(options, set);
 }

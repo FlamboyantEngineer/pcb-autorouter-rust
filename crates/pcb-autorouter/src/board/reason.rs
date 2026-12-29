@@ -349,7 +349,7 @@ pub enum BoardError {
         /// Their indices.
         pads: [usize; 2],
     },
-    /// A pad of the connection is no longer on the board.
+    /// A pad of the connection is gone or no longer on the chosen net.
     ConnectionGone,
     /// The layer of a pour is none of the board, or a negative plane.
     PourLayer {
@@ -400,7 +400,9 @@ impl fmt::Display for BoardError {
             Self::Connection { pads: [a, b] } => {
                 write!(f, "pads {a} and {b} are not two pads of one net")
             }
-            Self::ConnectionGone => f.write_str("a pad of the connection is gone"),
+            Self::ConnectionGone => {
+                f.write_str("a pad of the connection is gone or has changed nets")
+            }
             Self::PourLayer { layer } => write!(f, "{} cannot have a pour", layer.key()),
             Self::PourNet => f.write_str("a pour needs a net of the board"),
             Self::PourArea { net, layer } => {

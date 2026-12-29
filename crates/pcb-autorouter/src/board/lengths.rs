@@ -27,9 +27,12 @@ pub struct Impedance {
 /// The longest that a request can ask for, in nanometres.
 const MAX_LENGTH: i64 = 4_000_000_000;
 
-/// The rules that count, each with the nets that it is for: of the rules of one kind only one applies to a net. That
+/// A rule with the nets it governs.
+pub(super) type Applied<'a> = (&'a LengthRule, BTreeSet<NetId>);
+
+/// The rules that count: of the rules of one kind only one applies to a net. That
 /// is the one with the lowest priority number, and among those without a number the last one.
-pub(super) fn applied(board: &Board) -> Vec<(&LengthRule, BTreeSet<NetId>)> {
+pub(super) fn applied(board: &Board) -> Vec<Applied<'_>> {
     let rules: Vec<&LengthRule> = board
         .length_rules
         .iter()
@@ -41,7 +44,7 @@ pub(super) fn applied(board: &Board) -> Vec<(&LengthRule, BTreeSet<NetId>)> {
     };
     let mut best: BTreeMap<(NetId, u8), usize> = BTreeMap::new();
     for (index, rule) in rules.iter().enumerate() {
-        for &net in &rule.nets {
+        for &net in rule.nets.iter().filter(|&&net| net < board.nets.len()) {
             let best = best.entry((net, rule.kind as u8)).or_insert(index);
             if order(index) < order(*best) {
                 *best = index;
@@ -72,12 +75,16 @@ pub(super) struct Limits {
 
 impl Limits {
     pub fn of(rule: &LengthRule) -> Result<Self, LengthRuleProblem> {
-        let positive = |length: Option<i64>| length.filter(|&length| length > 0);
-        let (min, target) = (positive(rule.min), positive(rule.target));
+        if rule.min_delay_ps.is_some() || rule.max_delay_ps.is_some() {
+            return Err(LengthRuleProblem::Delay);
+        }
         let most = [rule.max, rule.tolerance];
-        if most.into_iter().flatten().any(|limit| limit < 0) {
+        let limits = [rule.min, rule.target].into_iter().chain(most);
+        if limits.flatten().any(|limit| limit < 0) {
             return Err(LengthRuleProblem::NegativeLimit);
         }
+        let positive = |length: Option<i64>| length.filter(|&length| length > 0);
+        let (min, target) = (positive(rule.min), positive(rule.target));
         let least = min.max(target).unwrap_or(0);
         if rule.max.is_some_and(|max| least > max) {
             return Err(LengthRuleProblem::Contradiction);
@@ -89,7 +96,7 @@ impl Limits {
         // Design tools measure the way inside a pad in other ways, so nothing is laid right at a limit.
         let room = max.map_or(i64::MAX, |max| (max - least) / 4).min(ROOM);
         let max = max.map(|max| max - room);
-        let min = min.map(|min| min + room);
+        let min = min.map(|min| (min + room).min(MAX_LENGTH));
         let tolerance = tolerance.map(|tolerance| tolerance - ROOM.min(tolerance / 4));
         Ok(Self {
             min,
@@ -169,7 +176,7 @@ impl Planner<'_> {
         }
     }
 
-    pub(super) fn length_rules(&mut self) {
+    pub(super) fn length_rules(&mut self, rules: &[Applied<'_>]) {
         if self.options.ignore_length_rules {
             return;
         }
@@ -182,7 +189,7 @@ impl Planner<'_> {
         let board = self.board;
         let mut routed = None;
         let mut unjoined = None;
-        for (rule, nets) in applied(board) {
+        for (rule, nets) in rules {
             let open: Vec<(NetId, usize)> = nets
                 .iter()
                 .filter_map(|&id| {

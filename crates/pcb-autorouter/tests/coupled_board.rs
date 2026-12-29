@@ -9,7 +9,8 @@ use ecad_model::geometry::{Contour, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::rules::PairRule;
 use pcb_autorouter::board::{
-    BoardOptions, Impedance, NetRule, NetSelect, Pairs, Plan, Pour, add_pours,
+    BoardOptions, Impedance, LengthRuleProblem, NetRule, NetSelect, OpenReason, Pairs, Plan, Pour,
+    add_pours,
 };
 use pcb_autorouter::{Reply, route};
 
@@ -102,6 +103,50 @@ fn pairs_take_the_width_and_gap_of_their_class() {
     let plan = Plan::new(&board, &bare).unwrap();
     assert_eq!(plan.request.nets, []);
     assert_eq!(plan.skipped.len(), 2 * LANES);
+}
+
+/// AR-BRD-11, AR-BRD-12
+#[test]
+fn a_pair_with_a_delay_rule_or_missing_skew_limit_stays_open() {
+    let mut board = board(Layer::TOP_COPPER);
+    for (kind, nets, delay, why) in [
+        (
+            LengthRuleKind::Delay,
+            vec![0],
+            Some(50.0),
+            LengthRuleProblem::Delay,
+        ),
+        (
+            LengthRuleKind::Skew,
+            vec![0, 1],
+            Some(10.0),
+            LengthRuleProblem::Delay,
+        ),
+        (
+            LengthRuleKind::Skew,
+            vec![0, 1],
+            None,
+            LengthRuleProblem::NoTolerance,
+        ),
+    ] {
+        board.length_rules = vec![LengthRule {
+            kind,
+            nets,
+            max_delay_ps: delay,
+            enabled: true,
+            within_pairs: kind == LengthRuleKind::Skew,
+            ..LengthRule::default()
+        }];
+        let plan = Plan::new(&board, &options()).unwrap();
+        assert_eq!(plan.request.differential_pairs.len(), 1);
+        assert_eq!(plan.request.differential_pairs[0].positive_net, "LANE1_P");
+        assert_eq!(plan.skipped.len(), 2);
+        for skipped in plan.skipped {
+            assert!(
+                matches!(skipped.reason, OpenReason::LengthRule { problem, .. } if problem == why)
+            );
+        }
+    }
 }
 
 /// AR-BRD-12, AR-LEN-6

@@ -65,11 +65,13 @@ The module `board` (feature `board`, on by default) makes a request from a board
   are open have to be in the same call. A net with a rule stays open when it joins more than two pads
   or has copper already, and so does the rest of its group. It is laid on one layer that both pads reach, and
   changes layer only when that has no way. A group can have several pairs and single nets: all of them get longer. When the
-  group misses its limits, they stay open too. A rule with `within_pairs` compares the two nets of each pair and nothing else. So does a net whose
-  rule limits the delay, contradicts itself or has a limit below 0. Of several rules of one kind only one applies to a
+  group misses its limits, they stay open too. A rule with `within_pairs` compares the two nets of each pair and nothing else.
+  A net stays open if its rule limits the delay, contradicts itself, has a negative minimum, target, maximum or tolerance,
+  or asks for matching without a tolerance or maximum. These checks also apply to coupled pairs, including skew in units of time.
+  Of several rules of one kind only one applies to a
   net: the one with the lowest priority number, and among those without a number the last one.
   `ignore_length_rules` turns this off, except for pairs. A rule that the reader could not match with nets is not seen.
-  Lengths stay up to 0.1 mm, or a quarter of the range, inside the limits, since design tools measure the way inside a pad in
+  Lengths stay up to 0.1 mm, or a quarter of the range, inside the limits, up to the request maximum of 4 m, since design tools measure the way inside a pad in
   other ways.
 - **AR-BRD-17** A net in `impedance` has the given width on each of the given layers and uses no other, in the fast pass. A
   pair has the given gap there too. A net of two pads is one track without a branch. Each layer has to be beside
@@ -101,9 +103,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
   the board has such a plane. A ground plane is a plane layer where all pours have the same ground net. With several,
   the one counts beside which the most islands of the net can be reached.
 
-- **AR-BRD-19** With `connection`, a call routes between two pads of one net and leaves the rest of the net as it is. `nets`
+- **AR-BRD-19** With `connection`, a call routes between two distinct pads of one board net and leaves the rest of the net as it is. `nets`
   does not count then. `BoardOptions::connect` finds the two pads by names such as `U1.3`: of several with one name the
-  nearest two on one net. Pads that are connected already give an empty job.
+  nearest two on one net. `connect_pads` takes candidate pad indices for each end, ignoring missing pads and nets.
+  Both leave the options unchanged when no pair qualifies. Pads that are connected already give an empty job.
 - **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#making-room), in a
   region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
   the pads to connect are taken.
@@ -152,12 +155,14 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
 - **AR-BRD-26** `Autoroute::again` routes only the nets named by the conflicts, on the board as it is by then with
   everything that fits. Of a net that was not chosen, such as the one of a pour that was cut, it only joins pads again
   that the copper of the chosen nets parted. When the router fails it gives no changes for the nets, and `errors` has the reason.
+  A new call of `route` clears the errors of previous runs.
 - **AR-BRD-28** `Autoroute::bonded` has the pairs and the nets of matched lengths, for `ecad_edit::Options::bonded`, so that all nets
   of one are laid or none.
 - **AR-BRD-51** `Autoroute::progress` gets what `route_board` reports, and `cancel` can finish the work. `time_limit_ms` counts
   for each call of `route` and of `again`.
 - **AR-BRD-29** `again` finds the pads, nets, parts, pours and the outline that the options name by index by their name or place, since the lists of
-  the board can have another order by then. When a pad of `connection` is gone, that is an error.
+  the board can have another order by then. A part that had a source ID is found by that ID, including for its pads.
+  Without an ID the designator and place decide. When a pad of `connection` is gone or no longer belongs to the chosen net, that is an error.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
   in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed
   meanwhile is not. After `ecad_edit::preview` it says the same of what a run would do.
