@@ -8,6 +8,8 @@ mod edit;
 mod islands;
 mod lengths;
 mod movable;
+#[cfg(feature = "edit")]
+mod optimize;
 mod packages;
 mod pours;
 mod reason;
@@ -43,6 +45,8 @@ pub use connect::NoConnection;
 use islands::{Claim, Piece, stronger};
 pub use lengths::Impedance;
 pub use movable::Movable;
+#[cfg(feature = "edit")]
+pub use optimize::{TrackOptimization, optimize_tracks};
 pub use packages::PackageKind;
 use pours::ZoneRules;
 pub use pours::{
