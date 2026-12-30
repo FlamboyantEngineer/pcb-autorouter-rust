@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_edit::{Change, Conflict, Options, Snapshot, copper};
 use ecad_model::Point;
-use ecad_model::board::{Board, Component, NetId};
+use ecad_model::board::{Board, Component, ComponentId, NetId};
 use ecad_model::geometry::Contour;
 use ecad_model::layer::Layer;
 
@@ -79,36 +79,36 @@ struct PadName {
     /// Footprint coordinates for a pad on a part, board coordinates otherwise.
     at: Point,
     require_place: bool,
+    /// Only the source ID can distinguish coincident lands with the same number.
+    id: Option<String>,
 }
 
 impl PadName {
-    fn of(on: &Snapshot, pad: usize) -> Option<Self> {
+    fn of(
+        on: &Snapshot,
+        pad: usize,
+        counts: &BTreeMap<(ComponentId, &str), usize>,
+    ) -> Option<Self> {
         let pad = on.board.pads.get(pad)?;
-        let (part, at) = match pad.component {
+        let (part, at, require_place) = match pad.component {
             Some(i) => (
                 Some(PartName::of(on, i)?),
                 on.board.components.get(i)?.board_to_local(pad.position),
+                counts.get(&(i, pad.number.as_str())) != Some(&1),
             ),
-            None => (None, pad.position),
+            None => (None, pad.position, true),
         };
         Some(Self {
             part,
             number: pad.number.clone(),
             at,
-            require_place: pad.component.is_none(),
+            require_place,
+            id: pad
+                .id
+                .as_ref()
+                .filter(|id| require_place && !id.is_empty())
+                .cloned(),
         })
-    }
-
-    fn endpoint(on: &Snapshot, index: usize) -> Option<Self> {
-        let mut name = Self::of(on, index)?;
-        let pads = &on.board.pads;
-        // Check the original board: after one land disappears its sibling may look unique.
-        if let Some(part) = pads[index].component {
-            name.require_place = pads.iter().enumerate().any(|(i, other)| {
-                i != index && other.component == Some(part) && other.number == name.number
-            });
-        }
-        Some(name)
     }
 
     fn find(&self, on: &Snapshot) -> Option<usize> {
@@ -124,13 +124,42 @@ impl PadName {
         };
         let same = (0..board.pads.len()).filter(|&i| {
             let pad = &board.pads[i];
-            pad.number == self.number && pad.component == component
+            pad.number == self.number
+                && pad.component == component
+                && (self.id.is_none() || pad.id == self.id)
         });
         let far = |i: usize| board.pads[i].position.distance(at);
         let nearest = same.min_by(|&a, &b| far(a).total_cmp(&far(b)));
         // Allow less than 1 µm of rounding when the source transforms coordinates.
         nearest.filter(|&i| !self.require_place || far(i) < 1_000.0)
     }
+}
+
+/// Count only pad numbers the job refers to. On a retry a surviving land may look unique.
+fn pad_counts<'a>(
+    board: &'a Board,
+    options: &BoardOptions,
+) -> BTreeMap<(ComponentId, &'a str), usize> {
+    let selected = options
+        .connection
+        .iter()
+        .flatten()
+        .chain(&options.vias_in_pads)
+        .chain(options.capacitors.iter().flatten());
+    let mut counts: BTreeMap<_, _> = selected
+        .filter_map(|&i| board.pads.get(i))
+        .filter_map(|pad| Some(((pad.component?, pad.number.as_str()), 0)))
+        .collect();
+    if !counts.is_empty() {
+        for pad in &board.pads {
+            if let Some(part) = pad.component
+                && let Some(n) = counts.get_mut(&(part, pad.number.as_str()))
+            {
+                *n += 1;
+            }
+        }
+    }
+    counts
 }
 
 /// A source ID stays with the part even when two parts exchange places or designators.
@@ -220,7 +249,8 @@ struct Named {
 impl Named {
     fn new(options: &BoardOptions, on: &Snapshot) -> Self {
         let board = &on.board;
-        let pad = |&i: &usize| PadName::of(on, i);
+        let counts = pad_counts(board, options);
+        let pad = |&i: &usize| PadName::of(on, i, &counts);
         let capacitors = options.capacitors.iter();
         let passes = options.passes.iter();
         let nets = match options.connection {
@@ -233,9 +263,7 @@ impl Named {
             outline: (options.outline)
                 .and_then(|outline| board.outlines.get(outline))
                 .map(|outline| outline.bbox().center()),
-            connection: options
-                .connection
-                .map(|ends| ends.map(|i| PadName::endpoint(on, i))),
+            connection: options.connection.map(|ends| ends.each_ref().map(pad)),
             vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([pad(a)?, pad(b)?]))
@@ -329,7 +357,7 @@ impl Autoroute {
         let options = self.options.clone();
         self.named = Some(Named::new(&options, board));
         let mut routed = board.board.clone();
-        self.bonded = self.with(&mut routed, &options)?;
+        self.bonded = self.with(&mut routed, options)?;
         self.laid = new_copper(board, &routed);
         self.routed = Some(routed);
         Ok(self.laid.clone())
@@ -418,7 +446,7 @@ impl Autoroute {
                 nets: NetSelect::Nets(again.iter().copied().collect()),
                 ..options.clone()
             };
-            match self.with(&mut board, &options) {
+            match self.with(&mut board, options) {
                 Ok(_) => {
                     let new = &board.tracks[now.board.tracks.len()..];
                     let vias = &board.vias[now.board.vias.len()..];
@@ -462,13 +490,10 @@ impl Autoroute {
     fn with(
         &mut self,
         board: &mut Board,
-        options: &BoardOptions,
+        mut options: BoardOptions,
     ) -> Result<Vec<Vec<String>>, Error> {
         // The changes only add copper, so nothing on the board may move for it.
-        let options = BoardOptions {
-            movable: None,
-            ..options.clone()
-        };
+        options.movable = None;
         let mut fill = |board: &mut Board| fill_pours(board, &options);
         let routed = route_board_with(
             board,
@@ -788,9 +813,7 @@ mod tests {
         assert_eq!(router.errors.len(), 1);
     }
 
-    /// AR-BRD-29
-    #[test]
-    fn a_retry_follows_the_same_land_of_a_rotated_split_pad() {
+    fn split_pad() -> Snapshot {
         let mut on = board();
         on.board.components.push(Component {
             designator: "J1".into(),
@@ -804,6 +827,41 @@ mod tests {
             pad.number = "1".into();
             pad.net = Some(0);
         }
+        on
+    }
+
+    /// AR-BRD-29
+    #[test]
+    fn a_retry_keeps_via_permissions_and_capacitor_pairs_on_their_own_lands() {
+        for coincident in [false, true] {
+            let mut on = split_pad();
+            if coincident {
+                on.board.pads[2].position = on.board.pads[0].position;
+                on.board.pads[0].id = Some("top".into());
+                on.board.pads[2].id = Some("bottom".into());
+            }
+            let options = BoardOptions {
+                vias_in_pads: vec![0, 1],
+                capacitors: vec![[0, 1], [1, 2]],
+                ..BoardOptions::from(&on.rules)
+            };
+            let named = Named::new(&options, &on);
+            on.board.pads.swap(0, 2);
+            let found = named.on(&on, &options).unwrap();
+            assert_eq!(found.vias_in_pads, [2, 1]);
+            assert_eq!(found.capacitors, [[2, 1], [1, 0]]);
+
+            on.board.pads.remove(2);
+            let found = named.on(&on, &options).unwrap();
+            assert_eq!(found.vias_in_pads, [1]);
+            assert_eq!(found.capacitors, [[1, 0]]);
+        }
+    }
+
+    /// AR-BRD-29
+    #[test]
+    fn a_retry_follows_the_same_land_of_a_rotated_split_pad() {
+        let mut on = split_pad();
         let options = BoardOptions {
             connection: Some([0, 1]),
             ..BoardOptions::from(&on.rules)
@@ -834,9 +892,17 @@ mod tests {
         ));
 
         // A number that was unique from the start still identifies a repositioned pad.
+        let options = BoardOptions {
+            vias_in_pads: vec![0],
+            capacitors: vec![[0, 1]],
+            ..options
+        };
         let named = Named::new(&options, &on);
         on.board.pads[0].position = Point::from_mm(7.0, 7.0);
-        assert_eq!(named.on(&on, &options).unwrap().connection, Some([0, 1]));
+        let found = named.on(&on, &options).unwrap();
+        assert_eq!(found.connection, Some([0, 1]));
+        assert_eq!(found.vias_in_pads, [0]);
+        assert_eq!(found.capacitors, [[0, 1]]);
     }
 
     /// AR-BRD-29

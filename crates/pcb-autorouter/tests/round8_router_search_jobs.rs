@@ -4,24 +4,17 @@ mod round8_router_search_support;
 
 use std::time::{Duration, Instant};
 
-use pcb_autorouter::{CancelToken, DifferentialPair, Error, Pass, Progress, Router};
-use round8_router_search_support::{F, MM, board, net, obstacle, random, rect, routed, terminal};
+use pcb_autorouter::{CancelToken, Error, Pass, Progress, Router};
+use round8_router_search_support::{
+    F, MM, board, net, obstacle, pair, random, rect, routed, terminal,
+};
 
 #[test]
 fn ar_core_5_pairs_report_progress_and_can_be_cancelled() {
-    let mut request = board(40 * MM, 20 * MM, 2);
-    for (index, name) in ["P", "N", "A"].into_iter().enumerate() {
-        let y = 5 * MM + index as i64 * 400_000;
-        let ends = vec![terminal(5 * MM, y, F), terminal(35 * MM, y, F)];
-        request.nets.push(net(name, Pass::Fast, ends));
-    }
-    request.differential_pairs.push(DifferentialPair {
-        id: "PN".to_owned(),
-        positive_net: "P".to_owned(),
-        negative_net: "N".to_owned(),
-        gap_nm: 200_000,
-        ..DifferentialPair::default()
-    });
+    let mut request = pair();
+    let y = 5_800_000;
+    let ends = vec![terminal(5 * MM, y, F), terminal(35 * MM, y, F)];
+    request.nets.push(net("A", Pass::Fast, ends));
     let mut started = Vec::new();
     let mut router = Router::new();
     router

@@ -56,6 +56,23 @@ impl<'a> Copper<'a> {
         }
     }
 
+    fn bends(&self) -> usize {
+        self.ends
+            .iter()
+            .filter(|&((_, at), connected)| {
+                let [first, second] = connected.as_slice() else {
+                    return false;
+                };
+                if self.barrels.contains_key(at) {
+                    return false;
+                }
+                let first = &self.tracks[*first];
+                let second = &self.tracks[*second];
+                heading(other_end(first, *at), *at) != heading(*at, other_end(second, *at))
+            })
+            .count()
+    }
+
     fn neighboring_track(&self, layer: &str, at: Point, exclude: usize) -> Option<usize> {
         if self.barrels.contains_key(&at) {
             return None;
@@ -370,25 +387,10 @@ fn via_bypass(
 
 pub fn measure(tracks: &[Track], vias: &[Via]) -> QualityMetrics {
     let copper = Copper::new(tracks, vias);
-    let bends = copper
-        .ends
-        .iter()
-        .filter(|&((_, at), connected)| {
-            let [first, second] = connected.as_slice() else {
-                return false;
-            };
-            if copper.barrels.contains_key(at) {
-                return false;
-            }
-            let first = &tracks[*first];
-            let second = &tracks[*second];
-            heading(other_end(first, *at), *at) != heading(*at, other_end(second, *at))
-        })
-        .count();
     QualityMetrics {
         tracks: tracks.len(),
         vias: vias.len(),
-        bends,
+        bends: copper.bends(),
         length_nm: tracks.iter().map(track_length).sum(),
     }
 }
@@ -471,20 +473,19 @@ fn touches_other_native(
 
 fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit: &Edit) -> bool {
     let Native { request, net, .. } = *native;
-    let length_before: f64 = edit
-        .remove_tracks
-        .iter()
-        .map(|&index| track_length(&copper.tracks[index]))
-        .sum();
+    let removed_tracks = || {
+        edit.remove_tracks
+            .iter()
+            .map(|&index| &copper.tracks[index])
+    };
+    let length_before: f64 = removed_tracks().map(track_length).sum();
     let length_after: f64 = edit.tracks.iter().map(track_length).sum();
     // The price of the layers. Without prices all are 0.
     let layers = &request.costs.layers;
     let price = |track: &Track| {
         track_length(track) * layers.get(&track.layer).map_or(0.0, |&price| price.into())
     };
-    let price_before: f64 = (edit.remove_tracks.iter())
-        .map(|&index| price(&copper.tracks[index]))
-        .sum();
+    let price_before: f64 = removed_tracks().map(price).sum();
     if edit.tracks.iter().map(price).sum::<f64>() > price_before + LENGTH_TOLERANCE_NM {
         return false;
     }
@@ -494,11 +495,6 @@ fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit
     {
         return false;
     }
-    let removed_tracks: Vec<_> = edit
-        .remove_tracks
-        .iter()
-        .map(|&index| &copper.tracks[index])
-        .collect();
     if edit.tracks.iter().any(|track| native.touches_track(track)) {
         return false;
     }
@@ -562,31 +558,27 @@ fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit
         .iter()
         .enumerate()
         .filter_map(|(index, track)| (!edit.remove_tracks.contains(&index)).then_some(track));
-    for peer in peers {
-        let before: Vec<_> = removed_tracks
-            .iter()
-            .filter(|track| track.layer == peer.layer && contact(track, peer))
-            .collect();
-        let after: Vec<_> = edit
-            .tracks
-            .iter()
-            .filter(|track| track.layer == peer.layer && contact(track, peer))
-            .collect();
-        if before.is_empty() && after.is_empty() {
+    for peer in peers.clone() {
+        let touches = |track: &&Track| track.layer == peer.layer && contact(track, peer);
+        let mut before = removed_tracks().filter(touches);
+        let mut after = edit.tracks.iter().filter(touches);
+        let (original, replacement) = (before.next(), after.next());
+        if original.is_none() && replacement.is_none() {
             continue;
         }
+        if before.next().is_some() || after.next().is_some() {
+            return false;
+        }
         // A removed barrel now joins its unchanged lead directly at the same endpoint.
-        let old_via = edit
-            .remove_vias
-            .iter()
-            .map(|&index| copper.vias[index].at)
-            .find(|at| *at == peer.start || *at == peer.end);
-        let before_at = match before.as_slice() {
-            [] => old_via,
-            [track] => shared_endpoint(track, peer),
-            _ => return false,
+        let before_at = match original {
+            Some(track) => shared_endpoint(track, peer),
+            None => edit
+                .remove_vias
+                .iter()
+                .map(|&index| copper.vias[index].at)
+                .find(|at| *at == peer.start || *at == peer.end),
         };
-        if let [track] = after.as_slice()
+        if let Some(track) = replacement
             && let Some(at) = shared_endpoint(track, peer)
             && before_at == Some(at)
             && valid_join(at, track, peer)
@@ -595,51 +587,39 @@ fn legal(native: &Native<'_>, geometry: &Geometry<'_>, copper: &Copper<'_>, edit
         }
         return false;
     }
-    for (index, via) in copper.vias.iter().enumerate() {
-        if edit.remove_vias.contains(&index) {
-            continue;
-        }
-        let joints = |tracks: &[&Track]| {
-            tracks
-                .iter()
-                .filter(|track| disk_contact(track, via.at, via.diameter_nm))
-                .map(|track| (&track.layer, via.at == track.start || via.at == track.end))
-                .map(|(layer, deliberate)| {
-                    (
-                        request.layers.iter().position(|name| name == layer),
-                        deliberate,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let before = joints(&removed_tracks);
-        let after = joints(&edit.tracks.iter().collect::<Vec<_>>());
-        if before != after || before.iter().any(|(_, deliberate)| !deliberate) {
-            return false;
-        }
-    }
-    let edited_tracks: Vec<_> = copper
-        .tracks
-        .iter()
-        .enumerate()
-        .filter_map(|(index, track)| (!edit.remove_tracks.contains(&index)).then_some(track))
-        .chain(&edit.tracks)
-        .cloned()
-        .collect();
-    let edited_vias: Vec<_> = copper
+    let retained_vias = copper
         .vias
         .iter()
         .enumerate()
-        .filter_map(|(index, via)| (!edit.remove_vias.contains(&index)).then_some(via))
-        .cloned()
-        .collect();
-    let before = measure(copper.tracks, copper.vias);
-    let after = measure(&edited_tracks, &edited_vias);
-    after.bends <= before.bends
-        && (after.bends < before.bends
+        .filter_map(|(index, via)| (!edit.remove_vias.contains(&index)).then_some(via));
+    for via in retained_vias.clone() {
+        let joint = |track: &Track| {
+            disk_contact(track, via.at, via.diameter_nm).then(|| {
+                (
+                    request.layers.iter().position(|name| *name == track.layer),
+                    via.at == track.start || via.at == track.end,
+                )
+            })
+        };
+        let mut after = edit.tracks.iter().filter_map(joint);
+        for (layer, endpoint) in removed_tracks().filter_map(joint) {
+            if !endpoint || after.next() != Some((layer, true)) {
+                return false;
+            }
+        }
+        if after.next().is_some() {
+            return false;
+        }
+    }
+    let edited_tracks: Vec<_> = peers.chain(&edit.tracks).cloned().collect();
+    let edited_vias: Vec<_> = retained_vias.cloned().collect();
+    let before = copper.bends();
+    let after = Copper::new(&edited_tracks, &edited_vias).bends();
+    after <= before
+        && (after < before
             || shorter
-            || after.tracks < before.tracks
-            || after.vias < before.vias)
+            || edited_tracks.len() < copper.tracks.len()
+            || edited_vias.len() < copper.vias.len())
 }
 
 #[cfg(test)]
@@ -647,17 +627,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn simplify(
-        request: &Request,
-        net: &Net,
-        geometry: &Geometry<'_>,
-        tracks: &[Track],
-        vias: &[Via],
-    ) -> Option<QualityRoute> {
+    fn simplify(request: &Request, tracks: &[Track], vias: &[Via]) -> Option<QualityRoute> {
         super::simplify(
             request,
-            net,
-            geometry,
+            &request.nets[0],
+            &Geometry::new(request),
             tracks,
             vias,
             &Stop::default(),
@@ -721,8 +695,7 @@ mod tests {
     fn removes_a_double_bend_without_altering_pad_escapes() {
         let board = request();
         let tracks = jog();
-        let alternative =
-            simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).unwrap();
+        let alternative = simplify(&board, &tracks, &[]).unwrap();
         assert_eq!(
             alternative.tracks,
             vec![
@@ -788,8 +761,7 @@ mod tests {
             ..Obstacle::default()
         };
         board.obstacles.push(blocked(2_350_000));
-        let result =
-            simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).unwrap();
+        let result = simplify(&board, &tracks, &[]).unwrap();
         let after = measure(&result.tracks, &result.vias);
         assert_eq!(after.bends, 4);
         assert!(after.length_nm < measure(&tracks, &[]).length_nm);
@@ -801,7 +773,7 @@ mod tests {
         );
 
         board.obstacles[0] = blocked(2_850_000);
-        assert!(simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).is_none());
+        assert!(simplify(&board, &tracks, &[]).is_none());
     }
 
     #[test]
@@ -828,30 +800,27 @@ mod tests {
                 ..Obstacle::default()
             });
         }
-        let result =
-            simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).unwrap();
+        let result = simplify(&board, &tracks, &[]).unwrap();
         assert_eq!(measure(&result.tracks, &result.vias).bends, 4);
         assert!(result.tracks.contains(&tracks[2]));
         assert!(!result.tracks.contains(&tracks[6]));
     }
 
-    #[test]
-    fn removes_a_through_via_pair_only_when_the_direct_layer_clears() {
-        let mut board = request();
+    fn layer_change() -> (Vec<Track>, [Via; 2]) {
         let tracks = vec![
             segment("F.Cu", point(1, 2), point(3, 2)),
             segment("B.Cu", point(3, 2), point(6, 2)),
             segment("F.Cu", point(6, 2), point(8, 2)),
         ];
-        let vias = vec![via(point(3, 2)), via(point(6, 2))];
-        let alternative = simplify(
-            &board,
-            &board.nets[0],
-            &Geometry::new(&board),
-            &tracks,
-            &vias,
-        )
-        .unwrap();
+        let vias = [via(point(3, 2)), via(point(6, 2))];
+        (tracks, vias)
+    }
+
+    #[test]
+    fn removes_a_through_via_pair_only_when_the_direct_layer_clears() {
+        let mut board = request();
+        let (tracks, vias) = layer_change();
+        let alternative = simplify(&board, &tracks, &vias).unwrap();
         assert_eq!(
             alternative.tracks.last(),
             Some(&segment("F.Cu", point(3, 2), point(6, 2)))
@@ -864,16 +833,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(
-            simplify(
-                &board,
-                &board.nets[0],
-                &Geometry::new(&board),
-                &tracks,
-                &vias
-            )
-            .is_none()
-        );
+        assert!(simplify(&board, &tracks, &vias).is_none());
     }
 
     #[test]
@@ -881,7 +841,7 @@ mod tests {
         let mut board = request();
         let mut tracks = jog();
         tracks.push(segment("F.Cu", point(3, 3), point(3, 4)));
-        assert!(simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).is_none());
+        assert!(simplify(&board, &tracks, &[]).is_none());
         tracks = jog();
         board.obstacles.push(
             serde_json::from_value(json!({
@@ -890,7 +850,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).is_none());
+        assert!(simplify(&board, &tracks, &[]).is_none());
     }
 
     #[test]
@@ -898,26 +858,12 @@ mod tests {
         let mut board = request();
         let mut tracks = jog();
         tracks.push(segment("F.Cu", point(4, 3), point(4, 4)));
-        assert!(simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).is_none());
+        assert!(simplify(&board, &tracks, &[]).is_none());
 
         board.layers.insert(1, "In1.Cu".to_owned());
-        let tracks = vec![
-            segment("F.Cu", point(1, 2), point(3, 2)),
-            segment("B.Cu", point(3, 2), point(6, 2)),
-            segment("F.Cu", point(6, 2), point(8, 2)),
-            segment("In1.Cu", point(3, 1), point(3, 3)),
-        ];
-        let vias = vec![via(point(3, 2)), via(point(6, 2))];
-        assert!(
-            simplify(
-                &board,
-                &board.nets[0],
-                &Geometry::new(&board),
-                &tracks,
-                &vias
-            )
-            .is_none()
-        );
+        let (mut tracks, vias) = layer_change();
+        tracks.push(segment("In1.Cu", point(3, 1), point(3, 3)));
+        assert!(simplify(&board, &tracks, &vias).is_none());
     }
 
     #[test]
@@ -928,14 +874,7 @@ mod tests {
             .iter_mut()
             .for_each(|track| track.layer = "B.Cu".to_owned());
         let vias = vec![via(point(2, 2)), via(point(6, 2))];
-        let candidate = simplify(
-            &board,
-            &board.nets[0],
-            &Geometry::new(&board),
-            &tracks,
-            &vias,
-        )
-        .unwrap();
+        let candidate = simplify(&board, &tracks, &vias).unwrap();
         let before = measure(&tracks, &vias);
         let after = measure(&candidate.tracks, &candidate.vias);
         assert_eq!((after.tracks, after.vias, after.bends), (3, 0, 0));
@@ -1003,8 +942,7 @@ mod tests {
     #[test]
     fn trims_the_redundant_development_board_pad_tail() {
         let (board, tracks) = development_pad_tail();
-        let result =
-            simplify(&board, &board.nets[0], &Geometry::new(&board), &tracks, &[]).unwrap();
+        let result = simplify(&board, &tracks, &[]).unwrap();
         assert_eq!(result.tracks, tracks[..2]);
         let before = measure(&tracks, &[]);
         let after = measure(&result.tracks, &result.vias);
@@ -1014,19 +952,19 @@ mod tests {
 
     #[test]
     fn preserves_a_pad_tail_with_another_pad_or_midspan_branch() {
+        let prune = |board: &Request, tracks: &[Track]| {
+            pad_tail_prune(
+                &Native::new(board, &board.nets[0]),
+                &Copper::new(tracks, &[]),
+                &Stop::default(),
+            )
+        };
         let (mut board, mut tracks) = development_pad_tail();
         tracks.push(Track {
             width_nm: 300_000,
             ..segment("F.Cu", [22_200_000, 47_900_000], [22_500_000, 48_200_000])
         });
-        assert!(
-            pad_tail_prune(
-                &Native::new(&board, &board.nets[0]),
-                &Copper::new(&tracks, &[]),
-                &Stop::default()
-            )
-            .is_none()
-        );
+        assert!(prune(&board, &tracks).is_none());
         tracks.pop();
         let second_pad = [
             [22_550_000, 48_150_000],
@@ -1041,13 +979,6 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(
-            pad_tail_prune(
-                &Native::new(&board, &board.nets[0]),
-                &Copper::new(&tracks, &[]),
-                &Stop::default()
-            )
-            .is_none()
-        );
+        assert!(prune(&board, &tracks).is_none());
     }
 }
