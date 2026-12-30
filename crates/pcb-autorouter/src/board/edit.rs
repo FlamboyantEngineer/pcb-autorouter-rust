@@ -76,35 +76,43 @@ pub struct Autoroute {
 struct PadName {
     part: Option<PartName>,
     number: String,
+    /// Footprint coordinates for a pad on a part, board coordinates otherwise.
     at: Point,
 }
 
 impl PadName {
     fn of(on: &Snapshot, pad: usize) -> Option<Self> {
         let pad = on.board.pads.get(pad)?;
+        let (part, at) = match pad.component {
+            Some(i) => (
+                Some(PartName::of(on, i)?),
+                on.board.components.get(i)?.board_to_local(pad.position),
+            ),
+            None => (None, pad.position),
+        };
         Some(Self {
-            part: match pad.component {
-                Some(i) => Some(PartName::of(on, i)?),
-                None => None,
-            },
+            part,
             number: pad.number.clone(),
-            at: pad.position,
+            at,
         })
     }
 
     fn find(&self, on: &Snapshot) -> Option<usize> {
         let board = &on.board;
+        // Several lands can share a number. Follow the part through a move or rotation
+        // before comparing positions, or another land may occupy the original spot.
+        let (component, at) = match &self.part {
+            Some(part) => {
+                let i = part.find(on)?;
+                (Some(i), board.components[i].local_to_board(self.at))
+            }
+            None => (None, self.at),
+        };
         let same = (0..board.pads.len()).filter(|&i| {
             let pad = &board.pads[i];
-            pad.number == self.number
-                && match (&self.part, pad.component) {
-                    (Some(part), Some(component)) => part.matches(on, component),
-                    (None, None) => true,
-                    _ => false,
-                }
+            pad.number == self.number && pad.component == component
         });
-        // Several pads of a part can share a number.
-        let far = |i: usize| board.pads[i].position.distance(self.at);
+        let far = |i: usize| board.pads[i].position.distance(at);
         let nearest = same.min_by(|&a, &b| far(a).total_cmp(&far(b)));
         nearest.filter(|&i| self.part.is_some() || far(i) < 1000.0)
     }
@@ -761,6 +769,36 @@ mod tests {
         target.0.board.pads.retain(|p| p.net != Some(0));
         assert_eq!(router.again(&target.0, &conflicts), []);
         assert_eq!(router.errors.len(), 1);
+    }
+
+    /// AR-BRD-29
+    #[test]
+    fn a_retry_follows_the_same_land_of_a_rotated_split_pad() {
+        let mut on = board();
+        on.board.components.push(Component {
+            designator: "J1".into(),
+            position: Point::from_mm(3.0, 7.5),
+            ..Component::default()
+        });
+        on.ids.components.push(Some("connector".into()));
+        for i in [0, 2] {
+            let pad = &mut on.board.pads[i];
+            pad.component = Some(0);
+            pad.number = "1".into();
+            pad.net = Some(0);
+        }
+        let options = BoardOptions {
+            connection: Some([0, 1]),
+            ..BoardOptions::from(&on.rules)
+        };
+        let named = Named::new(&options, &on);
+        let part = &mut on.board.components[0];
+        part.rotation = 180.0;
+        // The two lands exchange places. Only their positions within the footprint persist.
+        on.board.pads[0].position = Point::from_mm(3.0, 10.0);
+        on.board.pads[2].position = Point::from_mm(3.0, 5.0);
+        on.board.pads.swap(0, 2);
+        assert_eq!(named.on(&on, &options).unwrap().connection, Some([2, 1]));
     }
 
     /// AR-BRD-29

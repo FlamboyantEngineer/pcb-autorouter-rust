@@ -152,8 +152,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
 With the feature `edit`, `board::optimize_tracks` proposes changes to an `ecad_edit::Snapshot`.
 
 - **AR-BRD-52** `BoardOptions::nets` chooses the signals to simplify. Only complete ordinary signals are eligible.
-  Differential pairs, nets with length rules and tracks without an editable ID keep their copper.
-  An enabled length rule with an ambiguous or unresolved scope prevents optimization.
+  Differential pairs, the ground named in `ground_vias`, nets with length rules and tracks without
+  an editable ID keep their copper.
+  An enabled length rule with an ambiguous or unresolved scope, including an out-of-range net ID, prevents
+  optimization. On a panel, even redundant track ends inside pads must stay on the other boards.
 - **AR-BRD-53** A shortcut must preserve the connections and clearances of the route. It may replace straight
   track segments by ID. Vias keep their position, size, layers and ID. A simpler route has fewer bends,
   fewer tracks or less length without increasing any of the three. The pass can preserve original
@@ -182,7 +184,9 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   for each call of `route` and of `again`.
 - **AR-BRD-29** `again` finds the pads, nets, parts, pours and the outline that the options name by index by their name or place, since the lists of
   the board can have another order by then. A part that had a source ID is found by that ID, including for its pads.
-  Without an ID the designator and place decide. When a pad of `connection` is gone or no longer belongs to the chosen net, that is an error.
+  Without an ID the designator and place decide. Lands sharing a pad number are distinguished by their
+  position within the footprint, including after a move, rotation or flip. When a pad of `connection`
+  is gone or no longer belongs to the chosen net, that is an error.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
   in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed
   meanwhile is not. After `ecad_edit::preview` it says the same of what a run would do.

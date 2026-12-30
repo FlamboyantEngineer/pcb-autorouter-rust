@@ -1,13 +1,15 @@
 //! Simplifying tracks already on a board (AR-BRD-52 through AR-BRD-54).
 #![cfg(feature = "edit")]
 
+use std::collections::BTreeMap;
+
 use ecad_edit::{BoardIds, Change, Rules, Snapshot, merge};
 use ecad_model::Point;
 use ecad_model::board::{Board, DiffPair, LengthRule, Net, Pad, Track, ValueSource, Via};
 use ecad_model::geometry::{Contour, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::{BoardOptions, Plan, optimize_tracks};
-use pcb_autorouter::{CancelToken, Error};
+use pcb_autorouter::{CancelToken, Error, GroundViaRule};
 
 // A is one nanometre off the normal grid.
 const FIRST_Y: f64 = 4.000_001;
@@ -141,6 +143,86 @@ fn pairs_length_rules_and_tracks_without_ids_protect_their_copper() {
         optimize_tracks(&routed(), &options, &cancel),
         Err(Error::Cancelled)
     ));
+}
+
+#[test]
+fn the_stitching_ground_is_protected_even_without_a_recognized_ground_name() {
+    let on = routed();
+    let options = BoardOptions {
+        ground_vias: Some(GroundViaRule {
+            net: "A".into(),
+            reference_layers: [Layer::TOP_COPPER, Layer::BOTTOM_COPPER].map(Layer::key),
+            diameter_nm: mm(0.6),
+            drill_nm: mm(0.3),
+            clearance_nm: mm(0.2),
+            pair_max_distance_nm: Some(mm(2.0)),
+            fences: BTreeMap::new(),
+        }),
+        ..BoardOptions::default()
+    };
+    let result = optimize_tracks(&on, &options, &CancelToken::new()).unwrap();
+    assert_eq!(result.skipped["A"], "protected net or length rule");
+    assert_eq!(result.improved.len(), 1);
+    assert!(result.improved.contains_key("B"));
+}
+
+#[test]
+fn a_partly_unresolved_length_rule_protects_every_signal_until_disabled() {
+    let mut on = routed();
+    on.board.length_rules.push(LengthRule {
+        enabled: true,
+        nets: vec![1, usize::MAX],
+        max: Some(mm(30.0)),
+        ..LengthRule::default()
+    });
+    let options = BoardOptions::default();
+    let cancel = CancelToken::new();
+    let result = optimize_tracks(&on, &options, &cancel).unwrap();
+    assert_eq!(result.changes, []);
+    assert_eq!(result.skipped.len(), 2);
+    assert_eq!(result.skipped["A"], "unresolved length rule or xSignal");
+    on.board.length_rules[0].enabled = false;
+    assert_eq!(
+        optimize_tracks(&on, &options, &cancel)
+            .unwrap()
+            .improved
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn redundant_track_ends_are_trimmed_only_on_the_selected_board() {
+    let mut on = routed();
+    on.board.outlines.push(Contour::rect(
+        Point::from_mm(25.0, 0.0),
+        Point::from_mm(45.0, 16.0),
+    ));
+    let mut tail = on.board.tracks[0].clone();
+    let Shape::Line { start, .. } = &mut on.board.tracks[0].shape else {
+        unreachable!();
+    };
+    let end = Point::from_mm(2.25, FIRST_Y);
+    tail.shape = Shape::Line { start: *start, end };
+    *start = end;
+    on.board.tracks.push(tail);
+    on.ids.tracks.push(Some("tail".into()));
+
+    let mut options = BoardOptions {
+        nets: vec![0].into(),
+        outline: Some(1),
+        ..BoardOptions::default()
+    };
+    let cancel = CancelToken::new();
+    let result = optimize_tracks(&on, &options, &cancel).unwrap();
+    assert_eq!(result.changes, []);
+    options.outline = Some(0);
+    let result = optimize_tracks(&on, &options, &cancel).unwrap();
+    assert!(
+        result
+            .changes
+            .contains(&Change::RemoveTrack { id: "tail".into() })
+    );
 }
 
 #[test]

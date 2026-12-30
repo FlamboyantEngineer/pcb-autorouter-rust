@@ -2426,7 +2426,8 @@ fn optimize_routes(
     let started = Instant::now();
     let stop = stop.within(request.optimization_budget_ms);
     let mut probes = CLEANUP_PROBES;
-    let mut alternatives: Vec<(usize, QualityRoute)> = Vec::new();
+    let mut alternatives = Vec::new();
+    let mut geometry = None;
     let mut metrics = OptimizationMetrics::default();
     // Keep the baseline intact so native validation can fall back safely.
     // Check later candidates against both versions of every peer's copper.
@@ -2457,26 +2458,18 @@ fn optimize_routes(
             metrics.deadline_reached |= stop.ended();
             continue;
         }
-        let candidate = {
-            let mut geometry = board.geometry();
-            add_accepted(
-                request,
-                &mut geometry,
-                routes.iter().enumerate().filter(|(peer, _)| *peer != index),
-            );
-            for (peer, candidate) in &alternatives {
-                geometry.add_net(&request.nets[*peer], &candidate.tracks, &candidate.vias);
-            }
-            crate::quality::simplify(
-                request,
-                net,
-                &geometry,
-                &copper.tracks,
-                &copper.vias,
-                &stop,
-                &mut probes,
-            )
-        };
+        // Track clearance ignores the net's own generated copper, so all
+        // candidates can share one index of the accepted routes.
+        let geometry = geometry.get_or_insert_with(|| accepted_geometry(board, routes));
+        let candidate = crate::quality::simplify(
+            request,
+            net,
+            geometry,
+            &copper.tracks,
+            &copper.vias,
+            &stop,
+            &mut probes,
+        );
         metrics.deadline_reached |= stop.ended();
         if let Some(candidate) = candidate {
             let after = crate::quality::measure(&candidate.tracks, &candidate.vias);
@@ -2484,24 +2477,19 @@ fn optimize_routes(
             metrics.after.vias -= before.vias - after.vias;
             metrics.after.bends -= before.bends - after.bends;
             metrics.after.length_nm -= before.length_nm - after.length_nm;
-            alternatives.push((index, candidate));
+            geometry.add_net(net, &candidate.tracks, &candidate.vias);
+            alternatives.push(candidate);
         }
     }
     metrics.proposed_nets = alternatives.len();
     metrics.probes = CLEANUP_PROBES - probes;
     metrics.elapsed_us = started.elapsed().as_micros();
-    (
-        alternatives
-            .into_iter()
-            .map(|(_, candidate)| candidate)
-            .collect(),
-        metrics,
-    )
+    (alternatives, metrics)
 }
 
-#[test]
-fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
-    let mut request: Request = serde_json::from_value(serde_json::json!({
+#[cfg(test)]
+fn optimization_fixture() -> (Request, Vec<Track>) {
+    let request: Request = serde_json::from_value(serde_json::json!({
         "version": 1, "backend": "cpu", "optimize": true, "grid_nm": 100_000,
         "layers": ["F.Cu", "B.Cu"], "routing_layers": ["F.Cu", "B.Cu"],
         "outline": [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]],
@@ -2521,6 +2509,62 @@ fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
             width_nm: 100_000,
         })
         .collect();
+    (request, tracks)
+}
+
+#[test]
+fn shared_cleanup_index_matches_rebuilding_with_only_peers() {
+    let (mut request, tracks) = optimization_fixture();
+    let mut peer = request.nets[0].clone();
+    peer.name = "peer".into();
+    request.nets.push(peer);
+    let routes = request
+        .nets
+        .iter()
+        .zip([2_000_000, 5_000_000])
+        .map(|(net, y)| {
+            let mut tracks = tracks.clone();
+            for track in &mut tracks {
+                track.net.clone_from(&net.name);
+                track.start[1] = y;
+                track.end[1] = y;
+            }
+            Some(Copper {
+                tracks,
+                vias: vec![Via {
+                    net: net.name.clone(),
+                    at: [4_000_000, y],
+                    diameter_nm: net.via_diameter_nm,
+                    drill_nm: net.via_drill_nm,
+                }],
+                ..Copper::default()
+            })
+        })
+        .collect::<Vec<_>>();
+    let board = Prepared::new(&request);
+    let shared = accepted_geometry(&board, &routes);
+    for (index, net) in request.nets.iter().enumerate() {
+        let mut peers = board.geometry();
+        add_accepted(
+            &request,
+            &mut peers,
+            routes.iter().enumerate().filter(|(i, _)| *i != index),
+        );
+        for layer in 0..request.layers.len() {
+            for row in 10..=60 {
+                let y = row * request.grid_nm;
+                let clear = |index: &Geometry<'_>| {
+                    index.track_clear(net, layer, [2_000_000, y], [6_000_000, y])
+                };
+                assert_eq!(clear(&shared), clear(&peers));
+            }
+        }
+    }
+}
+
+#[test]
+fn optimization_budget_preserves_the_worker_baseline_for_native_validation() {
+    let (mut request, tracks) = optimization_fixture();
     let routes = [Some(Copper {
         tracks: tracks.clone(),
         ..Copper::default()

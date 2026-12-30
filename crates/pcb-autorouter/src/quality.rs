@@ -112,6 +112,7 @@ pub fn simplify(
     probes: &mut usize,
 ) -> Option<QualityRoute> {
     if stop.ended()
+        || *probes == 0
         || tracks.is_empty()
         || tracks.len() > MAX_TRACKS
         || vias.len() > MAX_TRACKS
@@ -204,7 +205,12 @@ fn pad_tail_prune(native: &Native<'_>, copper: &Copper<'_>, stop: &Stop) -> Opti
                 else {
                     continue;
                 };
-                if !covers(&obstacle.polygon, leaf) {
+                // Deletions have no replacement segment to check against the
+                // selected outline. A pad can belong to another panel board.
+                if !covers(&obstacle.polygon, leaf)
+                    || !covers(&request.outline, leaf)
+                    || request.cutouts.iter().any(|hole| covers(hole, leaf))
+                {
                     continue;
                 }
                 let mut tail = vec![index];

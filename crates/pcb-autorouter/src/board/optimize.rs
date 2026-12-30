@@ -77,7 +77,10 @@ fn candidates<'a>(
     // does not suggest a length constraint.
     let mut constrained = BTreeSet::new();
     for rule in board.length_rules.iter().filter(|rule| rule.enabled) {
-        if rule.nets.is_empty() || !rule.xsignals.is_empty() {
+        if rule.nets.is_empty()
+            || !rule.xsignals.is_empty()
+            || rule.nets.iter().any(|&net| net >= board.nets.len())
+        {
             for id in options.chosen(board) {
                 skipped.insert(
                     board.nets[id].name.clone(),
@@ -108,6 +111,12 @@ fn candidates<'a>(
             indices.push(index);
         }
     }
+    let mut vias = vec![Vec::new(); board.nets.len()];
+    for via in &board.vias {
+        if let Some(group) = via.net.and_then(|id| vias.get_mut(id)) {
+            group.push(via);
+        }
+    }
     let open: BTreeSet<_> = plan
         .request
         .nets
@@ -130,6 +139,10 @@ fn candidates<'a>(
         } else if pads[id] < 2 || open.contains(name) {
             Some("no complete route between pads")
         } else if kinds[id] != NetKind::Signal
+            || options
+                .ground_vias
+                .as_ref()
+                .is_some_and(|rule| &rule.net == name)
             || options
                 .kinds
                 .get(&id)
@@ -198,7 +211,7 @@ fn candidates<'a>(
             continue;
         }
         // Vias count in the measurements but remain native copper in the search.
-        for via in board.vias.iter().filter(|via| via.net == Some(id)) {
+        for via in &vias[id] {
             signal.vias.push(Via {
                 net: name.clone(),
                 at: point(via.position),
