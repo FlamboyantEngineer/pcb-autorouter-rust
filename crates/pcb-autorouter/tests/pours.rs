@@ -1,70 +1,22 @@
 //! Choices of nets, and pours (`specs/BOARD.md`, `specs/POURS.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
 mod demo;
 
+use board_fixture::{blank, filled, hole_pad, pad, track, zone};
 use ecad_model::Point;
 use ecad_model::board::{
-    self as model, Board, Component, Islands, KeepOut, Net, Pad, PadKind, PadShape, Thermal, Track,
-    Via, ViaMask, ViaProtection, Zone, ZoneSettings,
+    self as model, Board, Component, Islands, KeepOut, Net, Pad, PadKind, Thermal, Via, ViaMask,
+    ViaProtection, Zone, ZoneSettings,
 };
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
-use ecad_model::outline::point_in_polygon;
 use pcb_autorouter::board::{
     BoardError, BoardOptions, Impedance, NetKind, NetRule, NetSelect, PadJoin, Plan, Pour,
     PourRules, PourSettings, add_pours, fill_pours, route_board, suggest_pours,
 };
 use pcb_autorouter::{Error, LengthStatus, route};
-
-fn blank(nets: &[&str], layers: u8) -> Board {
-    Board {
-        copper_layer_count: layers,
-        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets.iter().map(|name| Net::new(*name)).collect(),
-        ..Board::default()
-    }
-}
-
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        net: Some(net),
-        ..Pad::default()
-    }
-}
-
-fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
-    Track {
-        layer: Layer::TOP_COPPER,
-        width: mm(0.2),
-        shape: Shape::Line {
-            start: Point::from_mm(from[0], from[1]),
-            end: Point::from_mm(to[0], to[1]),
-        },
-        net: Some(net),
-        component: None,
-        id: None,
-    }
-}
-
-/// Whether a point is in copper of the fill, by the even-odd rule.
-fn filled(zone: &Zone, x: f64, y: f64) -> bool {
-    let at = Point::from_mm(x, y);
-    zone.fill.iter().any(|part| {
-        point_in_polygon(at, &part.outline.flatten(100.0))
-            && !part
-                .holes
-                .iter()
-                .any(|hole| point_in_polygon(at, &hole.flatten(100.0)))
-    })
-}
 
 fn segment(at: Point, a: Point, b: Point) -> f64 {
     let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
@@ -234,16 +186,8 @@ fn a_pour_keeps_its_distance_and_joins_its_pads() {
     board.pads = vec![pad(0, 4.0, 5.0), pad(1, 10.0, 5.0), pad(0, 16.0, 5.0)];
     board.tracks = vec![track(1, [10.0, 5.0], [10.0, 8.0])];
     board.vias = vec![Via {
-        position: Point::from_mm(13.0, 2.0),
-        diameter: mm(0.6),
-        drill: mm(0.3),
-        span: LayerSpan::THROUGH,
         net: Some(1),
-        mask: [ViaMask::Covered; 2],
-        layer_diameters: Vec::new(),
-        protection: ViaProtection::default(),
-        component: None,
-        id: None,
+        ..Via::new(Point::from_mm(13.0, 2.0), mm(0.6), mm(0.3))
     }];
     let options = BoardOptions::default();
     let top = Pour::plane(Layer::TOP_COPPER, 0);
@@ -321,17 +265,8 @@ fn keep_outs_for_pours_count_and_those_for_tracks_do_not() {
     let options = BoardOptions::default();
     add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
     let area = |x: f64, keepout| Zone {
-        settings: None,
-        layer: Layer::KeepOut,
-        net: None,
-        outline: Contour::rect(Point::from_mm(x, 2.0), Point::from_mm(x + 2.0, 8.0)),
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
         keepout: Some(keepout),
-        component: None,
-        name: None,
-        id: None,
+        ..zone(None, Layer::KeepOut, [x, 2.0], [x + 2.0, 8.0])
     };
     board.zones.push(area(
         8.0,
@@ -627,27 +562,20 @@ fn new_vias_have_the_mask_and_filling_of_the_options() {
     }
 }
 
-/// AR-PR-12
-#[test]
-fn each_pour_keeps_its_own_settings() {
+fn two_pours() -> Board {
     let mut board = blank(&["GND", "HV"], 2);
     board.pads = vec![pad(0, 4.0, 2.0), pad(0, 14.0, 2.0)];
     // One track of another net through both pours.
     board.tracks = vec![track(1, [0.4, 7.0], [19.6, 7.0])];
-    let zone = |from: f64, to: f64| Zone {
-        settings: None,
-        layer: Layer::TOP_COPPER,
-        net: Some(0),
-        outline: Contour::rect(Point::from_mm(from, 0.5), Point::from_mm(to, 9.5)),
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
-        keepout: None,
-        component: None,
-        name: None,
-        id: None,
-    };
+    let zone = |from, to| zone(Some(0), Layer::TOP_COPPER, [from, 0.5], [to, 9.5]);
     board.zones = vec![zone(0.5, 9.0), zone(11.0, 19.5)];
+    board
+}
+
+/// AR-PR-12
+#[test]
+fn each_pour_keeps_its_own_settings() {
+    let mut board = two_pours();
     let own = PourSettings {
         clearance: Some(mm(1.0)),
         pads: Some(PadJoin::Solid),
@@ -679,40 +607,18 @@ fn each_pour_keeps_its_own_settings() {
     assert!(!filled(&board.zones[1], 9.95, 3.0) && filled(&board.zones[1], 10.05, 3.0));
 }
 
-fn plated(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        kind: PadKind::ThroughHole,
-        size: Size::new(mm(1.0), mm(1.0)),
-        copper: Some(LayerSpan::THROUGH),
-        drill: Some(ecad_model::board::Drill {
-            diameter: mm(0.5),
-            plated: true,
-            ..Default::default()
-        }),
-        ..pad(net, x, y)
-    }
-}
-
 /// AR-PR-10
 #[test]
 fn a_pour_is_filled_as_its_zone_states() {
-    let mut board = blank(&["GND", "HV"], 2);
-    board.pads = vec![pad(0, 4.0, 2.0), pad(0, 14.0, 2.0)];
-    board.tracks = vec![track(1, [0.4, 7.0], [19.6, 7.0])];
-    let zone = |from: f64, to: f64, clearance: f64| Zone {
-        net: Some(0),
-        settings: Some(ZoneSettings {
+    let mut board = two_pours();
+    for (zone, clearance) in board.zones.iter_mut().zip([0.3, 1.0]) {
+        zone.settings = Some(ZoneSettings {
             clearance: Some(mm(clearance)),
             pads: Some(model::PadJoin::Solid),
             islands: Some(Islands::Keep),
             ..ZoneSettings::default()
-        }),
-        ..Zone::new(
-            Layer::TOP_COPPER,
-            Contour::rect(Point::from_mm(from, 0.5), Point::from_mm(to, 9.5)),
-        )
-    };
-    board.zones = vec![zone(0.5, 9.0, 0.3), zone(11.0, 19.5, 1.0)];
+        });
+    }
     let mut options = BoardOptions::default();
     fill_pours(&mut board, &options).unwrap();
     // Below the track, whose edge is at 6.9 mm.
@@ -740,7 +646,7 @@ fn a_pour_is_filled_as_its_zone_states() {
 #[test]
 fn a_zone_chooses_which_pads_have_bridges_and_which_islands_stay() {
     let mut board = blank(&["GND", "HV"], 2);
-    board.pads = vec![pad(0, 4.0, 3.0), plated(0, 10.0, 3.0)];
+    board.pads = vec![pad(0, 4.0, 3.0), hole_pad(0, 10.0, 3.0)];
     // Two islands above the track: a wide one of 38 mm² and one of 5 mm².
     board.tracks = vec![
         track(1, [0.4, 7.0], [19.6, 7.0]),
@@ -800,7 +706,7 @@ fn a_zone_chooses_which_pads_have_bridges_and_which_islands_stay() {
 #[test]
 fn a_plane_that_keeps_pads_apart_does_not_join_them() {
     let mut board = blank(&["GND"], 4);
-    board.pads = vec![plated(0, 4.0, 5.0), plated(0, 16.0, 5.0)];
+    board.pads = vec![hole_pad(0, 4.0, 5.0), hole_pad(0, 16.0, 5.0)];
     let options = BoardOptions::default();
     add_pours(&mut board, &[Pour::plane(Layer::Copper(1), 0)], &options).unwrap();
     assert_eq!(open(&board, &options), [""; 0]);

@@ -1,17 +1,15 @@
 //! What holes and keep-outs keep away, pads of several shapes, and pours that touch (`specs/BOARD.md`, `specs/POURS.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
+
+use board_fixture::{pad, track};
 use ecad_model::Point;
 use ecad_model::board::*;
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::*;
 use pcb_autorouter::route;
-
-const TOP: LayerSpan = LayerSpan {
-    from: Layer::TOP_COPPER,
-    to: Layer::TOP_COPPER,
-};
 
 fn blank(nets: &[&str], width: f64, layers: u8) -> Board {
     let net = |name: &&str| Net::new(*name);
@@ -23,45 +21,8 @@ fn blank(nets: &[&str], width: f64, layers: u8) -> Board {
     }
 }
 
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(TOP),
-        net: Some(net),
-        ..Pad::default()
-    }
-}
-
-fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
-    Track {
-        layer: Layer::TOP_COPPER,
-        width: mm(0.2),
-        shape: Shape::Line {
-            start: Point::from_mm(from[0], from[1]),
-            end: Point::from_mm(to[0], to[1]),
-        },
-        net: Some(net),
-        component: None,
-        id: None,
-    }
-}
-
 fn zone(net: Option<usize>, layer: Layer, x: [f64; 2]) -> Zone {
-    Zone {
-        settings: None,
-        layer,
-        net,
-        outline: Contour::rect(Point::from_mm(x[0], 0.3), Point::from_mm(x[1], 9.7)),
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
-        keepout: None,
-        component: None,
-        name: None,
-        id: None,
-    }
+    board_fixture::zone(net, layer, [x[0], 0.3], [x[1], 9.7])
 }
 
 /// Routes a board and puts the copper on it. Returns the number of open nets.
@@ -137,16 +98,8 @@ fn ar_brd_39_a_pad_and_a_via_with_a_narrow_ring_ask_for_more_room() {
         ..pad(0, 5.0, 5.0)
     }];
     board.vias = vec![Via {
-        position: Point::from_mm(10.0, 5.0),
-        diameter: mm(0.4),
-        drill: mm(0.3),
-        span: LayerSpan::THROUGH,
         net: Some(0),
-        mask: [ViaMask::Covered; 2],
-        layer_diameters: Vec::new(),
-        protection: ViaProtection::default(),
-        component: None,
-        id: None,
+        ..Via::new(Point::from_mm(10.0, 5.0), mm(0.4), mm(0.3))
     }];
     let clearance = |least: i64| {
         let options = BoardOptions {
