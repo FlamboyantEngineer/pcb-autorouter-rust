@@ -50,7 +50,7 @@ struct StaticGridKey {
     geometry: usize,
     revision: usize,
     net: String,
-    rules: [i64; 4],
+    rules: [i64; 5],
 }
 
 #[derive(Default)]
@@ -80,8 +80,17 @@ impl Grid {
         geometry: &Geometry<'_>,
         net: &Net,
     ) -> Option<Self> {
-        Self::prepare::<false>(board, window, pitch, layers, geometry, net, None, MAX_NODES)
-            .map(|(grid, _)| grid)
+        Self::prepare::<false>(
+            board,
+            window,
+            pitch,
+            layers,
+            geometry,
+            geometry.track_rules(net),
+            None,
+            MAX_NODES,
+        )
+        .map(|(grid, _)| grid)
     }
 
     /// [`build`](Self::build) with another limit for the number of nodes.
@@ -91,10 +100,10 @@ impl Grid {
         pitch: i64,
         layers: &[usize],
         geometry: &Geometry<'_>,
-        net: &Net,
+        rules: (&Net, i64),
         limit: usize,
     ) -> Option<Self> {
-        Self::prepare::<false>(board, window, pitch, layers, geometry, net, None, limit)
+        Self::prepare::<false>(board, window, pitch, layers, geometry, rules, None, limit)
             .map(|(grid, _)| grid)
     }
 
@@ -170,6 +179,7 @@ impl Grid {
         let (pitch, origin, width, height) = (self.pitch, self.origin, self.width, self.height);
         let extent = self.extent();
         let board_clear = geometry.board_window_clear(net, extent, self.layers.len() > 1);
+        let rules = geometry.track_rules(net);
         let mut seen = vec![false; self.plane()];
         for place in own.iter().filter(|place| place.intersects(extent)) {
             let place = place.grow(pitch);
@@ -182,7 +192,7 @@ impl Grid {
                 for x in steps(0, width) {
                     let (x, y) = (x as usize, y as usize);
                     if !std::mem::replace(&mut seen[y * width + x], true) {
-                        self.check(x, y, geometry, net, board_clear);
+                        self.check(x, y, geometry, rules, board_clear);
                     }
                 }
             }
@@ -206,7 +216,15 @@ impl Grid {
     }
 
     /// Finds out again where one can go from a node, and by a via.
-    fn check(&mut self, x: usize, y: usize, geometry: &Geometry<'_>, net: &Net, board_clear: bool) {
+    fn check(
+        &mut self,
+        x: usize,
+        y: usize,
+        geometry: &Geometry<'_>,
+        rules: (&Net, i64),
+        board_clear: bool,
+    ) {
+        let (net, _) = rules;
         let at = self.point_xy(x, y);
         let can_via = self.layers.len() > 1
             && geometry.takes_vias(net)
@@ -226,7 +244,7 @@ impl Grid {
                 let next = self.point_xy(next_x as usize, next_y as usize);
                 let bits = [(from, direction), (to, (direction + 4) % 8)];
                 let clear =
-                    geometry.grid_track_clear(net, self.layers[local], at, next, board_clear);
+                    geometry.grid_track_clear(rules, self.layers[local], at, next, board_clear);
                 for (node, bit) in bits {
                     self.edges[node] &= !(1 << bit);
                     self.edges[node] |= u32::from(clear) << bit;
@@ -367,7 +385,14 @@ impl Grid {
         previous: Option<&Self>,
     ) -> Option<(Self, GridReuse)> {
         Self::prepare::<true>(
-            board, window, pitch, layers, geometry, net, previous, MAX_NODES,
+            board,
+            window,
+            pitch,
+            layers,
+            geometry,
+            geometry.track_rules(net),
+            previous,
+            MAX_NODES,
         )
     }
 
@@ -381,10 +406,11 @@ impl Grid {
         pitch: i64,
         layers: &[usize],
         geometry: &Geometry<'_>,
-        net: &Net,
+        rules: (&Net, i64),
         previous: Option<&Self>,
         limit: usize,
     ) -> Option<(Self, GridReuse)> {
+        let (net, track_spacing) = rules;
         let (origin, width, height) = grid_extent(board, window, pitch, geometry.grid_origin())?;
         let cells = width.checked_mul(height)?.checked_mul(layers.len())?;
         if cells > limit {
@@ -397,6 +423,7 @@ impl Grid {
             rules: [
                 net.width_nm,
                 net.clearance_nm,
+                track_spacing,
                 net.via_diameter_nm,
                 net.via_drill_nm,
             ],
@@ -482,7 +509,7 @@ impl Grid {
                             _ => {
                                 let next =
                                     [at[0] + i64::from(dx) * pitch, at[1] + i64::from(dy) * pitch];
-                                geometry.grid_track_clear(net, layer, at, next, board_clear)
+                                geometry.grid_track_clear(rules, layer, at, next, board_clear)
                             }
                         };
                         if clear {

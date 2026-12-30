@@ -9,7 +9,8 @@ use std::{
     thread,
 };
 
-use ecad_model::board::{Track, Via};
+use ecad_model::Point;
+use ecad_model::board::{Board, Component, Pad, Track, Via};
 use pcb_autorouter::board::{BoardOptions, NetSelect, add_pours, route_board, suggest_pours};
 use serde_json::{Value, json};
 
@@ -143,7 +144,7 @@ fn an_error_is_a_line_with_a_code_and_ends_with_code_1() {
         assert_eq!(error["event"], "error");
         [&error["code"], &error["message"]].map(|text| text.as_str().unwrap().to_owned())
     };
-    let usage = "usage: pcb-autorouter [--lines | --board]";
+    let usage = "usage: pcb-autorouter [--lines | --board | --pin-distance | --crosstalk]";
     assert_eq!(error(&["--nothing"], ""), ["usage", usage]);
     assert_eq!(error(&["--lines", "extra"], ""), ["usage", usage]);
     assert_eq!(error(&[], "{ incomplete")[0], "json");
@@ -152,6 +153,15 @@ fn an_error_is_a_line_with_a_code_and_ends_with_code_1() {
     assert_eq!(error(&[], &wrong.to_string())[0], "invalid");
     assert_eq!(error(&["--board"], r#"{"board": {}}"#)[0], "board");
     assert_eq!(
+        error(
+            &["--pin-distance"],
+            r#"{"board": {}, "from": "U1.3", "to": "J1.2"}"#
+        )[0],
+        "board"
+    );
+    let bad = json!({"request": wrong, "gap_nm": 0, "min_parallel_nm": 0});
+    assert_eq!(error(&["--crosstalk"], &bad.to_string())[0], "invalid");
+    assert_eq!(
         error(&["--board"], r#"{"board": {}, "options": {"gird": 1}}"#)[0],
         "json"
     );
@@ -159,6 +169,52 @@ fn an_error_is_a_line_with_a_code_and_ends_with_code_1() {
     let mut child = start(&["--nothing"]);
     drop(child.stderr.take());
     assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+/// AR-PRG-11
+#[test]
+fn crosstalk_reports_parallel_run_alongside_the_route() {
+    let mut request = job("cpu", "A", 3_000_000);
+    request["nets"]
+        .as_array_mut()
+        .unwrap()
+        .push(job("cpu", "B", 3_500_000)["nets"][0].take());
+    let input = json!({"request": request, "gap_nm": 400_000, "min_parallel_nm": 4_000_000});
+    let output = run(&["--crosstalk"], serde_json::to_vec(&input).unwrap());
+    assert!(output.status.success());
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["reply"]["tracks"].as_array().unwrap().len(), 2);
+    let exposures = answer["exposures"].as_array().unwrap();
+    assert_eq!(exposures.len(), 1);
+    assert_eq!(exposures[0]["gap_nm"], 300_000.0);
+    assert_eq!(exposures[0]["parallel_nm"], 7_000_000.0);
+}
+
+/// AR-PRG-10
+#[test]
+fn named_pin_distances_need_no_outline_or_routing_job() {
+    let mut board = Board::default();
+    board.components.push(Component {
+        designator: "U1".into(),
+        ..Component::default()
+    });
+    for (number, position) in [("A1", Point::ZERO), ("B2", Point::from_mm(3.0, 4.0))] {
+        board.pads.push(Pad {
+            component: Some(0),
+            number: number.into(),
+            position,
+            ..Pad::default()
+        });
+    }
+    let input = json!({"board": board, "from": "U1.A1", "to": "U1.B2"});
+    let output = run(&["--pin-distance"], serde_json::to_vec(&input).unwrap());
+    assert!(output.status.success());
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["version"], 1);
+    assert_eq!(answer["pads"], json!([0, 1]));
+    assert_eq!(answer["geometry"]["straight_nm"], 5_000_000.0);
+    assert_eq!(answer["routed"]["status"], "no_shared_net");
 }
 
 /// AR-PRG-6, AR-PRG-7

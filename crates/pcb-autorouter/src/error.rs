@@ -128,6 +128,8 @@ parts!(
     RefillRisks "refill_risks",
     Costs "costs",
     Obstacles "obstacles",
+    TrackSpacing "track_spacing_nm",
+    GroundVias "ground_vias",
     ViaInPadApproved "via_in_pad_approved",
     Drills "drills",
     CornerGuards "corner_guards",

@@ -30,6 +30,8 @@
   layer at one place, with their vias side by side. After that they go straight on, or back below themselves, which
   changes their sides: that is how a pair gets to pads in the opposite order. When the pair returns to a layer,
   each track keeps the gap to every part of the other track on that layer.
+  A transition that emits two new vias must clear every existing barrel, including those
+  of the same net and previous links of the pair.
 - **AR-DP-12** `Net::layer_widths_nm` and `DifferentialPair::layer_gaps_nm` give the width and the gap on each layer, for
   one impedance on layers at different heights above their plane. The straight part is not tried then. The clearance
   of AR-DP-3 to the other net's pads and vias uses the gap on that layer. Two through vias must meet it on every layer.
@@ -41,6 +43,8 @@
   limits of AR-DP-5. At a connector with doubled pads, the two pads that make the simplest way are taken,
   whichever pads were nearest together. Groups that are left
   over are joined as in any other net. When that fails, the reason is `pair_pads_not_joined`.
+  Build the tree from the first place, keeping the closest link from the tree to each
+  remaining place. Break distance ties by source index then destination index.
 - **AR-DP-15** A pair that is too short for `min_length_nm` or its length group gets teeth of both tracks together, with
   corners of 45 degrees. Between two teeth there is as much space as three track widths, or the clearance. The
   shorter of the two nets then gets small bumps, away from the other, until the difference is within `max_skew_nm` and,
@@ -48,3 +52,5 @@
 - **AR-DP-16** Pairs that find no way are tried again before those that found one, up to 4 rounds and 30 seconds. The round
   with the most pairs counts.
 - **AR-DP-17** The way through the board counts in all lengths where `layer_heights_nm` is given.
+- **AR-DP-18** Optional [ground returns](STITCHING.md) beside the pair are placed after routing.
+  They leave the signal lengths and skew unchanged.

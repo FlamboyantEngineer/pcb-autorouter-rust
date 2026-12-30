@@ -118,7 +118,7 @@ impl Side<'_> {
                 // Only the first check uses the net's own clearance to the board edge.
                 && self
                     .pair
-                    .grid_track_clear(&self.in_pair[layer], layer, a, b, true)
+                    .grid_track_clear((&self.in_pair[layer], 0), layer, a, b, true)
     }
 
     fn line(&self, layer: usize, points: &[Point]) -> bool {
@@ -128,13 +128,14 @@ impl Side<'_> {
     }
 
     fn via(&self, at: Point) -> bool {
-        // A pair emits a via even at a reusable drill, where the copper checks return early.
+        // Paired transitions emit two new holes. The general via checks allow
+        // reuse, including a barrel of an earlier link of this pair.
         let net = &self.nets[0];
         self.others.via_on_board(net, at)
             && self.others.grid_via_clear(net, at, true)
             && self
                 .pair
-                .via_clear_by_layer(net, at, true, |layer| &self.in_pair[layer])
+                .fresh_via_clear(net, at, true, |layer| &self.in_pair[layer])
     }
 }
 
@@ -1316,7 +1317,7 @@ fn shell(request: &Request) -> Request {
 fn choices(nets: [&Net; 2], site: [usize; 2], rest: &[Vec<usize>; 2]) -> Vec<[usize; 2]> {
     let near = far(nets, site);
     let of = |net: usize| std::iter::once(site[net]).chain(rest[net].iter().copied());
-    let mut choices: Vec<[usize; 2]> = of(0)
+    of(0)
         .flat_map(|a| of(1).map(move |b| [a, b]))
         .filter(|&choice| {
             let limit = near + near / 10;
@@ -1324,9 +1325,8 @@ fn choices(nets: [&Net; 2], site: [usize; 2], rest: &[Vec<usize>; 2]) -> Vec<[us
                 && (far(nets, [choice[0], site[1]]) <= limit
                     || far(nets, [site[0], choice[1]]) <= limit)
         })
-        .collect();
-    choices.truncate(CHOICES);
-    choices
+        .take(CHOICES)
+        .collect()
 }
 
 /// From a group of the first net to one of the second.
@@ -1346,18 +1346,48 @@ fn sites(nets: [&Net; 2]) -> (Vec<[usize; 2]>, [Vec<usize>; 2]) {
         .map(|(a, b)| (far(nets, [a, b]), a, b))
         .collect();
     all.sort_unstable();
-    let mut sites: Vec<[usize; 2]> = Vec::new();
+    let mut used = nets.map(|net| vec![false; net.groups.len()]);
+    let count = used[0].len().min(used[1].len());
+    let mut sites = Vec::with_capacity(count);
     for (_, a, b) in all {
-        if sites.iter().all(|site| site[0] != a && site[1] != b) {
+        if !used[0][a] && !used[1][b] {
+            used[0][a] = true;
+            used[1][b] = true;
             sites.push([a, b]);
+            if sites.len() == count {
+                break;
+            }
         }
     }
     let rest = [0, 1].map(|net| {
         (0..nets[net].groups.len())
-            .filter(|group| sites.iter().all(|site| site[net] != *group))
+            .filter(|&group| !used[net][group])
             .collect()
     });
     (sites, rest)
+}
+
+/// Prim's tree, longest link first for the length rules. Each unjoined
+/// site needs only its best edge, with both indices to break distance ties.
+fn site_links(centers: &[Point]) -> Vec<(i64, usize, usize)> {
+    let edge = |from: usize, to: usize| {
+        (
+            distance_between(centers[to], centers[from]) as i64,
+            from,
+            to,
+        )
+    };
+    let mut nearest: Vec<_> = (1..centers.len()).map(|to| edge(0, to)).collect();
+    let mut links = Vec::with_capacity(nearest.len());
+    while let Some((index, _)) = nearest.iter().enumerate().min_by_key(|(_, link)| **link) {
+        let link = nearest.swap_remove(index);
+        links.push(link);
+        for best in &mut nearest {
+            *best = (*best).min(edge(link.2, best.2));
+        }
+    }
+    links.sort_unstable_by_key(|link| Reverse(*link));
+    links
 }
 
 /// The size of both tracks on a layer.
@@ -1465,34 +1495,26 @@ pub(super) fn route(
     let via_spacing = via_spacing + via_spacing % 2;
 
     let is = |item: &Obstacle, net: usize| item.net == nets[net].name;
-    let apart = [1, 0].map(|partner| without(request, |item| !is(item, partner)));
+    // Extra track spacing applies outside the pair. Its internal geometry
+    // has only the gap specified by the pair on each layer.
+    let apart = [1, 0].map(|partner| {
+        let mut outside = without(request, |item| !is(item, partner));
+        outside
+            .track_spacing_nm
+            .clone_from(&request.track_spacing_nm);
+        outside
+    });
     let mut within = without(request, |item| is(item, 0) || is(item, 1));
     for item in &mut within.obstacles {
         item.clearance_nm = item.clearance_nm.min(clearance);
     }
     let mut laid = [Copper::default(), Copper::default()];
     let mut lengths = [0.0; 2];
-    // The longest link first: it is the one that counts.
     let center = |site: [usize; 2]| {
         let at = [0, 1].map(|net| nets[net].groups[site[net]][0].position());
         [0, 1].map(|axis| i64::midpoint(at[0][axis], at[1][axis]))
     };
-    let mut links = Vec::new();
-    let mut joined = vec![0];
-    while joined.len() < all_sites.len() {
-        let next = (0..all_sites.len())
-            .filter(|site| !joined.contains(site))
-            .flat_map(|site| joined.iter().map(move |&from| (site, from)))
-            .map(|(site, from)| {
-                let far = distance_between(center(all_sites[site]), center(all_sites[from]));
-                (far as i64, from, site)
-            })
-            .min();
-        let Some(link) = next else { break };
-        joined.push(link.2);
-        links.push(link);
-    }
-    links.sort_unstable_by_key(|link| Reverse(*link));
+    let centers: Vec<_> = all_sites.iter().copied().map(center).collect();
     let near_nets = nets.map(|net| Net {
         clearance_nm: clearance,
         groups: Vec::new(),
@@ -1502,7 +1524,7 @@ pub(super) fn route(
     let mut fixed = vec![false; all_sites.len()];
     // A site that gave a pad to another one is part of that one.
     let mut part_of: Vec<usize> = (0..all_sites.len()).collect();
-    for (_, from, to) in links {
+    for (_, from, to) in site_links(&centers) {
         let [from, to] = [from, to].map(|site| part_of[site]);
         if from == to {
             continue;
@@ -1787,6 +1809,93 @@ mod tests {
             layer,
             points: [y, y + 350_000].map(|y| vec![[-1_000_000, y], [1_000_000, y]]),
         }
+    }
+
+    /// AR-DP-11, AR-GEO-4
+    #[test]
+    fn a_pair_never_drills_on_a_reusable_barrel() {
+        let mut request = board();
+        request.drills.push(crate::protocol::Drill {
+            at: [0, 0],
+            diameter_nm: 300_000,
+            net: "P".to_owned(),
+            reusable: true,
+            ..Default::default()
+        });
+        let positive = Net {
+            name: "P".to_owned(),
+            clearance_nm: 150_000,
+            ..Net::default()
+        };
+        let previous = Via {
+            net: positive.name.clone(),
+            at: [1_000_000, 0],
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+        };
+        let mut search = search(&request);
+        let side = &mut search.sides[0];
+        side.pair
+            .add_net(&positive, &[], std::slice::from_ref(&previous));
+        assert!(!side.via([0, 0]));
+        assert!(!side.via(previous.at));
+        assert!(side.via([2_000_000, 0]));
+    }
+
+    /// AR-DP-14
+    #[test]
+    fn nearest_site_links_match_every_crossing_edge_including_ties() {
+        for count in 2..=36 {
+            for skew in [0, 1, 700_000] {
+                let centers: Vec<_> = (0..count)
+                    .map(|i| [(i % 5) * 500_000, ((i * i + count) % 13) * skew])
+                    .collect();
+                // Check all possible edges from the joined set at each step.
+                let mut joined = vec![0];
+                let mut expected = Vec::new();
+                while joined.len() < centers.len() {
+                    let mut edges = Vec::new();
+                    for (to, &at) in centers.iter().enumerate() {
+                        if !joined.contains(&to) {
+                            for &from in &joined {
+                                edges.push((distance_between(centers[from], at) as i64, from, to));
+                            }
+                        }
+                    }
+                    let edge = edges.into_iter().min().unwrap();
+                    expected.push(edge);
+                    joined.push(edge.2);
+                }
+                expected.sort_unstable_by_key(|edge| Reverse(*edge));
+                assert_eq!(site_links(&centers), expected, "{count} sites, skew {skew}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_can_only_be_paired_once_and_the_spares_keep_their_order() {
+        let pads = |xs: &[i64]| Net {
+            groups: xs
+                .iter()
+                .map(|&x_nm| {
+                    vec![Terminal {
+                        x_nm,
+                        ..Terminal::default()
+                    }]
+                })
+                .collect(),
+            ..Net::default()
+        };
+        let p = pads(&[5, 2, 4, 0]);
+        let n = pads(&[3, 4]);
+        assert_eq!(
+            sites([&p, &n]),
+            (vec![[2, 1], [1, 0]], [vec![0, 3], vec![]])
+        );
+        assert_eq!(
+            sites([&n, &p]),
+            (vec![[1, 2], [0, 1]], [vec![], vec![0, 3]])
+        );
     }
 
     /// AR-DP-12, AR-GEO-2

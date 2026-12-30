@@ -8,8 +8,10 @@ use std::{
     io::{self, BufRead, Read, Write},
 };
 
+use ecad_model::board::Board;
+use pcb_autorouter::board::{PadDistance, pin_distance};
 use pcb_autorouter::{CancelToken, Error, GpuApi, GpuOptions, Progress, Reply, Request, Router};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 fn main() {
     if let Err(failure) = run() {
@@ -54,6 +56,35 @@ impl From<Error> for Failure {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinQuery {
+    board: Board,
+    from: String,
+    to: String,
+}
+
+#[derive(Serialize)]
+struct PinReply {
+    version: u32,
+    #[serde(flatten)]
+    distance: PadDistance,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrosstalkQuery {
+    request: Request,
+    gap_nm: i64,
+    min_parallel_nm: i64,
+}
+
+#[derive(Serialize)]
+struct CrosstalkReply {
+    reply: Reply,
+    exposures: Vec<pcb_autorouter::crosstalk::Exposure>,
+}
+
 fn run() -> Result<(), Failure> {
     let mut args = env::args_os().skip(1);
     match (args.next(), args.next()) {
@@ -66,9 +97,37 @@ fn run() -> Result<(), Failure> {
             let job = parse(&read(io::stdin().lock())?)?;
             answer(&board::route(&mut router()?, job)?)
         }
+        (Some(arg), None) if arg == "--pin-distance" => {
+            let PinQuery { board, from, to } = parse(&read(io::stdin().lock())?)?;
+            let distance =
+                pin_distance(&board, &from, &to).map_err(|error| Failure::new("board", error))?;
+            answer(&PinReply {
+                version: 1,
+                distance,
+            })
+        }
+        (Some(arg), None) if arg == "--crosstalk" => {
+            let CrosstalkQuery {
+                request,
+                gap_nm,
+                min_parallel_nm,
+            } = parse(&read(io::stdin().lock())?)?;
+            if gap_nm <= 0 || min_parallel_nm < 0 {
+                return Err(Failure::new(
+                    "invalid",
+                    "gap_nm must be positive and min_parallel_nm nonnegative",
+                ));
+            }
+            let reply = route(&mut router()?, &request)?;
+            let exposures = request.crosstalk(&reply, gap_nm, min_parallel_nm);
+            answer(&CrosstalkReply { reply, exposures })
+        }
         _ => Err(Failure::new(
             "usage",
-            format!("usage: {} [--lines | --board]", env!("CARGO_BIN_NAME")),
+            format!(
+                "usage: {} [--lines | --board | --pin-distance | --crosstalk]",
+                env!("CARGO_BIN_NAME")
+            ),
         )),
     }
 }

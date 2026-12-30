@@ -17,6 +17,9 @@ pub struct Reply {
     pub tracks: Vec<Track>,
     /// New vias, from the top to the bottom layer.
     pub vias: Vec<Via>,
+    /// Return paths beside pair transitions and along fenced tracks. New vias are also in [vias](Self::vias).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ground_vias: Vec<GroundViaReport>,
     /// Existing copper that must move for the new tracks to fit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<MovementEdit>,
@@ -90,6 +93,40 @@ pub struct Via {
     pub diameter_nm: i64,
     /// Hole diameter.
     pub drill_nm: i64,
+}
+
+/// One requested ground connection.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GroundViaReport {
+    /// Signal whose return path was checked.
+    pub signal_net: String,
+    /// Signal via or sampled point on the track centre line.
+    pub signal_at: Point,
+    /// Target position for a fence. Absent for a pair transition.
+    pub fence_at: Option<Point>,
+    /// Actual ground connection, if found.
+    pub ground_at: Option<Point>,
+    /// Whether the connection could be made.
+    pub status: GroundViaStatus,
+}
+
+/// Result of looking for one ground connection.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GroundViaStatus {
+    /// A new via was added.
+    Placed,
+    /// A nearby through connection already serves this location.
+    Reused,
+    /// No valid site was found in the search window.
+    NoSite,
+    /// At least one reference layer has no ground fill.
+    MissingReference,
+    /// The check stopped at the work or time limit. Later sites were not checked.
+    Stopped,
+    /// The board refill lost a connection, so the new stitches were withdrawn.
+    RefillRejected,
 }
 
 /// A new place for a [`MovementItem`](super::MovementItem).

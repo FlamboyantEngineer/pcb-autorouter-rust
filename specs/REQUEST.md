@@ -19,6 +19,11 @@ The API documentation describes every field. This file has the rules between the
   `fallback_layers` are for a net that finds no way on its `allowed_layers`. `layer_heights_nm` is empty or
   has one height for each layer.
 - **AR-REQ-7** `reusable` drills join all layers and need no new via to change layer there.
+  Optional `land_diameter_nm` gives the largest circular land across the stack for fence
+  reuse. It must be at least the drill diameter and at most 4 m.
+- **AR-REQ-13** Optional `track_spacing_nm` values are clearances, keyed by net name as
+  in [AR-XT-1](CROSSTALK.md).
+- **AR-REQ-14** Optional `ground_vias` follows [AR-ST-1](STITCHING.md).
 - **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
 - **AR-REQ-11** `costs` names layers of the board only. What it leaves out has its [usual price](ROUTING.md#search).
 - **AR-REQ-12** The items of `movement` need no `fingerprint`, and the scope no `version`. A `fingerprint` comes back as it was.

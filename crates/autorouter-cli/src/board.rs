@@ -3,7 +3,7 @@
 use ecad_model::board::{Board, NetId, Track, Via, Zone};
 use ecad_model::geometry::Polygon;
 use pcb_autorouter::board::{BoardOptions, OpenReason, Unmatched, fill_pours, route_board_with};
-use pcb_autorouter::{CancelToken, Error, MovementEdit, Router};
+use pcb_autorouter::{CancelToken, Error, GroundViaReport, MovementEdit, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::announce;
@@ -25,6 +25,8 @@ pub struct Answer {
     tracks: Vec<Track>,
     /// New vias.
     vias: Vec<Via>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ground_vias: Vec<GroundViaReport>,
     /// Tracks and vias of the board that shifted.
     moves: Vec<MovementEdit>,
     /// The new fill of each pour.
@@ -81,6 +83,7 @@ pub fn route(router: &mut Router, job: Job) -> Result<Answer, Error> {
         version: 1,
         tracks: board.tracks.split_off(routed.first_track),
         vias: board.vias.split_off(routed.first_via),
+        ground_vias: routed.ground_vias,
         moves: routed.reply.moves,
         fills: zones.filter_map(changed).collect(),
         open,

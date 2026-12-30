@@ -73,6 +73,7 @@ struct Link<'a> {
 struct Task<'a> {
     index: usize,
     net: &'a Net,
+    track_spacing: i64,
     layers: Vec<usize>,
     links: Vec<Link<'a>>,
     window: Bounds,
@@ -481,6 +482,16 @@ fn parallel<T: Sync, R: Send>(items: &[T], threads: usize, run: impl Fn(&T) -> R
 }
 
 impl Task<'_> {
+    fn sizes(&self) -> Sizes {
+        [
+            self.net.width_nm,
+            self.net.clearance_nm,
+            self.track_spacing,
+            self.net.via_diameter_nm,
+            self.net.via_drill_nm,
+        ]
+    }
+
     /// How many links have no copper.
     fn missing(&self, route: Option<&Copper>) -> usize {
         route.map_or(self.links.len(), |copper| {
@@ -526,6 +537,7 @@ fn task<'a>(request: &'a Request, index: usize, groups: &'a [Vec<Terminal>]) -> 
     Task {
         index,
         net,
+        track_spacing: request.track_spacing(&net.name),
         layers,
         links,
         window,
@@ -542,17 +554,8 @@ fn around(links: &[Link<'_>]) -> Bounds {
         .expect("a net has a link")
 }
 
-/// Sizes that make a difference for where a net fits: width, clearance, via and hole.
-type Sizes = [i64; 4];
-
-fn sizes(net: &Net) -> Sizes {
-    [
-        net.width_nm,
-        net.clearance_nm,
-        net.via_diameter_nm,
-        net.via_drill_nm,
-    ]
-}
+/// Width, clearance, track spacing, via and hole determine which nets share a grid.
+type Sizes = [i64; 5];
 
 /// The board as a net without copper of its own sees it, for each combination of sizes that there is room for. Places
 /// that no window of these nets can reach are closed. And the number of nodes that were looked at.
@@ -571,7 +574,7 @@ fn free(
         .collect();
     let mut room = BOARD_NODES;
     for task in tasks {
-        let key = sizes(task.net);
+        let key = task.sizes();
         if boards.contains_key(&key) {
             continue;
         }
@@ -595,7 +598,7 @@ fn free(
         let [first, last] = reach(request);
         let more = request.grid_nm * (last - first);
         let windows: Vec<Bounds> = (tasks.iter())
-            .filter(|task| sizes(task.net) == key)
+            .filter(|task| task.sizes() == key)
             .flat_map(|task| task.links.iter().map(|link| link.range.grow(more)))
             .collect();
         // One row and one column more, for the steps into the next tile.
@@ -626,7 +629,7 @@ fn free(
                 request.grid_nm,
                 &layers,
                 geometry,
-                &net,
+                (&net, task.track_spacing),
                 usize::MAX,
             )
         });
@@ -644,7 +647,7 @@ fn free(
 /// Around the copper and the holes of a net on the board.
 fn own_places(request: &Request, net: &Net) -> Vec<Bounds> {
     let reach = net.width_nm.max(net.via_diameter_nm)
-        + net.clearance_nm
+        + net.clearance_nm.max(request.track_spacing(&net.name))
         + net.via_drill_nm
         + request.min_hole_to_hole_nm
         + request.min_hole_to_copper_nm;
@@ -662,7 +665,7 @@ fn own_places(request: &Request, net: &Net) -> Vec<Bounds> {
 }
 
 fn cut(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
-    match field.boards.get(&sizes(task.net)) {
+    match field.boards.get(&task.sizes()) {
         Some(board) => Grid::cut(board, link.range, &task.layers, WINDOW_NODES),
         None => Grid::build_large(
             field.bounds,
@@ -670,7 +673,7 @@ fn cut(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
             field.request.grid_nm,
             &task.layers,
             field.geometry,
-            task.net,
+            (task.net, task.track_spacing),
             WINDOW_NODES,
         ),
     }
@@ -706,7 +709,7 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) 
     let mut total = 0;
     let mut looked_at = 0;
     for (index, task) in tasks.iter_mut().enumerate() {
-        let on_board = field.boards.contains_key(&sizes(task.net));
+        let on_board = field.boards.contains_key(&task.sizes());
         for (link, row) in task.links.iter_mut().enumerate() {
             let size = crate::grid::grid_extent(
                 field.bounds,
@@ -749,7 +752,7 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) 
 fn widen(field: &Field<'_>, task: &mut Task<'_>, failed: &[usize]) {
     task.open = false;
     let reaches = reach(field.request);
-    let on_board = field.boards.contains_key(&sizes(task.net));
+    let on_board = field.boards.contains_key(&task.sizes());
     for &index in failed {
         let link = &mut task.links[index];
         if on_board && link.stage + 1 < reaches.len() {
@@ -925,8 +928,9 @@ fn prices(
             .iter()
             .position(|&layer| field.request.layers[layer] == *name)
     };
-    let mut add = |copper: &Copper, other: &Net, price: u32| {
-        let clearance = net.clearance_nm.max(other.clearance_nm);
+    let mut add = |copper: &Copper, other: &Task<'_>, price: u32| {
+        let clearance = net.clearance_nm.max(other.net.clearance_nm);
+        let track_gap = clearance.max(task.track_spacing).max(other.track_spacing);
         // visit_near uses a strict distance. Include touching copper at zero clearance.
         let reach = |width: i64, clearance: i64| {
             half_of(width)
@@ -939,7 +943,7 @@ fn prices(
         let around_via = |diameter, drill| field.request.via_clearance(clearance, diameter, drill);
         let own_via = around_via(net.via_diameter_nm, net.via_drill_nm);
         for track in &copper.tracks {
-            let tracks = reach(track.width_nm + net.width_nm, clearance);
+            let tracks = reach(track.width_nm + net.width_nm, track_gap);
             let via_reach = reach(track.width_nm + net.via_diameter_nm, own_via);
             let around = Bounds::between(track.start, track.end);
             if !window.intersects(around.grow(tracks.max(via_reach))) {
@@ -980,7 +984,7 @@ fn prices(
         if other != own
             && let Some(route) = route
         {
-            add(route, tasks[other].net, field.crossing);
+            add(route, &tasks[other], field.crossing);
         }
     }
     // Only nearby foreign copper counts as a crossing for future rounds. A via's
@@ -1036,10 +1040,12 @@ fn meet(
     (tracks_b, vias_b): Pieces<'_>,
 ) -> bool {
     let clearance = a.net.clearance_nm.max(b.net.clearance_nm);
+    let track_gap = clearance.max(a.track_spacing).max(b.track_spacing);
     let widest = |net: &Net| net.width_nm.max(net.via_diameter_nm);
     let around_via =
         |net: &Net| request.via_clearance(clearance, net.via_diameter_nm, net.via_drill_nm);
-    let copper = half_of(widest(a.net) + widest(b.net)) + around_via(a.net).max(around_via(b.net));
+    let copper = half_of(widest(a.net) + widest(b.net))
+        + around_via(a.net).max(around_via(b.net)).max(track_gap);
     let holes = half_of(a.net.via_drill_nm + b.net.via_drill_nm) + request.min_hole_to_hole_nm;
     if !a.window.grow(copper.max(holes)).intersects(b.window) {
         return false;
@@ -1058,7 +1064,7 @@ fn meet(
                 y.start,
                 y.end,
                 x.width_nm + y.width_nm,
-                clearance,
+                track_gap,
             )
     };
     let around = |via: &Via| request.via_clearance(clearance, via.diameter_nm, via.drill_nm);
@@ -1246,6 +1252,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extra_track_spacing_applies_between_tasks_only_for_two_tracks() {
+        let mut request = pair(3_100_000, 0, 0);
+        request.track_spacing_nm.insert("S0".into(), 3_000_000);
+        let [a, b] = [0, 1].map(|index| task(&request, index, &request.nets[index].groups));
+        assert_ne!(a.sizes(), b.sizes());
+        for (via_a, via_b) in [(false, false), (false, true), (true, false), (true, true)] {
+            let first = copper(a.net, via_a);
+            let second = copper(b.net, via_b);
+            assert_eq!(
+                meet(&request, &a, whole(&first), &b, whole(&second)),
+                !via_a && !via_b
+            );
+        }
+    }
+
     /// The board is cut into tiles, and only those that a net can reach are looked at.
     #[test]
     fn a_window_of_the_board_is_like_one_built_on_its_own() {
@@ -1274,14 +1296,22 @@ mod tests {
         let window = link.grow(request.grid_nm * (REACH[1] - REACH[0]));
         let board = Bounds::polygon(&request.outline);
         let never = Stop::default();
+        let sizes = task.sizes();
         let (free, _) = free(&request, &geometry, board, &[task], &never, 2);
-        let whole = &free[&sizes(net)];
+        let whole = &free[&sizes];
         assert_eq!([whole.width, whole.height], [2001, 2001]);
         assert_eq!(whole.edges[0], 0, "the far corner is not looked at");
         for part in [link, window] {
             let cut = Grid::cut(whole, part, &[0, 1], WINDOW_NODES).unwrap();
-            let alone =
-                Grid::build_large(board, part, 10_000, &[0, 1], &geometry, net, WINDOW_NODES);
+            let alone = Grid::build_large(
+                board,
+                part,
+                10_000,
+                &[0, 1],
+                &geometry,
+                geometry.track_rules(net),
+                WINDOW_NODES,
+            );
             assert_eq!(cut.edges, alone.unwrap().edges);
         }
     }

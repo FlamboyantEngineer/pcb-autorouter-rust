@@ -32,11 +32,21 @@
 | Field | Meaning |
 | --- | --- |
 | `tracks`, `vias` | New ones, as in the board |
+| `ground_vias` | [Ground connection results](STITCHING.md) after the last refill, omitted when empty. New barrels are also in `vias` |
 | `moves` | Tracks and vias of the board that shifted, as in a reply; `track:3` is the one with the number 3 |
 | `fills` | `{"zone":…,"fill":…}` for each pour whose fill is another one now |
 | `open` | `{"net":…,"name":…,"reason":…,"message":…}` for each chosen net that is not connected |
 | `mended` | Nets that got copper because a new track parted their pour |
 | `unmatched` | Names in the options that no net has |
+
+## Measurements
+
+- **AR-PRG-10** With `--pin-distance` the input holds a board and two names in `from` and `to`.
+  The answer has `version` 1 and the [pin measurement](DISTANCES.md) fields `pads`, `geometry`
+  and `routed`. No job or outline is needed. A failed lookup gives the error code `board`.
+- **AR-PRG-11** With `--crosstalk` the input holds a `request`, positive `gap_nm` and nonnegative
+  `min_parallel_nm`. The program routes it as in AR-PRG-1 and returns both `reply` and
+  `exposures` as in [AR-XT-6](CROSSTALK.md). Bad thresholds give the error code `invalid`.
 
 ## Environment
 
