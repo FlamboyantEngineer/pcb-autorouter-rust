@@ -302,6 +302,32 @@ impl Joined {
     }
 }
 
+/// A shortcut can cut through a pour of another net. Compare all original
+/// pad islands after filling both versions under the same rules.
+#[cfg(feature = "edit")]
+pub(super) fn preserves_connections(
+    before: &Board,
+    after: &mut Board,
+    options: &BoardOptions,
+) -> Result<bool, Error> {
+    let mut original = before.clone();
+    fill_pours(&mut original, options)?;
+    fill_pours(after, options)?;
+    let before = Joined::new(&original, options);
+    let after = Joined::new(after, options);
+    let mut islands = BTreeMap::new();
+    for (pad, piece) in before.pads {
+        let Some(&now) = after.pads.get(&pad) else {
+            return Ok(false);
+        };
+        let next = after.islands[now];
+        if *islands.entry(before.islands[piece]).or_insert(next) != next {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A board with new copper and filled pours.
 struct State {
     copper: Copper,

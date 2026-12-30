@@ -120,6 +120,14 @@ against the board and the other routes. `Plan::apply` uses the simpler tracks au
 For a plain `Request`, set `optimize = true` and call `reply.apply_quality_routes()` to use the alternatives.
 `reply.metrics.optimization` gives the bend counts and lengths before and after.
 
+For tracks already on a board, enable `edit` and call `board::optimize_tracks(&snapshot, &options, &cancel)`.
+Choose whole nets with `options.nets`. The router looks for shortcuts on connected signals and keeps vias
+in place. It can preserve original coordinates at 1 nm resolution unless you supply an explicit `track_grid`.
+Differential pairs and nets with length rules keep their routes. The router skips optimization when an
+enabled length rule has ambiguous or unresolved scope. The result gives the measurements
+before and after in `improved` and a reason for each net in `skipped`. Review the proposed `changes` with
+`ecad_edit::preview` before applying them with `ecad_edit::run` on the same snapshot.
+
 Choose the nets of each call to route in the order you want, and make pours between two calls:
 
 ```rust

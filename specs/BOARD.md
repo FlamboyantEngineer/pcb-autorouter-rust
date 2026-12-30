@@ -142,6 +142,21 @@ The module `board` (feature `board`, on by default) makes a request from a board
   covers them and the holes stay open.
 - **AR-BRD-34** `Plan::bonds` names the nets that are routed together or not at all.
 
+## Tracks already on the board
+
+With the feature `edit`, `board::optimize_tracks` proposes changes to an `ecad_edit::Snapshot`.
+
+- **AR-BRD-52** `BoardOptions::nets` chooses the signals to simplify. Only complete ordinary signals are eligible.
+  Differential pairs, nets with length rules and tracks without an editable ID keep their copper.
+  An enabled length rule with an ambiguous or unresolved scope prevents optimization.
+- **AR-BRD-53** A shortcut must preserve the connections and clearances of the route. It may replace straight
+  track segments by ID. Vias keep their position, size, layers and ID. A simpler route has fewer bends,
+  fewer tracks or less length without increasing any of the three. The pass can preserve original
+  coordinates at 1 nm resolution unless the caller specifies `track_grid`.
+- **AR-BRD-54** The snapshot stays unchanged. `TrackOptimization::changes` holds the edits for the caller to
+  preview or apply. For each improved net, `improved` has its `QualityMetrics` before and after. For each
+  other selected net, `skipped` gives the reason. Cancellation returns `Error::Cancelled` without partial edits.
+
 ## Boards that change meanwhile
 
 With the feature `edit`. How changes are merged is specified by `ecad-edit` in pcb-viewer-rust.

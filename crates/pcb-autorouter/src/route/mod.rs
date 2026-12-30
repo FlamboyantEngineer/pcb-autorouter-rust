@@ -53,7 +53,7 @@ const SIGNAL_WINDOW_LIMIT: usize = 512;
 /// Grid nodes of all tries of a net. In the second round a try gets what is left of them.
 const NET_NODES: usize = 60_000_000;
 /// Ideas that the clean-up checks in one job. One takes some microseconds.
-const CLEANUP_PROBES: usize = 20_000;
+pub(crate) const CLEANUP_PROBES: usize = 20_000;
 const GPU_DIAGNOSTIC_EXPANSIONS: u64 = 4096;
 const NOT_REACHED: &str = "the job ended before this net was done";
 mod circuit;
