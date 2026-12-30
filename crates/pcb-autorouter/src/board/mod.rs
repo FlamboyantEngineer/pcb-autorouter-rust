@@ -1171,7 +1171,7 @@ impl<'a> Planner<'a> {
         }
         let chosen: BTreeSet<NetId> = match self.options.connection {
             Some(pads) => [self.connected_net(pads)?].into(),
-            None => self.options.chosen(self.board).into_iter().collect(),
+            None => self.options.nets.find(self.board, &self.kinds),
         };
         let beside_ground = if self.options.fast_beside_ground {
             self.beside_ground()
