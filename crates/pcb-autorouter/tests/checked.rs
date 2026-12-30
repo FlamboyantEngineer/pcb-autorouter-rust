@@ -1,39 +1,22 @@
 //! Routing with a look at the pours afterwards (`specs/CHECKED.md`).
 #![cfg(feature = "board")]
 
-use ecad_model::Point;
-use ecad_model::board::{Board, LengthRule, LengthRuleKind, Net, Pad, PadShape};
-use ecad_model::geometry::{Contour, Size, mm};
-use ecad_model::layer::{Layer, LayerSpan};
+pub mod board_fixture;
+
+use board_fixture::{blank, pad, top_only};
+use ecad_model::board::{Board, LengthRule, LengthRuleKind};
+use ecad_model::geometry::mm;
+use ecad_model::layer::Layer;
 use pcb_autorouter::board::{
     BoardError, BoardOptions, OpenReason, Plan, Pour, Routed, add_pours, fill_pours, route_board,
     route_board_with,
 };
 use pcb_autorouter::{CancelToken, Error, Failure, Progress, Router};
 
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        net: Some(net),
-        ..Pad::default()
-    }
-}
-
 /// A ground pour on top joins the pads at the left and at the right. A runs from the lower edge to the upper one
 /// between them. B stays at the left.
 fn board() -> Board {
-    let mut board = Board {
-        copper_layer_count: 2,
-        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: ["GND", "A", "B"].map(Net::new).into(),
-        ..Board::default()
-    };
+    let mut board = blank(&["GND", "A", "B"], 2);
     board.pads = vec![
         pad(0, 5.0, 5.0),
         pad(0, 15.0, 5.0),
@@ -46,13 +29,6 @@ fn board() -> Board {
     add_pours(&mut board, &[Pour::plane(Layer::TOP_COPPER, 0)], &options).unwrap();
     fill_pours(&mut board, &options).unwrap();
     board
-}
-
-fn top_only() -> BoardOptions {
-    BoardOptions {
-        routing_layers: Some(vec![Layer::TOP_COPPER]),
-        ..BoardOptions::default()
-    }
 }
 
 /// Names of the nets that are still open.

@@ -1,125 +1,28 @@
 //! Plans for odd and large boards (`specs/BOARD.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
+
 use std::time::{Duration, Instant};
 
+use board_fixture::{blank, drill, filled, hole_pad, pad, top_only, track, zone};
 use ecad_model::Point;
 use ecad_model::board::*;
 use ecad_model::geometry::{Contour, Polygon, Shape, Size, Stroke, mm};
-use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::layer::Layer;
 use pcb_autorouter::board::*;
 use pcb_autorouter::{Error, LengthStatus, route};
 
-fn blank(nets: &[&str], layers: u8) -> Board {
-    Board {
-        copper_layer_count: layers,
-        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets.iter().map(|name| Net::new(*name)).collect(),
-        ..Board::default()
-    }
-}
-
-const TOP: LayerSpan = LayerSpan {
-    from: Layer::TOP_COPPER,
-    to: Layer::TOP_COPPER,
-};
-
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(TOP),
-        net: Some(net),
-        ..Pad::default()
-    }
-}
-
-fn drill(diameter: f64) -> Drill {
-    Drill {
-        diameter: mm(diameter),
-        plated: true,
-        ..Drill::default()
-    }
-}
-
-fn hole_pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        kind: PadKind::ThroughHole,
-        size: Size::new(mm(1.0), mm(1.0)),
-        copper: Some(LayerSpan::THROUGH),
-        drill: Some(drill(0.5)),
-        ..pad(net, x, y)
-    }
-}
-
-fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
-    Track {
-        layer: Layer::TOP_COPPER,
-        width: mm(0.2),
-        shape: Shape::Line {
-            start: Point::from_mm(from[0], from[1]),
-            end: Point::from_mm(to[0], to[1]),
-        },
-        net: Some(net),
-        component: None,
-        id: None,
-    }
-}
-
 fn via(net: usize, x: f64, y: f64) -> Via {
     Via {
-        position: Point::from_mm(x, y),
-        diameter: mm(0.6),
-        drill: mm(0.3),
-        span: LayerSpan::THROUGH,
         net: Some(net),
-        mask: [ViaMask::Covered; 2],
-        layer_diameters: Vec::new(),
-        protection: ViaProtection::default(),
-        component: None,
-        id: None,
-    }
-}
-
-fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
-    Zone {
-        settings: None,
-        layer,
-        net,
-        outline: Contour::rect(
-            Point::from_mm(min[0], min[1]),
-            Point::from_mm(max[0], max[1]),
-        ),
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
-        keepout: None,
-        component: None,
-        name: None,
-        id: None,
-    }
-}
-
-fn top_only() -> BoardOptions {
-    BoardOptions {
-        routing_layers: Some(vec![Layer::TOP_COPPER]),
-        ..BoardOptions::default()
+        ..Via::new(Point::from_mm(x, y), mm(0.6), mm(0.3))
     }
 }
 
 fn job(plan: &Plan) -> Vec<&str> {
     let nets = plan.request.nets.iter();
     nets.map(|net| net.name.as_str()).collect()
-}
-
-fn filled(zone: &Zone, x: f64, y: f64) -> bool {
-    use ecad_model::outline::point_in_polygon;
-    let at = Point::from_mm(x, y);
-    zone.fill.iter().any(|part| {
-        let within = |contour: &Contour| point_in_polygon(at, &contour.flatten(100.0));
-        within(&part.outline) && !part.holes.iter().any(within)
-    })
 }
 
 fn big(layers: u8) -> Board {

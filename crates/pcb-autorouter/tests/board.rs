@@ -1,73 +1,21 @@
 //! Boards of `ecad-model` in, tracks and vias out (`specs/BOARD.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
 mod demo;
 
+use board_fixture::{pad, shift_board, shift_options, track, zone};
 use ecad_model::Point;
 use ecad_model::board::{
-    Board, Drill, Graphic, KeepOut, LengthRule, LengthRuleKind, Net, Pad, PadShape, Track, Via,
-    Zone,
+    Board, Drill, Graphic, KeepOut, LengthRule, LengthRuleKind, Track, Via, Zone,
 };
-use ecad_model::geometry::{Contour, Shape, Size, Stroke, mm};
+use ecad_model::geometry::{Contour, Shape, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::{BoardError, BoardOptions, Movable, NetRule, Pairs, Plan};
 use pcb_autorouter::{Error, Fanout, LengthStatus, PairStatus, Pass, route};
 
-/// A 20 by 10 mm board with two layers and nets by these names.
 fn blank(nets: &[&str]) -> Board {
-    Board {
-        copper_layer_count: 2,
-        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets.iter().map(|name| Net::new(*name)).collect(),
-        ..Board::default()
-    }
-}
-
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        net: Some(net),
-        ..Pad::default()
-    }
-}
-
-fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
-    Track {
-        layer: Layer::TOP_COPPER,
-        width: mm(0.2),
-        shape: Shape::Line {
-            start: Point::from_mm(from[0], from[1]),
-            end: Point::from_mm(to[0], to[1]),
-        },
-        net: Some(net),
-        component: None,
-        id: None,
-    }
-}
-
-fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
-    Zone {
-        settings: None,
-        layer,
-        net,
-        outline: Contour::rect(
-            Point::from_mm(min[0], min[1]),
-            Point::from_mm(max[0], max[1]),
-        ),
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
-        keepout: None,
-        component: None,
-        name: None,
-        id: None,
-    }
+    board_fixture::blank(nets, 2)
 }
 
 /// Routes the board and returns the names of the nets that are still open.
@@ -635,55 +583,14 @@ fn only_two_pads_are_connected() {
 
 #[test]
 fn copper_that_may_shift_makes_room() {
-    let mut board = blank(&["A", "B"]);
-    board.pads = vec![
-        pad(0, 2.0, 5.0),
-        pad(0, 18.0, 5.0),
-        pad(1, 2.0, 9.0),
-        pad(1, 18.0, 9.0),
-    ];
-    // No way around the pads of B.
-    board.outlines = vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 9.8))];
-    // B dips so low that A does not fit between it and the keep-out below.
-    let way = [[2.0, 9.0], [5.0, 6.0], [5.8, 5.2], [14.2, 5.2], [18.0, 9.0]];
-    board.tracks = way
-        .windows(2)
-        .map(|ends| Track {
-            layer: Layer::TOP_COPPER,
-            width: mm(0.2),
-            shape: Shape::Line {
-                start: Point::from_mm(ends[0][0], ends[0][1]),
-                end: Point::from_mm(ends[1][0], ends[1][1]),
-            },
-            net: Some(1),
-            component: None,
-            id: None,
-        })
-        .collect();
-    board.zones.push(Zone {
-        keepout: Some(KeepOut {
-            tracks: true,
-            vias: true,
-            ..KeepOut::default()
-        }),
-        ..zone(None, Layer::TOP_COPPER, [6.0, 0.0], [14.0, 4.7])
-    });
-    let options = |movable| BoardOptions {
-        nets: vec![0].into(),
-        routing_layers: Some(vec![Layer::TOP_COPPER]),
-        movable,
-        ..BoardOptions::default()
-    };
-    let fixed = Plan::new(&board, &options(None)).unwrap();
+    let mut board = shift_board([2.0, 18.0], KeepOut::ALL);
+    let mut options = shift_options();
+    let movable = options.movable.take();
+    let fixed = Plan::new(&board, &options).unwrap();
     assert_eq!(route(&fixed.request).unwrap().unresolved.len(), 1);
 
-    let movable = Movable {
-        nets: vec![1].into(),
-        region: None,
-        distance: mm(2.0),
-    };
     let mut checked = board.clone();
-    let options = options(Some(movable));
+    options.movable = movable;
     let routed = pcb_autorouter::board::route_board(&mut checked, &options).unwrap();
     assert_eq!(routed.open, []);
     let plan = Plan::new(&board, &options).unwrap();

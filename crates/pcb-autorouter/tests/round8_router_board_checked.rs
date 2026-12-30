@@ -1,95 +1,17 @@
 //! What a routed board looks like: holes, shifted copper and pours (`specs/BOARD.md`, `specs/CHECKED.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
+
+use board_fixture::{
+    blank, drill, filled, hole_pad, pad, shift_options, shift_with_pours_allowed, zone,
+};
 use ecad_model::Point;
 use ecad_model::board::*;
-use ecad_model::geometry::{Contour, Polygon, Shape, Size, mm};
+use ecad_model::geometry::{Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan};
 use pcb_autorouter::board::*;
 use pcb_autorouter::route;
-
-fn blank(nets: &[&str], layers: u8) -> Board {
-    Board {
-        copper_layer_count: layers,
-        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 10.0))],
-        nets: nets.iter().map(|name| Net::new(*name)).collect(),
-        ..Board::default()
-    }
-}
-
-const TOP: LayerSpan = LayerSpan {
-    from: Layer::TOP_COPPER,
-    to: Layer::TOP_COPPER,
-};
-
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(TOP),
-        net: Some(net),
-        ..Pad::default()
-    }
-}
-
-fn drill(diameter: f64) -> Drill {
-    Drill {
-        diameter: mm(diameter),
-        plated: true,
-        ..Drill::default()
-    }
-}
-
-fn hole_pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        kind: PadKind::ThroughHole,
-        size: Size::new(mm(1.0), mm(1.0)),
-        copper: Some(LayerSpan::THROUGH),
-        drill: Some(drill(0.5)),
-        ..pad(net, x, y)
-    }
-}
-
-fn track(net: usize, from: [f64; 2], to: [f64; 2]) -> Track {
-    Track {
-        layer: Layer::TOP_COPPER,
-        width: mm(0.2),
-        shape: Shape::Line {
-            start: Point::from_mm(from[0], from[1]),
-            end: Point::from_mm(to[0], to[1]),
-        },
-        net: Some(net),
-        component: None,
-        id: None,
-    }
-}
-
-fn zone(net: Option<usize>, layer: Layer, min: [f64; 2], max: [f64; 2]) -> Zone {
-    Zone {
-        settings: None,
-        layer,
-        net,
-        outline: Contour::rect(
-            Point::from_mm(min[0], min[1]),
-            Point::from_mm(max[0], max[1]),
-        ),
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
-        keepout: None,
-        component: None,
-        name: None,
-        id: None,
-    }
-}
-
-fn top_only() -> BoardOptions {
-    BoardOptions {
-        routing_layers: Some(vec![Layer::TOP_COPPER]),
-        ..BoardOptions::default()
-    }
-}
 
 fn line(track: &Track) -> [Point; 2] {
     match track.shape {
@@ -118,15 +40,6 @@ fn sides(fill: &[Polygon]) -> Vec<[Point; 2]> {
             ring.into_iter().zip(next).map(|(a, b)| [a, b])
         })
         .collect()
-}
-
-fn filled(zone: &Zone, x: f64, y: f64) -> bool {
-    use ecad_model::outline::point_in_polygon;
-    let at = Point::from_mm(x, y);
-    zone.fill.iter().any(|part| {
-        let within = |contour: &Contour| point_in_polygon(at, &contour.flatten(100.0));
-        within(&part.outline) && !part.holes.iter().any(within)
-    })
 }
 
 /// From the hole of the last pad, a circle, to the nearest track.
@@ -207,46 +120,14 @@ fn a_slot_that_is_longer_than_its_land_is_in_the_way_on_that_side() {
     assert!(hole.polygon.iter().any(|at| at[0] >= mm(12.0)));
 }
 
-/// A track of B beside the only way for A, which it can leave.
 fn shift_board() -> Board {
-    let mut board = blank(&["A", "B", "GND"], 2);
-    // Too low for A to pass above the pads of B, with exactly the clearance.
-    board.outlines = vec![Contour::rect(Point::ZERO, Point::from_mm(20.0, 9.8))];
-    board.pads = vec![
-        pad(0, 0.9, 5.0),
-        pad(0, 19.1, 5.0),
-        pad(1, 2.0, 9.0),
-        pad(1, 18.0, 9.0),
-        pad(2, 2.2, 6.8),
-        pad(2, 3.0, 2.0),
-    ];
-    let way = [[2.0, 9.0], [5.0, 6.0], [5.8, 5.2], [14.2, 5.2], [18.0, 9.0]];
-    let ends = way.windows(2);
-    board.tracks = ends.map(|ends| track(1, ends[0], ends[1])).collect();
-    board.zones = vec![
-        Zone {
-            keepout: Some(KeepOut {
-                tracks: true,
-                vias: true,
-                ..KeepOut::NONE
-            }),
-            ..zone(None, Layer::TOP_COPPER, [6.0, 0.0], [14.0, 4.7])
-        },
-        zone(Some(2), Layer::TOP_COPPER, [0.0, 0.0], [20.0, 10.0]),
-    ];
+    let mut board = shift_with_pours_allowed();
+    board.nets.push(Net::new("GND"));
+    board.pads.extend([pad(2, 2.2, 6.8), pad(2, 3.0, 2.0)]);
     board
-}
-
-fn shift_options() -> BoardOptions {
-    BoardOptions {
-        nets: vec![0].into(),
-        movable: Some(Movable {
-            nets: vec![1].into(),
-            region: None,
-            distance: mm(2.0),
-        }),
-        ..top_only()
-    }
+        .zones
+        .push(zone(Some(2), Layer::TOP_COPPER, [0.0, 0.0], [20.0, 10.0]));
+    board
 }
 
 /// The least space between the tracks of B and the ground.

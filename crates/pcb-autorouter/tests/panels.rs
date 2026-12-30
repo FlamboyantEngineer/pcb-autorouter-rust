@@ -1,11 +1,13 @@
 //! Boards with several outlines or none (`specs/BOARD.md`, `specs/POURS.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
+
+use board_fixture::pad;
 use ecad_model::Point;
-use ecad_model::board::{Board, Net, Pad, PadShape, Zone};
-use ecad_model::geometry::{Contour, Size, mm};
-use ecad_model::layer::{Layer, LayerSpan};
-use ecad_model::outline::point_in_polygon;
+use ecad_model::board::{Board, Net, Zone};
+use ecad_model::geometry::{Contour, mm};
+use ecad_model::layer::Layer;
 use pcb_autorouter::Error;
 use pcb_autorouter::board::{
     BoardError, BoardOptions, Plan, Pour, add_pours, fill_pours, route_board,
@@ -13,20 +15,6 @@ use pcb_autorouter::board::{
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Contour {
     Contour::rect(Point::from_mm(x0, y0), Point::from_mm(x1, y1))
-}
-
-fn pad(net: usize, x: f64, y: f64) -> Pad {
-    Pad {
-        position: Point::from_mm(x, y),
-        shape: PadShape::Rect,
-        size: Size::new(mm(1.0), mm(0.6)),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        net: Some(net),
-        ..Pad::default()
-    }
 }
 
 /// Two boards of 20 x 10 mm with 5 mm between them. The nets `A` and `GND` are on both.
@@ -49,26 +37,16 @@ fn panel() -> Board {
 
 fn pour(outline: Contour) -> Zone {
     Zone {
-        settings: None,
-        layer: Layer::BOTTOM_COPPER,
         net: Some(1),
-        outline,
-        holes: Vec::new(),
-        fill: Vec::new(),
-        priority: 0,
-        keepout: None,
-        component: None,
-        name: None,
-        id: None,
+        ..Zone::new(Layer::BOTTOM_COPPER, outline)
     }
 }
 
-/// Whether the fill of any pour has a place.
 fn filled(board: &Board, x: f64, y: f64) -> bool {
-    let at = Point::from_mm(x, y);
-    let mut fills = board.zones.iter().flat_map(|zone| &zone.fill);
-    let inside = |ring: &Contour| point_in_polygon(at, &ring.flatten(100.0));
-    fills.any(|area| inside(&area.outline) && !area.holes.iter().any(inside))
+    board
+        .zones
+        .iter()
+        .any(|zone| board_fixture::filled(zone, x, y))
 }
 
 /// AR-PR-11

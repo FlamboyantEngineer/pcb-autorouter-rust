@@ -78,6 +78,7 @@ struct PadName {
     number: String,
     /// Footprint coordinates for a pad on a part, board coordinates otherwise.
     at: Point,
+    require_place: bool,
 }
 
 impl PadName {
@@ -94,7 +95,20 @@ impl PadName {
             part,
             number: pad.number.clone(),
             at,
+            require_place: pad.component.is_none(),
         })
+    }
+
+    fn endpoint(on: &Snapshot, index: usize) -> Option<Self> {
+        let mut name = Self::of(on, index)?;
+        let pads = &on.board.pads;
+        // Check the original board: after one land disappears its sibling may look unique.
+        if let Some(part) = pads[index].component {
+            name.require_place = pads.iter().enumerate().any(|(i, other)| {
+                i != index && other.component == Some(part) && other.number == name.number
+            });
+        }
+        Some(name)
     }
 
     fn find(&self, on: &Snapshot) -> Option<usize> {
@@ -114,7 +128,8 @@ impl PadName {
         });
         let far = |i: usize| board.pads[i].position.distance(at);
         let nearest = same.min_by(|&a, &b| far(a).total_cmp(&far(b)));
-        nearest.filter(|&i| self.part.is_some() || far(i) < 1000.0)
+        // Allow less than 1 µm of rounding when the source transforms coordinates.
+        nearest.filter(|&i| !self.require_place || far(i) < 1_000.0)
     }
 }
 
@@ -218,7 +233,9 @@ impl Named {
             outline: (options.outline)
                 .and_then(|outline| board.outlines.get(outline))
                 .map(|outline| outline.bbox().center()),
-            connection: options.connection.map(|ends| ends.map(|i| pad(&i))),
+            connection: options
+                .connection
+                .map(|ends| ends.map(|i| PadName::endpoint(on, i))),
             vias_in_pads: options.vias_in_pads.iter().filter_map(pad).collect(),
             capacitors: capacitors
                 .filter_map(|[a, b]| Some([pad(a)?, pad(b)?]))
@@ -799,6 +816,27 @@ mod tests {
         on.board.pads[2].position = Point::from_mm(3.0, 5.0);
         on.board.pads.swap(0, 2);
         assert_eq!(named.on(&on, &options).unwrap().connection, Some([2, 1]));
+
+        let part = &mut on.board.components[0];
+        part.position = Point::from_mm(7.0, 8.0);
+        part.side = ecad_model::layer::Side::Bottom;
+        part.rotation = 45.0;
+        for (i, y) in [(0, 2.5), (2, -2.5)] {
+            on.board.pads[i].position = part.local_to_board(Point::from_mm(0.0, y));
+        }
+        assert_eq!(named.on(&on, &options).unwrap().connection, Some([2, 1]));
+
+        // The other land still has the right pad number and net.
+        on.board.pads.remove(2);
+        assert!(matches!(
+            named.on(&on, &options),
+            Err(Error::Board(BoardError::ConnectionGone))
+        ));
+
+        // A number that was unique from the start still identifies a repositioned pad.
+        let named = Named::new(&options, &on);
+        on.board.pads[0].position = Point::from_mm(7.0, 7.0);
+        assert_eq!(named.on(&on, &options).unwrap().connection, Some([0, 1]));
     }
 
     /// AR-BRD-29
