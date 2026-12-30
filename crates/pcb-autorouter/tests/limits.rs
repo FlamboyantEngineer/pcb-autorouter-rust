@@ -9,10 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use pcb_autorouter::{
-    CancelToken, DifferentialPair, Error, Failure, Net, PairFailure, Pass, Progress, Reply,
-    Request, Router,
+    CancelToken, Error, Failure, Net, PairFailure, Pass, Progress, Reply, Request, Router,
 };
-use round8_router_search_support::{F, MM, board, net, terminal, two_gaps, violations};
+use round8_router_search_support::{F, MM, board, net, pair, terminal, two_gaps, violations};
 
 /// Nets with nothing in their way: each goes from the left to the right and a bit up.
 fn rows(count: usize) -> Request {
@@ -23,23 +22,6 @@ fn rows(count: usize) -> Request {
         let name = format!("N{index:02}");
         request.nets.push(net(&name, Pass::Other, ends));
     }
-    request
-}
-
-fn pair() -> Request {
-    let mut request = board(40 * MM, 20 * MM, 2);
-    for (index, name) in ["P", "N"].into_iter().enumerate() {
-        let y = 5 * MM + index as i64 * 400_000;
-        let ends = vec![terminal(5 * MM, y, F), terminal(35 * MM, y, F)];
-        request.nets.push(net(name, Pass::Fast, ends));
-    }
-    request.differential_pairs.push(DifferentialPair {
-        id: "PN".to_owned(),
-        positive_net: "P".to_owned(),
-        negative_net: "N".to_owned(),
-        gap_nm: 200_000,
-        ..DifferentialPair::default()
-    });
     request
 }
 

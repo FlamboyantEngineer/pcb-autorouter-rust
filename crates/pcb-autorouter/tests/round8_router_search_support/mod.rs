@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use pcb_autorouter::{
-    Decoupling, Drill, Fanout, Net, Obstacle, Pass, Point, RefillRisk, Reply, Request, Terminal,
-    route,
+    Decoupling, DifferentialPair, Drill, Fanout, Net, Obstacle, Pass, Point, RefillRisk, Reply,
+    Request, Terminal, route,
 };
 
 pub const MM: i64 = 1_000_000;
@@ -52,6 +52,23 @@ pub fn net(name: &str, pass: Pass, ends: Vec<Terminal>) -> Net {
         groups: ends.into_iter().map(|end| vec![end]).collect(),
         ..Net::default()
     }
+}
+
+pub fn pair() -> Request {
+    let mut request = board(40 * MM, 20 * MM, 2);
+    for (index, name) in ["P", "N"].into_iter().enumerate() {
+        let y = 5 * MM + index as i64 * 400_000;
+        let ends = vec![terminal(5 * MM, y, F), terminal(35 * MM, y, F)];
+        request.nets.push(net(name, Pass::Fast, ends));
+    }
+    request.differential_pairs.push(DifferentialPair {
+        id: "PN".to_owned(),
+        positive_net: "P".to_owned(),
+        negative_net: "N".to_owned(),
+        gap_nm: 200_000,
+        ..DifferentialPair::default()
+    });
+    request
 }
 
 pub fn obstacle(net: &str, layer: &str, polygon: Vec<Point>) -> Obstacle {

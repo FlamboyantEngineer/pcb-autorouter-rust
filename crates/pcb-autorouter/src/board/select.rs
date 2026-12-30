@@ -391,36 +391,30 @@ pub(super) fn is_fast(board: &Board, net: NetId) -> bool {
 }
 
 /// Whether a text fits a pattern with `*` and `?`.
-pub(super) fn matches(pattern: &str, text: &str) -> bool {
+pub(super) fn matches(mut pattern: &str, mut text: &str) -> bool {
     if !pattern.contains(['*', '?']) {
         return pattern == text;
     }
-    let (pattern, text): (Vec<char>, Vec<char>) =
-        (pattern.chars().collect(), text.chars().collect());
-    let (mut at, mut from) = (0, 0);
-    // Where the last star is, and the text it stands for so far.
-    let mut star: Option<(usize, usize)> = None;
-    while from < text.len() {
-        match pattern.get(at) {
-            Some('*') => {
-                star = Some((at, from));
-                at += 1;
-            }
-            Some(&c) if c == '?' || c == text[from] => {
-                at += 1;
-                from += 1;
-            }
-            _ => {
-                let Some((position, end)) = star else {
-                    return false;
-                };
-                star = Some((position, end + 1));
-                at = position + 1;
-                from = end + 1;
-            }
+    let mut retry = None;
+    while let Some(c) = text.chars().next() {
+        let next = &text[c.len_utf8()..];
+        if let Some(rest) = pattern.strip_prefix('*') {
+            // Try the empty match first. On a mismatch, extend this star by one character.
+            retry = Some((pattern, next));
+            pattern = rest;
+        } else if let Some(rest) = pattern
+            .strip_prefix('?')
+            .or_else(|| pattern.strip_prefix(c))
+        {
+            pattern = rest;
+            text = next;
+        } else if let Some(saved) = retry {
+            (pattern, text) = saved;
+        } else {
+            return false;
         }
     }
-    pattern[at..].iter().all(|&c| c == '*')
+    pattern.trim_start_matches('*').is_empty()
 }
 
 #[cfg(test)]
@@ -511,6 +505,52 @@ mod tests {
             ("d0", "D0", false),
         ] {
             assert_eq!(matches(pattern, text), expected, "{pattern} {text}");
+        }
+    }
+
+    /// AR-BRD-15
+    #[test]
+    fn wildcard_choices_agree_with_trying_every_star_length() {
+        fn fits(pattern: &[char], text: &[char]) -> bool {
+            match pattern {
+                [] => text.is_empty(),
+                ['*', rest @ ..] => (0..=text.len()).any(|i| fits(rest, &text[i..])),
+                [c, rest @ ..] => text
+                    .split_first()
+                    .is_some_and(|(head, tail)| (*c == '?' || c == head) && fits(rest, tail)),
+            }
+        }
+
+        let mut words = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..4 {
+            let end = words.len();
+            for i in start..end {
+                for c in ['a', 'Ω', '*', '?'] {
+                    words.push(format!("{}{c}", words[i]));
+                }
+            }
+            start = end;
+        }
+        for names in words.chunks(9) {
+            let board = Board {
+                nets: names.iter().map(Net::new).collect(),
+                ..Board::default()
+            };
+            let texts: Vec<Vec<char>> = names.iter().map(|s| s.chars().collect()).collect();
+            for word in &words {
+                let pattern: Vec<_> = word.chars().collect();
+                let expected: Vec<_> = texts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, text)| fits(&pattern, text).then_some(i))
+                    .collect();
+                assert_eq!(
+                    NetSelect::Name(word.clone()).nets(&board),
+                    expected,
+                    "{word:?} {names:?}"
+                );
+            }
         }
     }
 }

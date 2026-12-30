@@ -187,7 +187,8 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   Without an ID the designator and place decide. Lands sharing a pad number are distinguished by their
   position within the footprint, including after a move, rotation or flip. When a pad of `connection`
   is gone or no longer belongs to the chosen net, that is an error. A surviving land cannot
-  replace a missing one with the same number. A pad whose number was unique on its part may move within it.
+  replace a missing one with the same number. A retry drops a via permission or explicit capacitor pair
+  that referred to the missing land. A pad whose number was unique on its part may move within it.
 - **AR-BRD-35** `Autoroute::settle` takes what became of the changes. A chosen net is in `open` too when its new copper is
   in a conflict that is left, or when all changes were taken back, with that as the reason. A net that somebody else completed
   meanwhile is not. After `ecad_edit::preview` it says the same of what a run would do.
