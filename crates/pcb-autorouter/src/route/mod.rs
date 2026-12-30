@@ -1169,6 +1169,7 @@ impl Job {
                 result.reason = Some(PairFailure::PairLengthOrSkewUnmet);
             }
         }
+        let mut final_position = None;
         // One net's copper can go back only after that of another, so ask again after each step.
         for _ in 0..MOVEMENT_JOB_LIMIT {
             // All copper first, then that of each net, then a few steps on the way back.
@@ -1180,6 +1181,9 @@ impl Job {
                 });
             let Some(candidate) = cleanup else { break };
             moves = candidate.moves;
+            if request.ground_vias.is_some() {
+                final_position = Some(candidate.request);
+            }
         }
         let backend = if self.gpu.is_some() {
             Backend::Gpu
@@ -1221,6 +1225,7 @@ impl Job {
             backend,
             tracks: Vec::new(),
             vias: Vec::new(),
+            ground_vias: Vec::new(),
             unresolved: Vec::new(),
             displaced_tracks: self.displaced.tracks,
             displaced_vias: self.displaced.vias,
@@ -1281,6 +1286,13 @@ impl Job {
                     blockers: self.evidence[index].blockers(request),
                     islands,
                 });
+            }
+        }
+        if request.ground_vias.is_some() {
+            let layout = final_position.as_ref().unwrap_or(active.request);
+            crate::stitch::finish(layout, &mut reply, &self.stop);
+            if self.stop.cancelled() {
+                return Err(Error::Cancelled);
             }
         }
         reply.metrics.elapsed_ms = started.elapsed().as_millis();
@@ -2432,6 +2444,10 @@ fn optimize_routes(
             || net.pass != Pass::Other
             || !net.decoupling.is_empty()
             || request.protected_nets.contains(&net.name)
+            || request
+                .ground_vias
+                .as_ref()
+                .is_some_and(|rule| rule.net == net.name)
             || request.has_length(&net.name)
             || copper.tracks.is_empty()
         {

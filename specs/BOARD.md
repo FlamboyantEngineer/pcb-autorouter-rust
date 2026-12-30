@@ -107,6 +107,11 @@ The module `board` (feature `board`, on by default) makes a request from a board
   does not count then. `BoardOptions::connect` finds the two pads by names such as `U1.3`: of several with one name the
   nearest two on one net. `connect_pads` takes candidate pad indices for each end, ignoring missing pads and nets.
   Both leave the options unchanged when no pair qualifies. Pads that are connected already give an empty job.
+  Compare squared distances exactly, keeping the first pair on a tie. The separate
+  [pin measurement](DISTANCES.md) can also compare pads on different nets.
+- **AR-BRD-55** `track_spacing_nm` sets [extra spacing](CROSSTALK.md) by exact net name.
+  `ground_vias` selects [return vias and fences](STITCHING.md), including along existing
+  tracks. Each named ground or fence net must identify one board net.
 - **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#making-room), in a
   region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
   the pads to connect are taken.

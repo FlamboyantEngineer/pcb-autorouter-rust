@@ -1,8 +1,10 @@
 //! Pairs that bend, change layer and get equal lengths.
 
+use std::collections::BTreeMap;
+
 use pcb_autorouter::{
-    Backend, DifferentialPair, LengthMatch, LengthStatus, Net, Obstacle, Pass, Point, Polygon,
-    Reply, Request, Terminal, route,
+    Backend, DifferentialPair, GroundViaRule, GroundViaStatus, LengthMatch, LengthStatus, Net,
+    Obstacle, Pass, Point, Polygon, Reply, Request, RequestPart, Terminal, route,
 };
 
 const GAP: i64 = 150_000;
@@ -340,6 +342,127 @@ fn through_pair() -> Request {
     ];
     pair(&mut request, "CLK", &ends);
     request
+}
+
+/// Keep the outer layers for tracks. The two inner layers are filled planes.
+fn pair_over_ground(radius: i64) -> Request {
+    let mut request = through_pair();
+    request.layers = ["Top", "Plane1", "Plane2", "Bottom"]
+        .map(str::to_owned)
+        .into();
+    request.layer_heights_nm = vec![0, 200_000, 1_400_000, 1_600_000];
+    let reference_layers = ["Plane1", "Plane2"].map(str::to_owned);
+    for layer in &reference_layers {
+        request.obstacles.push(Obstacle {
+            net: "GND".to_owned(),
+            layer: layer.clone(),
+            polygon: request.outline.clone(),
+            zone: true,
+            ..Obstacle::default()
+        });
+    }
+    request.ground_vias = Some(GroundViaRule {
+        net: "GND".to_owned(),
+        reference_layers,
+        diameter_nm: 600_000,
+        drill_nm: 300_000,
+        clearance_nm: CLEARANCE,
+        pair_max_distance_nm: Some(radius),
+        fences: BTreeMap::new(),
+    });
+    request
+}
+
+#[test]
+fn ground_vias_stay_near_both_signals_without_changing_the_pair() {
+    let radius = 1_500_000;
+    let mut request = pair_over_ground(radius);
+    let rule = request.ground_vias.take();
+    let signals = run(&request);
+    assert_eq!(signals.vias.len(), 2);
+    request.ground_vias = rule;
+    let reply = run(&request);
+    assert_eq!(reply.tracks, signals.tracks);
+    assert_eq!(reply.differential_pairs, signals.differential_pairs);
+    assert!(reply.vias.starts_with(&signals.vias));
+    let ground = &reply.vias[signals.vias.len()..];
+    assert_ne!(ground, []);
+    assert_eq!(reply.ground_vias.len(), signals.vias.len());
+    for signal in &signals.vias {
+        let report = reply
+            .ground_vias
+            .iter()
+            .find(|report| report.signal_net == signal.net)
+            .unwrap();
+        assert_eq!(report.signal_at, signal.at);
+        assert_eq!(report.fence_at, None);
+        assert!(matches!(
+            report.status,
+            GroundViaStatus::Placed | GroundViaStatus::Reused
+        ));
+        let at = report.ground_at.unwrap();
+        assert!(ground.iter().any(|via| via.at == at));
+        assert!(segment_distance([at; 2], [signal.at; 2]) <= radius as f64);
+    }
+    for via in ground {
+        assert_eq!(via.net, "GND");
+        assert_eq!((via.diameter_nm, via.drill_nm), (600_000, 300_000));
+        assert!(reply.ground_vias.iter().any(|report| {
+            report.status == GroundViaStatus::Placed && report.ground_at == Some(via.at)
+        }));
+        for signal in &signals.vias {
+            let distance = segment_distance([via.at; 2], [signal.at; 2]);
+            let gap = distance - (via.diameter_nm + signal.diameter_nm) as f64 / 2.0;
+            assert!(
+                gap >= CLEARANCE as f64,
+                "{gap} nm between {via:?} and {signal:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unavailable_ground_returns_leave_both_signals_connected() {
+    // Two 0.6 mm lands need at least 0.8 mm between centres at this clearance.
+    let near = pair_over_ground(750_000);
+    let mut missing = pair_over_ground(1_500_000);
+    missing.obstacles.retain(|item| item.layer != "Plane2");
+    for (request, status) in [
+        (near, GroundViaStatus::NoSite),
+        (missing, GroundViaStatus::MissingReference),
+    ] {
+        let reply = run(&request);
+        assert_eq!(reply.vias.len(), 2);
+        assert_eq!(reply.ground_vias.len(), 2);
+        for report in &reply.ground_vias {
+            assert_eq!(report.status, status);
+            assert_eq!(report.ground_at, None);
+            assert!(
+                reply
+                    .vias
+                    .iter()
+                    .any(|via| via.net == report.signal_net && via.at == report.signal_at)
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_ground_returns_are_rejected_before_routing() {
+    let reject = |change: fn(&mut GroundViaRule)| {
+        let mut request = pair_over_ground(1_500_000);
+        change(request.ground_vias.as_mut().unwrap());
+        assert_eq!(
+            request.validate().unwrap_err().part,
+            RequestPart::GroundVias
+        );
+    };
+    reject(|rule| "CLK_P".clone_into(&mut rule.net));
+    reject(|rule| "Plane1".clone_into(&mut rule.reference_layers[1]));
+    reject(|rule| "Unknown".clone_into(&mut rule.reference_layers[1]));
+    reject(|rule| rule.drill_nm = rule.diameter_nm);
+    reject(|rule| rule.pair_max_distance_nm = Some(0));
+    reject(|rule| rule.pair_max_distance_nm = None);
 }
 
 /// AR-DP-3, AR-GEO-12

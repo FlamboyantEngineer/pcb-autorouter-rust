@@ -48,6 +48,8 @@
 #[cfg(feature = "board")]
 pub mod board;
 mod clock;
+pub mod crosstalk;
+mod distance;
 mod error;
 mod geometry;
 mod gpu;
@@ -59,6 +61,7 @@ mod route;
 mod router;
 mod search;
 mod shove;
+mod stitch;
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -67,6 +70,7 @@ mod validate;
 #[doc = include_str!("../../../README.md")]
 struct Readme;
 
+pub use distance::PinDistance;
 pub use error::{Error, Invalid, RequestPart};
 pub use gpu::{GpuApi, GpuOptions};
 pub use protocol::*;

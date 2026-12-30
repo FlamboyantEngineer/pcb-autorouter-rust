@@ -147,6 +147,7 @@ fn a_plated_pad_hole_is_not_copper_of_the_pair() {
                 diameter_nm: 900_000,
                 net: net.into(),
                 reusable: true,
+                land_diameter_nm: None,
                 item_id: None,
             });
         }
@@ -156,6 +157,7 @@ fn a_plated_pad_hole_is_not_copper_of_the_pair() {
                 diameter_nm: 300_000,
                 net: "P".into(),
                 reusable: true,
+                land_diameter_nm: None,
                 item_id: None,
             });
         }

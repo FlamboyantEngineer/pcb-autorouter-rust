@@ -36,6 +36,9 @@ gives the same to other languages, as JSON.
 | Order | Power, then fast signals, then the others; the nets with the fewest ways out first |
 | Many nets | Laid at once, crossing at first, and giving way to each other round by round until none cross |
 | Differential pairs | Side by side around corners and through pairs of vias, with limits on length and difference in length |
+| Ground vias | Return connections beside pair transitions and rows along both sides of selected tracks |
+| Crosstalk | Extra track spacing by net and a report of close parallel runs |
+| Pin distances | Straight, Manhattan, 45 degree and routed lengths between two pads |
 | Lengths | Limits for one net, or equal lengths over a group of nets and pairs, with meanders where one is too short |
 | Impedance | A width, and a gap for pairs, on each layer beside a ground plane, when you give them |
 | Capacitors | Supply pin to capacitor first, then one via for both |
@@ -210,6 +213,54 @@ cargo run --locked --release --bin pcb-autorouter < request.json
 
 With `--board` it takes a whole board and its options and gives back tracks, vias and fills. With `--lines` it takes
 many requests, one on each line. [specs/PROGRAM.md](specs/PROGRAM.md) describes it.
+
+### Measuring pins and controlling signal spacing
+
+Use `board::pin_distance(&board, "U1.A1", "J1.2")` or pass a JSON object with
+`board`, `from` and `to` to `pcb-autorouter --pin-distance`. The result includes
+the nearest distinct pads, signed offsets and straight, Manhattan and 45 degree
+distances. It also gives the [routed length](specs/DISTANCES.md) through tracks
+and barrels when the board has a measurable connection.
+
+Set `track_spacing_nm` on a request or board options to give individual signals
+more room. To screen a route for [close parallel runs](specs/CROSSTALK.md), use
+`request.crosstalk(&reply, 800_000, 3_000_000)` or send `request`, `gap_nm`
+and `min_parallel_nm` to `pcb-autorouter --crosstalk`. These example thresholds
+look for at least 3 mm of same-layer tracks less than 0.8 mm apart.
+
+### Differential pairs and RF via fences
+
+These example `--board` options couple the board's differential pairs, ask for
+a ground return within 1.5 mm of each new pair via and add two rows of ground
+vias along the full length of the RF signal. Dimensions are in nanometres.
+
+```json
+{
+  "pairs": {"coupled": {"gap": 200000}},
+  "track_spacing_nm": {"CLK": 800000, "RF": 1000000},
+  "ground_vias": {
+    "net": "GND",
+    "reference_layers": ["inner1_copper", "inner2_copper"],
+    "diameter_nm": 600000,
+    "drill_nm": 300000,
+    "clearance_nm": 200000,
+    "pair_max_distance_nm": 1500000,
+    "fences": {"RF": {"pitch_nm": 2000000, "gap_nm": 600000}}
+  }
+}
+```
+
+Use `Pairs::Coupled` in Rust or list the two net names and gap in each
+`Request::differential_pairs` entry. Both APIs accept the same `GroundViaRule`.
+Omit `pair_max_distance_nm` for fences alone, or omit `fences` for pair returns alone.
+Both reference layers need **filled ground copper** at each site. The checked
+board API verifies the pours again after adding the vias. Inspect
+`Routed::ground_vias` for gaps, reused vias and rejected sites. See
+[ground stitching](specs/STITCHING.md) for the raw request format and limits.
+
+Choose widths, pair gaps, fence pitch and clearance for your stackup and signal
+requirements. The router checks geometry. Verify impedance, return paths and
+crosstalk with your electrical model and run the board tool's design checks.
 
 ## Documentation
 

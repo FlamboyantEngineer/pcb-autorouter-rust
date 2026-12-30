@@ -11,7 +11,10 @@ its requirement and its tests in the same pull request.
 | [REQUEST.md](REQUEST.md) | What a job holds, and its limits | `protocol/`, `validate.rs` | `tests.rs` |
 | [GEOMETRY.md](GEOMETRY.md) | Clearances, angles and grids that every track and via keeps | `geometry.rs`, `grid.rs` | `tests.rs` |
 | [ROUTING.md](ROUTING.md) | Order of nets, ways out of pads, search, making room, clean-up | `route/`, `search.rs`, `shove.rs`, `quality.rs`, `quality/` | `tests.rs`, `quality.rs`, `shove.rs`, `tests/give_way.rs`, `tests/simplification.rs` |
-| [PAIRS.md](PAIRS.md) | Differential pairs | `route/differential.rs` | `tests.rs` |
+| [DISTANCES.md](DISTANCES.md) | Pin separation and existing routed length | `distance.rs`, `board/pins.rs` | `tests/pin_distances.rs` |
+| [CROSSTALK.md](CROSSTALK.md) | Track spacing and close parallel runs | `geometry.rs`, `crosstalk.rs` | `tests/crosstalk.rs` |
+| [PAIRS.md](PAIRS.md) | Differential pairs | `route/differential.rs`, `route/coupled.rs` | `tests.rs`, `tests/coupled.rs` |
+| [STITCHING.md](STITCHING.md) | Ground returns and via fences | `stitch.rs`, `board/checked.rs`, `board/stitch_checks.rs` | `tests/ground_vias.rs`, `tests/via_fence.rs`, `tests/coupled.rs` |
 | [LENGTHS.md](LENGTHS.md) | Lengths of nets, on their own or in a group | `route/length.rs`, `board/lengths.rs` | `tests.rs`, `tests/board.rs` |
 | [GPU.md](GPU.md) | The optional GPU search | `gpu/` | `gpu/device/tests.rs`, `tests.rs` |
 | [PROGRAM.md](PROGRAM.md) | The program `pcb-autorouter` | `crates/autorouter-cli` | `crates/autorouter-cli/tests` |

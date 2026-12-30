@@ -9,7 +9,7 @@
 - **AR-CHK-3** First, the blamed nets are routed again, up to three times. Steps near the cuts cost more each time, in a wider
   area. The result counts only when less is lost, or as much and fewer connections are open.
 - **AR-CHK-4** Then the nets that were cut are routed, so that tracks and vias join what the pour no longer does.
-  This is the only case in which a net gets copper that the caller did not choose. `Routed::mended` has them. A net that was
+  `Routed::mended` has these nets. A net that was
   not chosen is joined only between pads that were connected before: its open connections stay open.
 - **AR-CHK-5** Then blamed nets are taken out, the one with the most blame first, until nothing is lost. Those that prove
   harmless come back. `Routed::withheld` has the rest. After 32 fills everything that is still in doubt stays out.
@@ -26,6 +26,9 @@
   jobs for them. `time_limit_ms` is for all jobs together: when it is over, or after `CancelToken::finish`, no job starts.
   Copper that cuts a pour is then taken out. The fills for that are not limited by it.
 - **AR-CHK-9** After an error the board is as it was.
+- **AR-CHK-13** Explicit [ground stitching](STITCHING.md) runs once on the retained copper,
+  even if the ground net was outside the net selection. Refill and check before accepting
+  any new stitches. `Routed::ground_vias` reports this final pass separately from the initial reply.
 
 ## Desktop checks
 

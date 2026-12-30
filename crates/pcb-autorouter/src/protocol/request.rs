@@ -73,6 +73,10 @@ pub struct Request {
     /// Copper and keep-outs already on the board.
     #[serde(default)]
     pub obstacles: Vec<Obstacle>,
+    /// Extra minimum edge gap to tracks of other nets on the same layer, by net name.
+    /// A differential partner keeps its own gap. Pads, vias and the board edge keep their usual rules.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track_spacing_nm: BTreeMap<String, i64>,
     /// Least distance between the walls of two drilled holes, also on one net.
     #[serde(default)]
     pub min_hole_to_hole_nm: i64,
@@ -106,6 +110,9 @@ pub struct Request {
     /// Pairs of `nets` to route side by side.
     #[serde(default)]
     pub differential_pairs: Vec<DifferentialPair>,
+    /// Through vias between two ground pours, beside pair transitions or along selected tracks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_vias: Option<GroundViaRule>,
     /// Lay all nets but pairs and those with capacitors at once before the others are tried one by one. They
     /// may cross at first, and give way to each other round by round. Not with a GPU.
     #[serde(default)]
@@ -149,6 +156,7 @@ impl Request {
             outline,
             cutouts: Vec::new(),
             obstacles: Vec::new(),
+            track_spacing_nm: BTreeMap::new(),
             min_hole_to_hole_nm: 0,
             min_hole_to_copper_nm: 0,
             drills: Vec::new(),
@@ -160,6 +168,7 @@ impl Request {
             netclass_order: HashMap::new(),
             protected_nets: HashSet::new(),
             differential_pairs: Vec::new(),
+            ground_vias: None,
             negotiate: false,
             length_matches: Vec::new(),
             max_ripups: default_ripups(),
@@ -173,6 +182,10 @@ impl Request {
     pub(crate) fn has_length(&self, net: &str) -> bool {
         let mut nets = self.length_matches.iter().flat_map(|group| &group.nets);
         nets.any(|name| name == net)
+    }
+
+    pub(crate) fn track_spacing(&self, name: &str) -> i64 {
+        self.track_spacing_nm.get(name).copied().unwrap_or(0)
     }
 
     /// The clearance around the ring of a via that keeps its hole far enough from copper too.
@@ -208,6 +221,40 @@ impl Request {
 
 fn default_ripups() -> usize {
     3
+}
+
+/// Where to stitch two ground layers. Give the filled ground polygons on both
+/// layers as [zones](Obstacle::zone). A site outside either fill is skipped.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundViaRule {
+    /// Name of the ground net. It need not be a net to route.
+    pub net: String,
+    /// Two different copper layers carrying this ground.
+    pub reference_layers: [String; 2],
+    /// Outside diameter of the ground via.
+    pub diameter_nm: i64,
+    /// Diameter of its hole.
+    pub drill_nm: i64,
+    /// Minimum distance to foreign copper. The larger clearance of the two nets wins.
+    pub clearance_nm: i64,
+    /// Maximum centre distance to a ground via for each new differential-pair via.
+    /// Omit to place fences alone.
+    #[serde(default)]
+    pub pair_max_distance_nm: Option<i64>,
+    /// Signal net names and the rows of ground vias along both sides of their tracks.
+    #[serde(default)]
+    pub fences: BTreeMap<String, ViaFence>,
+}
+
+/// Dimensions of a ground via fence on a signal net.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViaFence {
+    /// Target spacing between successive centres along each track.
+    pub pitch_nm: i64,
+    /// Minimum space from the signal track edge to the ground via land.
+    pub gap_nm: i64,
 }
 
 /// Two nets that run side by side.
@@ -395,6 +442,10 @@ pub struct Drill {
     pub at: Point,
     /// Diameter. For a slot, the diameter of a circle around it.
     pub diameter_nm: i64,
+    /// Largest circular land diameter across the stack. A ground via fence
+    /// needs this to check the edge gap before counting a reusable barrel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_diameter_nm: Option<i64>,
     /// Net name, empty for none.
     #[serde(default)]
     pub net: String,

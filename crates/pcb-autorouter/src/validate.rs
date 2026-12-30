@@ -9,7 +9,7 @@ use crate::protocol::{
 use crate::shove;
 
 const MAX_COORD: i64 = 2_000_000_000;
-const MAX_SIZE: i64 = 20_000_000;
+pub(crate) const MAX_SIZE: i64 = 20_000_000;
 /// Widths and diameters.
 const SIZE: RangeInclusive<i64> = 1..=MAX_SIZE;
 const CLEARANCE: RangeInclusive<i64> = 0..=MAX_SIZE;
@@ -202,6 +202,18 @@ pub(crate) fn validate(request: &Request) -> Result<(), Invalid> {
         |risk| refill_risk(risk, &layers),
     )?;
     costs(&request.costs, request.backend, &layers).map_err(of(Part::Costs))?;
+    for (name, &gap) in &request.track_spacing_nm {
+        check((1..=MAX_NET_NAME).contains(&name.len()), || {
+            "track_spacing_nm has an empty or overlong net name".to_owned()
+        })
+        .map_err(of(Part::TrackSpacing))?;
+        within(
+            &format!("track spacing for {}", shown(name)),
+            gap,
+            &CLEARANCE,
+        )
+        .map_err(of(Part::TrackSpacing))?;
+    }
     each(
         Part::Obstacles,
         &request.obstacles,
@@ -253,6 +265,9 @@ pub(crate) fn validate(request: &Request) -> Result<(), Invalid> {
             rules(net, &layers, &routes)
         },
     )?;
+    if let Some(rule) = &request.ground_vias {
+        ground_vias(request, rule, &layers).map_err(of(Part::GroundVias))?;
+    }
     at_most(
         "differential_pairs",
         request.differential_pairs.len(),
@@ -384,6 +399,13 @@ fn obstacle(item: &Obstacle, layers: &HashSet<&String>) -> Check {
 fn drill(drill: &Drill) -> Check {
     place("it", drill.at)?;
     within("its diameter", drill.diameter_nm, &(1..=2 * MAX_COORD))?;
+    if let Some(land) = drill.land_diameter_nm {
+        within(
+            "its land diameter",
+            land,
+            &(drill.diameter_nm..=2 * MAX_COORD),
+        )?;
+    }
     check(!drill.reusable || !drill.net.is_empty(), || {
         "it is reusable and has no net".to_owned()
     })
@@ -402,15 +424,61 @@ fn corner_guard(guard: &CornerGuard, layers: &HashSet<&String>) -> Check {
     })
 }
 
+fn via_sizes(diameter: i64, drill: i64) -> Check {
+    within("its via diameter", diameter, &SIZE)?;
+    within("its via drill", drill, &SIZE)?;
+    check(drill < diameter, || {
+        format!("its via drill of {drill} nm is not smaller than the via of {diameter} nm")
+    })
+}
+
+fn ground_vias(request: &Request, rule: &crate::GroundViaRule, layers: &HashSet<&String>) -> Check {
+    let valid_name = |name: &str| !name.is_empty() && name.len() <= MAX_NET_NAME;
+    check(valid_name(&rule.net), || {
+        "invalid ground net name".to_owned()
+    })?;
+    check(
+        !request.has_length(&rule.net)
+            && !request
+                .differential_pairs
+                .iter()
+                .any(|pair| pair.positive_net == rule.net || pair.negative_net == rule.net),
+        || {
+            format!(
+                "ground net {} is in a pair or length group",
+                shown(&rule.net)
+            )
+        },
+    )?;
+    for layer in &rule.reference_layers {
+        known(layers, layer)?;
+    }
+    check(rule.reference_layers[0] != rule.reference_layers[1], || {
+        "ground vias need two different reference layers".to_owned()
+    })?;
+    via_sizes(rule.diameter_nm, rule.drill_nm)?;
+    within("ground via clearance", rule.clearance_nm, &CLEARANCE)?;
+    if let Some(radius) = rule.pair_max_distance_nm {
+        within("pair ground via distance", radius, &SIZE)?;
+    } else {
+        check(!rule.fences.is_empty(), || {
+            "no pair distance or via fence requested".to_owned()
+        })?;
+    }
+    for (net, fence) in &rule.fences {
+        check(valid_name(net) && net != &rule.net, || {
+            format!("invalid fence signal {}", shown(net))
+        })?;
+        within("fence pitch", fence.pitch_nm, &SIZE)?;
+        within("fence gap", fence.gap_nm, &CLEARANCE)?;
+    }
+    Ok(())
+}
+
 fn rules(net: &Net, layers: &HashSet<&String>, routes: &HashSet<&String>) -> Check {
     within("its width", net.width_nm, &SIZE)?;
     within("its clearance", net.clearance_nm, &CLEARANCE)?;
-    within("its via diameter", net.via_diameter_nm, &SIZE)?;
-    within("its via drill", net.via_drill_nm, &SIZE)?;
-    check(net.via_drill_nm < net.via_diameter_nm, || {
-        let (drill, diameter) = (net.via_drill_nm, net.via_diameter_nm);
-        format!("its via drill of {drill} nm is not smaller than the via of {diameter} nm")
-    })?;
+    via_sizes(net.via_diameter_nm, net.via_drill_nm)?;
     within("its length offset", net.length_offset_nm, &(0..=MAX_COORD))?;
     for (layer, &width) in &net.layer_widths_nm {
         known(layers, layer)?;

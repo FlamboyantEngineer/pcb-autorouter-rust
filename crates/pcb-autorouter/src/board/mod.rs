@@ -11,10 +11,12 @@ mod movable;
 #[cfg(feature = "edit")]
 mod optimize;
 mod packages;
+mod pins;
 mod pours;
 mod reason;
 mod select;
 mod shapes;
+mod stitch_checks;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -48,6 +50,7 @@ pub use movable::Movable;
 #[cfg(feature = "edit")]
 pub use optimize::{TrackOptimization, optimize_tracks};
 pub use packages::PackageKind;
+pub use pins::{PadDistance, RoutedDistance, closest_pads, pin_distance};
 use pours::ZoneRules;
 pub use pours::{
     PadJoin, Pour, PourRules, PourSettings, Thermal, add_pours, fill_pours, suggest_pours,
@@ -142,6 +145,10 @@ pub struct BoardOptions {
     pub vias_in_pads: Vec<usize>,
     /// Differential pairs.
     pub pairs: Pairs,
+    /// Additional track-to-track separation, by exact signal name, in nanometres.
+    pub track_spacing_nm: BTreeMap<String, i64>,
+    /// Connect ground fills beside pair transitions or along named signals.
+    pub ground_vias: Option<crate::GroundViaRule>,
     /// A supply pin and its capacitor, as indices into [`Board::pads`], to connect with each other first. They are in
     /// addition to those that `capacitors_first` finds.
     pub capacitors: Vec<[usize; 2]>,
@@ -205,6 +212,8 @@ impl Default for BoardOptions {
             hole_to_copper: 250_000,
             vias_in_pads: Vec::new(),
             pairs: Pairs::Skip,
+            track_spacing_nm: BTreeMap::new(),
+            ground_vias: None,
             capacitors: Vec::new(),
             packages: BTreeMap::new(),
             capacitors_first: true,
@@ -280,6 +289,21 @@ pub struct Plan {
     pub via_protection: ViaProtection,
 }
 
+fn model_via(via: &crate::Via, net: NetId, mask: [ViaMask; 2], protection: ViaProtection) -> Via {
+    Via {
+        position: shapes::model_point(via.at),
+        diameter: via.diameter_nm,
+        drill: via.drill_nm,
+        span: LayerSpan::THROUGH,
+        net: Some(net),
+        mask,
+        layer_diameters: Vec::new(),
+        protection,
+        component: None,
+        id: None,
+    }
+}
+
 impl Plan {
     /// Makes the job for all connections of a board that are still open.
     ///
@@ -288,7 +312,7 @@ impl Plan {
     /// [`Error::Board`] when the board has no outline, or several and [`BoardOptions::outline`] names none of them, or
     /// when nothing can be routed on it.
     pub fn new(board: &Board, options: &BoardOptions) -> Result<Self, Error> {
-        Planner::new(board, options).plan()
+        Planner::new(board, options).plan(true)
     }
 
     /// The new tracks and vias of a reply, with the simpler version of a net where there is one.
@@ -322,18 +346,12 @@ impl Plan {
             })
         });
         let vias = reply.vias.iter().filter_map(|via| {
-            Some(Via {
-                position: shapes::model_point(via.at),
-                diameter: via.diameter_nm,
-                drill: via.drill_nm,
-                span: LayerSpan::THROUGH,
-                net: Some(*nets.get(via.net.as_str())?),
-                mask: self.via_mask,
-                layer_diameters: Vec::new(),
-                protection: self.via_protection,
-                component: None,
-                id: None,
-            })
+            Some(model_via(
+                via,
+                *nets.get(via.net.as_str())?,
+                self.via_mask,
+                self.via_protection,
+            ))
         });
         (tracks.collect(), vias.collect())
     }
@@ -411,6 +429,9 @@ impl<'a> Planner<'a> {
         request.max_ripups = options.max_ripups;
         request.optimize = options.optimize;
         request.costs = options.costs.clone();
+        request
+            .track_spacing_nm
+            .clone_from(&options.track_spacing_nm);
         request.time_limit_ms = options.time_limit_ms;
         request.negotiate = options.negotiate;
         let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -588,6 +609,7 @@ impl<'a> Planner<'a> {
         drill: &ecad_model::board::Drill,
         net: Option<NetId>,
         reusable: bool,
+        land_diameter_nm: Option<i64>,
         id: Option<&str>,
     ) {
         let net = self.name(net).to_owned();
@@ -598,6 +620,7 @@ impl<'a> Planner<'a> {
         let diameter = drill.slot_length.unwrap_or(0).max(drill.diameter);
         self.request.drills.push(Drill {
             at,
+            land_diameter_nm,
             diameter_nm: diameter.min(2 * MAX_COORDINATE),
             reusable: reusable && !net.is_empty() && drill.slot_length.is_none(),
             net,
@@ -665,6 +688,7 @@ impl<'a> Planner<'a> {
                     drill,
                     pad.net,
                     full && barrel && center == pad.position,
+                    None,
                     Some(&id),
                 );
             }
@@ -766,7 +790,19 @@ impl<'a> Planner<'a> {
                 plated: true,
                 ..Default::default()
             };
-            self.drill(via.position, &drill, via.net, through, Some(&id));
+            let land = self
+                .options
+                .ground_vias
+                .as_ref()
+                .filter(|rule| through && rule.net == self.name(via.net))
+                .and_then(|_| {
+                    self.layers
+                        .iter()
+                        .filter_map(|&layer| via.land_on(layer))
+                        .max()
+                })
+                .filter(|&size| (via.drill..=2 * MAX_COORDINATE).contains(&size));
+            self.drill(via.position, &drill, via.net, through, land, Some(&id));
             self.piece(
                 via.net,
                 Piece {
@@ -908,6 +944,7 @@ impl<'a> Planner<'a> {
                 &hole.drill,
                 None,
                 false,
+                None,
                 Some(&id),
             );
         }
@@ -988,14 +1025,10 @@ impl<'a> Planner<'a> {
         *self.sizes.get(net).unwrap_or(&self.options.rules)
     }
 
-    fn plan(mut self) -> Result<Plan, Error> {
-        if self.request.routing_layers.is_empty() {
-            return Err(BoardError::NoTrackLayer.into());
+    fn approve_vias_in_pads(&mut self) {
+        if self.options.vias_in_pads.is_empty() {
+            return;
         }
-        self.edge()?;
-        // Before anything is measured with these numbers.
-        crate::validate::validate(&self.request).map_err(Error::Invalid)?;
-        self.pads();
         let pads: BTreeSet<&str> = self
             .request
             .obstacles
@@ -1009,6 +1042,17 @@ impl<'a> Planner<'a> {
             .map(|pad| format!("pad:{pad}"))
             .filter(|id| pads.contains(id.as_str()));
         self.request.via_in_pad_approved = approved.collect();
+    }
+
+    fn plan(mut self, include_fills: bool) -> Result<Plan, Error> {
+        if self.request.routing_layers.is_empty() {
+            return Err(BoardError::NoTrackLayer.into());
+        }
+        self.edge()?;
+        // Before anything is measured with these numbers.
+        crate::validate::validate(&self.request).map_err(Error::Invalid)?;
+        self.pads();
+        self.approve_vias_in_pads();
         self.tracks();
         self.vias();
         self.zones();
@@ -1027,6 +1071,10 @@ impl<'a> Planner<'a> {
         self.pours();
         self.capacitors();
         self.movable();
+        self.ground_rules()?;
+        if include_fills {
+            self.ground_planes();
+        }
         let skipped = &self.skipped;
         let names = &self.names;
         let out: BTreeSet<&str> = skipped.keys().filter_map(|&net| names[net]).collect();
@@ -1053,6 +1101,51 @@ impl<'a> Planner<'a> {
                 .map(|(net, reason)| Skipped { net, reason })
                 .collect(),
         })
+    }
+
+    fn ground_rules(&mut self) -> Result<(), Error> {
+        let Some(rule) = &self.options.ground_vias else {
+            return Ok(());
+        };
+        for name in std::iter::once(&rule.net).chain(rule.fences.keys()) {
+            if !self.names.contains(&Some(name.as_str())) {
+                return Err(Error::Invalid(crate::Invalid::new(
+                    crate::RequestPart::GroundVias,
+                    format!("ground stitching needs one board net named {name}"),
+                )));
+            }
+        }
+        let mut rule = rule.clone();
+        if rule.clearance_nm >= 0
+            && let Some(index) = self.names.iter().position(|&name| name == Some(&rule.net))
+        {
+            rule.clearance_nm = rule.clearance_nm.max(self.rules(index).clearance);
+        }
+        self.request.ground_vias = Some(rule);
+        Ok(())
+    }
+
+    /// Keep the actual fill, including voids. A zone outline alone cannot
+    /// tell whether a via would connect two planes.
+    fn ground_planes(&mut self) {
+        let Some(rule) = &self.request.ground_vias else {
+            return;
+        };
+        for (layer, area) in ground_fills(self.board, rule) {
+            let Some(polygon) = shapes::clip(shapes::slit(area), LIMIT) else {
+                continue;
+            };
+            if polygon.len() < 3 || shapes::double_area(&polygon) == 0 {
+                continue;
+            }
+            self.request.obstacles.push(Obstacle {
+                net: rule.net.clone(),
+                layer,
+                polygon,
+                zone: true,
+                ..Obstacle::default()
+            });
+        }
     }
 
     /// The open nets, each with its islands.
@@ -1622,6 +1715,35 @@ fn blocks(keepout: ecad_model::board::KeepOut) -> Option<Blocks> {
         (false, true) => Some(Blocks::Vias),
         (false, false) => None,
     }
+}
+
+fn ground_fills<'a>(
+    board: &'a Board,
+    rule: &'a crate::GroundViaRule,
+) -> impl Iterator<Item = (String, &'a ecad_model::geometry::Polygon)> {
+    board
+        .zones
+        .iter()
+        .filter(move |zone| {
+            zone.keepout.is_none()
+                && zone
+                    .net
+                    .and_then(|id| board.nets.get(id))
+                    .is_some_and(|net| net.name == rule.net)
+                && rule.reference_layers.contains(&zone.layer.key())
+        })
+        .flat_map(|zone| zone.fill.iter().map(|area| (zone.layer.key(), area)))
+}
+
+fn ground_regions(board: &Board, rule: &crate::GroundViaRule) -> [Vec<Region>; 2] {
+    // Index the new fill once even for long fences with thousands of sites.
+    let mut planes = [Vec::new(), Vec::new()];
+    for (layer, area) in ground_fills(board, rule) {
+        if let Some(region) = Region::polygon(area) {
+            planes[usize::from(layer == rule.reference_layers[1])].push(region);
+        }
+    }
+    planes
 }
 
 /// Whether a zone is a pour that gives way to new tracks. A fixed area of copper is stored as a zone

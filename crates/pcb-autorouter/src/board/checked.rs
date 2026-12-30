@@ -10,8 +10,7 @@ use super::movable;
 use super::pours::ZoneRules;
 use super::shapes::{self, Region};
 use super::{
-    BoardOptions, NetSelect, OpenReason, Piece, Plan, Planner, Skipped, Unmatched, fill_pours,
-    is_pour,
+    BoardOptions, NetSelect, OpenReason, Piece, Planner, Skipped, Unmatched, fill_pours, is_pour,
 };
 use crate::error::Error;
 use crate::geometry::distance_squared;
@@ -39,6 +38,9 @@ pub struct Routed {
     pub first_track: usize,
     /// The new vias are those of the board from this index on.
     pub first_via: usize,
+    /// Return vias and fences on the final routes, after checking the refilled pours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ground_vias: Vec<crate::GroundViaReport>,
     /// The chosen nets that still have open connections.
     pub open: Vec<Skipped>,
     /// Nets that took another way because the first one cut a pour.
@@ -62,7 +64,7 @@ pub struct Routed {
 ///
 /// # Errors
 ///
-/// Those of [`Plan::new`] and [`Router::route`].
+/// Those of [`super::Plan::new`] and [`Router::route`].
 pub fn route_board(board: &mut Board, options: &BoardOptions) -> Result<Routed, Error> {
     let mut fill = |board: &mut Board| fill_pours(board, options);
     route_board_with(
@@ -164,6 +166,10 @@ pub fn route_board_with(
         reply.moves.clear();
         state = work.check(Copper::new())?;
     }
+    let ground_vias = work.stitch(&mut state, &reply)?;
+    if work.stop.cancelled() {
+        return Err(Error::Cancelled);
+    }
     let mut open: Vec<NetId> = match options.connection {
         Some(pads) => {
             let islands = pads.map(|pad| {
@@ -198,6 +204,7 @@ pub fn route_board_with(
         reply,
         first_track: work.base.tracks.len(),
         first_via: work.base.vias.len(),
+        ground_vias,
         open,
         detours: detours.into_iter().collect(),
         mended: mended.into_iter().collect(),
@@ -300,6 +307,22 @@ impl Joined {
         }
         joined
     }
+
+    /// Joining islands is fine. Every pad of an old island must still
+    /// belong to the same new one, even when the pour filler is external.
+    fn preserves(&self, before: &Self) -> bool {
+        let mut islands = BTreeMap::new();
+        for (&pad, &piece) in &before.pads {
+            let Some(&now) = self.pads.get(&pad) else {
+                return false;
+            };
+            let next = self.islands[now];
+            if *islands.entry(before.islands[piece]).or_insert(next) != next {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// A shortcut can cut through a pour of another net. Compare all original
@@ -315,17 +338,7 @@ pub(super) fn preserves_connections(
     fill_pours(after, options)?;
     let before = Joined::new(&original, options);
     let after = Joined::new(after, options);
-    let mut islands = BTreeMap::new();
-    for (pad, piece) in before.pads {
-        let Some(&now) = after.pads.get(&pad) else {
-            return Ok(false);
-        };
-        let next = after.islands[now];
-        if *islands.entry(before.islands[piece]).or_insert(next) != next {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(after.preserves(&before))
 }
 
 /// A board with new copper and filled pours.
@@ -424,7 +437,15 @@ impl<'a> Work<'a> {
             movable: (self.options.movable.clone()).filter(|_| job == Job::First),
             ..self.options.clone()
         };
-        let mut plan = Plan::new(&board, &options)?;
+        let mut plan = Planner::new(&board, &options).plan(false)?;
+        // Detours and withheld nets can change the signal geometry. Only
+        // stitch once, after the final tracks and vias are known.
+        if plan.request.ground_vias.is_some() {
+            if job == Job::First {
+                plan.request.validate().map_err(Error::Invalid)?;
+            }
+            plan.request.ground_vias = None;
+        }
         plan.request.refill_risks = risks.to_vec();
         // Later jobs share what the first one leaves.
         plan.request.time_limit_ms = self.stop.left_ms();
@@ -490,6 +511,102 @@ impl<'a> Work<'a> {
                 .push(via);
         }
         Ok((found, reply))
+    }
+
+    fn stitch(
+        &mut self,
+        state: &mut State,
+        reply: &Reply,
+    ) -> Result<Vec<crate::GroundViaReport>, Error> {
+        let Some(rule) = &self.options.ground_vias else {
+            return Ok(Vec::new());
+        };
+        if self.stop.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let pairs: BTreeSet<_> = reply
+            .differential_pairs
+            .iter()
+            .flat_map(|pair| [pair.positive_net.as_str(), pair.negative_net.as_str()])
+            .collect();
+        let board = &state.board;
+        let signals: Vec<_> = board
+            .vias
+            .iter()
+            .skip(self.base.vias.len())
+            .filter_map(|via| {
+                let name = &board.nets.get(via.net?)?.name;
+                pairs
+                    .contains(name.as_str())
+                    .then(|| (name.clone(), shapes::point(via.position)))
+            })
+            .collect();
+        if signals.is_empty() && rule.fences.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (vias, mut reports) = {
+            let mut planner = Planner::new(board, self.options);
+            planner.edge()?;
+            planner.copper();
+            planner.approve_vias_in_pads();
+            planner.zones();
+            planner.ground_rules()?;
+            planner.request.validate().map_err(Error::Invalid)?;
+            let planes = super::ground_regions(board, rule);
+            let coverage = crate::stitch::reference(&planes, Region::covers);
+            crate::stitch::place(
+                &planner.request,
+                &signals,
+                None,
+                coverage.as_ref(),
+                &self.stop,
+            )
+        };
+        if self.stop.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if vias.is_empty() {
+            return Ok(reports);
+        }
+        let net = board
+            .nets
+            .iter()
+            .position(|net| net.name == rule.net)
+            .expect("ground_planes checked the ground net");
+        let mut trial = board.clone();
+        trial.vias.extend(vias.iter().map(|via| {
+            super::model_via(via, net, self.options.via_mask, self.options.via_protection)
+        }));
+        (self.progress)(Progress::FillingPours);
+        if self.stop.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        (self.fill)(&mut trial)?;
+        if self.stop.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let after = Joined::new(&trial, self.options);
+        let planes = super::ground_regions(&trial, rule);
+        let contact = crate::stitch::reference(&planes, Region::covers)
+            .is_some_and(|covers| reports.iter().filter_map(|r| r.ground_at).all(covers));
+        if after.preserves(&state.after)
+            && contact
+            && super::stitch_checks::clear_of_pours(&trial, self.options, rule, &vias)
+        {
+            state.board = trial;
+            state.after = after;
+        } else {
+            // Several signals can share a new via. Reports for barrels
+            // already on the board remain valid when the trial is discarded.
+            let rejected: BTreeSet<_> = vias.iter().map(|via| via.at).collect();
+            for report in &mut reports {
+                if report.ground_at.is_some_and(|at| rejected.contains(&at)) {
+                    report.status = crate::GroundViaStatus::RefillRejected;
+                    report.ground_at = None;
+                }
+            }
+        }
+        Ok(reports)
     }
 
     /// Joins what is lost of these nets with tracks and vias. A chosen net gets them for all its open connections,

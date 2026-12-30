@@ -335,6 +335,7 @@ fn random_pad(
             diameter_nm: 200_000,
             net: net.to_owned(),
             reusable: true,
+            land_diameter_nm: None,
             item_id: None,
         });
     }
