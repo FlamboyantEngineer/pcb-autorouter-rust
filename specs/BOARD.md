@@ -114,6 +114,12 @@ The module `board` (feature `board`, on by default) makes a request from a board
 - **AR-BRD-55** `track_spacing_nm` sets [extra spacing](CROSSTALK.md) by exact net name.
   `ground_vias` selects [return vias and fences](STITCHING.md), including along existing
   tracks. Each named ground or fence net must identify one board net.
+- **AR-BRD-56** `electrical` makes tracks [keep away](EM-AWARE.md) from those they disturb, by exact net name. A plan fills in
+  what the block leaves out: thickness of copper, heights and permittivity from the stack-up of the board, the fills of
+  its supplies and grounds as planes, and the names of the supplies. A dielectric of several sheets counts as one with their height together. A pour without a fill and a negative layer have unknown
+  copper. A board without a stack-up gets an ordinary one, marked `assumed`. `Routed::electrical` and
+  `Autoroute::electrical` report on the board with its new copper and its fills after the last refill, and the work of the first job. `electrical_report` says the same of a
+  board as it is, also with the mode off: call it before and after to compare.
 - **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#making-room), in a
   region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
   the pads to connect are taken.

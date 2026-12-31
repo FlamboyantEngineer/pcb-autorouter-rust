@@ -41,4 +41,5 @@
 
 This measurement screens the layout for close runs. It does not combine successive
 segments, measure coupling between layers or predict noise voltage. Choose gaps from
-the board's electrical constraints.
+the board's electrical constraints. [EM-AWARE.md](EM-AWARE.md) estimates coupling from
+what the signals are.
