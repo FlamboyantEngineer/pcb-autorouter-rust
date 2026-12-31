@@ -7,11 +7,13 @@ mod demo;
 use board_fixture::{pad, shift_board, shift_options, track, zone};
 use ecad_model::Point;
 use ecad_model::board::{
-    Board, Drill, Graphic, KeepOut, LengthRule, LengthRuleKind, Track, Via, Zone,
+    Board, Drill, Graphic, KeepOut, LengthRule, LengthRuleKind, PinLength, Track, Via, Zone,
 };
 use ecad_model::geometry::{Contour, Shape, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan};
-use pcb_autorouter::board::{BoardError, BoardOptions, Movable, NetRule, Pairs, Plan};
+use pcb_autorouter::board::{
+    BoardError, BoardOptions, LengthRuleProblem, Movable, NetRule, OpenReason, Pairs, Plan,
+};
 use pcb_autorouter::{Error, Fanout, LengthStatus, PairStatus, Pass, route};
 
 fn blank(nets: &[&str]) -> Board {
@@ -498,12 +500,73 @@ fn a_net_is_as_long_as_the_routed_ones_of_its_group() {
     );
 }
 
+/// AR-BRD-12
+#[test]
+fn an_explicit_match_includes_routed_power_nets_and_checks_their_spread() {
+    let mut board = bus();
+    board.nets[0].name = "VREF".into();
+    board.tracks = vec![
+        track(0, [2.0, 1.5], [18.0, 1.5]),
+        track(2, [2.0, 8.5], [18.0, 8.5]),
+    ];
+    board.length_rules = vec![matched(vec![0, 1, 2])];
+    let plan = |board: &Board| Plan::new(board, &BoardOptions::default()).unwrap();
+    let inside = |length| {
+        Some(PinLength {
+            length,
+            ..PinLength::default()
+        })
+    };
+    // Already-routed members can use the full 0.2 mm tolerance.
+    board.pads[0].die = inside(mm(0.2));
+    let allowed = plan(&board);
+    let group = &allowed.request.length_matches[0];
+    assert_eq!(group.min_length_nm, Some(mm(16.05)));
+    assert_eq!(group.max_length_nm, Some(mm(16.15)));
+
+    // The two windows for D1 still overlap, but the fixed nets disagree.
+    board.pads[0].die = inside(mm(0.2) + 1);
+    let rejected = plan(&board);
+    assert!(matches!(
+        rejected.skipped[0].reason,
+        OpenReason::LengthRule {
+            problem: LengthRuleProblem::RoutedNetsDiffer,
+            ..
+        }
+    ));
+}
+
+/// AR-BRD-12
+#[test]
+fn an_extreme_routed_length_cannot_overflow_the_next_request() {
+    let mut board = bus();
+    board.tracks.push(track(0, [2.0, 1.5], [18.0, 1.5]));
+    board.length_rules = vec![matched(vec![0, 1])];
+    for (length, problem) in [
+        (i64::MAX, LengthRuleProblem::TooLong),
+        (i64::MIN, LengthRuleProblem::NegativeLimit),
+    ] {
+        board.pads[0].die = Some(PinLength {
+            length,
+            ..PinLength::default()
+        });
+        let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
+        assert_eq!(
+            plan.skipped[0].reason,
+            OpenReason::LengthRule {
+                rule: "bus".into(),
+                problem
+            }
+        );
+    }
+}
+
 #[test]
 fn the_length_inside_a_part_counts() {
     let mut board = bus();
-    board.pads[2].die = Some(ecad_model::board::PinLength {
+    board.pads[2].die = Some(PinLength {
         length: mm(3.0),
-        ..Default::default()
+        ..PinLength::default()
     });
     board.length_rules = vec![matched(vec![0, 1, 2])];
     let plan = Plan::new(&board, &BoardOptions::default()).unwrap();
