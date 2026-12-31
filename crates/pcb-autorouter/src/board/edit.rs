@@ -79,7 +79,7 @@ struct PadName {
     /// Footprint coordinates for a pad on a part, board coordinates otherwise.
     at: Point,
     require_place: bool,
-    /// Only the source ID can distinguish coincident lands with the same number.
+    /// Another land can take the number and place of an originally unique pad.
     id: Option<String>,
 }
 
@@ -103,11 +103,7 @@ impl PadName {
             number: pad.number.clone(),
             at,
             require_place,
-            id: pad
-                .id
-                .as_ref()
-                .filter(|id| require_place && !id.is_empty())
-                .cloned(),
+            id: pad.id.as_ref().filter(|id| !id.is_empty()).cloned(),
         })
     }
 
@@ -204,8 +200,9 @@ impl PartName {
     }
 }
 
-/// A pour in every version of a board: its layer, its net and its place.
+/// The layer and net can have several pours, even with the same centre.
 struct ZoneName {
+    id: Option<String>,
     layer: Layer,
     net: Option<String>,
     at: Point,
@@ -216,6 +213,7 @@ impl ZoneName {
         let zone = board.zones.get(zone)?;
         let net = zone.net.and_then(|net| board.nets.get(net));
         Some(Self {
+            id: zone.id.as_ref().filter(|id| !id.is_empty()).cloned(),
             layer: zone.layer,
             net: net.map(|net| net.name.clone()),
             at: zone.outline.bbox().center(),
@@ -223,11 +221,15 @@ impl ZoneName {
     }
 
     fn find(&self, board: &Board) -> Option<usize> {
-        let zones = (0..board.zones.len()).filter_map(|zone| Some((zone, Self::of(board, zone)?)));
-        let same = zones.filter(|(_, zone)| zone.layer == self.layer && zone.net == self.net);
-        let far = |zone: &Self| zone.at.distance(self.at);
-        let nearest = same.min_by(|(_, a), (_, b)| far(a).total_cmp(&far(b)));
-        nearest.map(|(index, _)| index)
+        let same = board.zones.iter().enumerate().filter(|(_, zone)| {
+            let net = zone.net.and_then(|id| board.nets.get(id));
+            zone.layer == self.layer
+                && (self.id.is_none() || zone.id == self.id)
+                && net.map(|net| net.name.as_str()) == self.net.as_deref()
+        });
+        same.map(|(i, zone)| (i, zone.outline.bbox().center().distance(self.at)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 }
 
@@ -860,6 +862,31 @@ mod tests {
 
     /// AR-BRD-29
     #[test]
+    fn a_retry_follows_a_pad_whose_number_has_since_split() {
+        let mut on = split_pad();
+        on.board.pads[0].id = Some("original".into());
+        on.board.pads[2].number = "2".into();
+        let options = BoardOptions {
+            connection: Some([0, 1]),
+            ..BoardOptions::from(&on.rules)
+        };
+        let named = Named::new(&options, &on);
+        // The new land now occupies the original pad's old position.
+        on.board.pads[2].number = "1".into();
+        on.board.pads[2].id = Some("new".into());
+        on.board.pads[2].position = on.board.pads[0].position;
+        on.board.pads[0].position = Point::from_mm(3.0, 8.0);
+        assert_eq!(named.on(&on, &options).unwrap().connection, Some([0, 1]));
+
+        on.board.pads.remove(0);
+        assert!(matches!(
+            named.on(&on, &options),
+            Err(Error::Board(BoardError::ConnectionGone))
+        ));
+    }
+
+    /// AR-BRD-29
+    #[test]
     fn a_retry_follows_the_same_land_of_a_rotated_split_pad() {
         let mut on = split_pad();
         let options = BoardOptions {
@@ -950,17 +977,8 @@ mod tests {
     fn outlines_and_pours_are_found_after_their_lists_changed() {
         let rect = |x: f64| Contour::rect(Point::from_mm(x, 0.0), Point::from_mm(x + 9.0, 9.0));
         let zone = |x: f64| Zone {
-            settings: None,
-            layer: Layer::TOP_COPPER,
             net: Some(0),
-            outline: rect(x),
-            holes: Vec::new(),
-            fill: Vec::new(),
-            priority: 0,
-            keepout: None,
-            component: None,
-            name: None,
-            id: None,
+            ..Zone::new(Layer::TOP_COPPER, rect(x))
         };
         let board = Board {
             outlines: vec![rect(0.0), rect(20.0)],
@@ -987,6 +1005,14 @@ mod tests {
         on.board.zones.insert(0, zone(40.0));
         let found = named.on(&on, &options).unwrap();
         assert_eq!(found.outline, Some(0));
-        assert_eq!(found.zone_pours, [(1, own)].into());
+        assert_eq!(found.zone_pours, [(1, own.clone())].into());
+
+        on.board.zones[1].id = Some("inner".into());
+        let named = Named::new(&options, &on);
+        on.board.zones.insert(0, zone(20.0));
+        let found = named.on(&on, &options).unwrap();
+        assert_eq!(found.zone_pours, [(2, own)].into());
+        on.board.zones.remove(2);
+        assert!(named.on(&on, &options).unwrap().zone_pours.is_empty());
     }
 }

@@ -61,8 +61,10 @@ The module `board` (feature `board`, on by default) makes a request from a board
   without a gap, or whose two nets have different sizes, stays open with that reason. The length and skew rules of the board
   apply to those that are routed as pairs.
 - **AR-BRD-12** The length, matched-length and skew rules of the board become [length groups](LENGTHS.md), with the length
-  inside the parts. Nets of a matched rule that are routed already set the limits for the others; those that
-  are open have to be in the same call. A net with a rule stays open when it joins more than two pads
+  inside the parts. Routed members of a matched rule set the limits for the others, including nets with
+  power names. If those lengths already differ by more than the rule allows or leave no length in the
+  request range of 0 to 4 m, the remaining members stay open. All open members have to be in the same
+  call. A net with a rule stays open when it joins more than two pads
   or has copper already, and so does the rest of its group. It is laid on one layer that both pads reach, and
   changes layer only when that has no way. A group can have several pairs and single nets: all of them get longer. When the
   group misses its limits, they stay open too. A rule with `within_pairs` compares the two nets of each pair and nothing else.
@@ -184,7 +186,9 @@ With the feature `edit`. How changes are merged is specified by `ecad-edit` in p
   for each call of `route` and of `again`.
 - **AR-BRD-29** `again` finds the pads, nets, parts, pours and the outline that the options name by index by their name or place, since the lists of
   the board can have another order by then. A part that had a source ID is found by that ID, including for its pads.
-  Without an ID the designator and place decide. Lands sharing a pad number are distinguished by their
+  Without an ID the designator and place decide. A pad or pour with a nonempty source ID must keep it,
+  even if another pad takes its number and place or another pour has the same centre. A missing pour's
+  settings are dropped. Lands sharing a pad number are distinguished by their
   position within the footprint, including after a move, rotation or flip. When a pad of `connection`
   is gone or no longer belongs to the chosen net, that is an error. A surviving land cannot
   replace a missing one with the same number. A retry drops a via permission or explicit capacitor pair

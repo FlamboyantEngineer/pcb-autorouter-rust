@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::board::{Board, LengthRule, LengthRuleKind, NetId};
 use ecad_model::layer::Layer;
-use ecad_model::length;
+use ecad_model::length::{LengthOptions, NetLengths, PadToPad, compute_nets};
 use serde::{Deserialize, Serialize};
 
 use super::islands::islands;
-use super::{LengthRuleProblem, MAX_TRACK, OpenReason, PathProblem, Planner, least, select};
+use super::{LengthRuleProblem, MAX_TRACK, OpenReason, PathProblem, Planner, select};
 use crate::protocol::{LengthMatch, Pass, Terminal};
 
 /// Sizes that give a net its impedance on one layer beside a ground plane. They come from the board maker, or from
@@ -29,6 +29,37 @@ const MAX_LENGTH: i64 = 4_000_000_000;
 
 /// A rule with the nets it governs.
 pub(super) type Applied<'a> = (&'a LengthRule, BTreeSet<NetId>);
+
+/// Explicitly selected nets count even when their names look like power rails.
+pub(super) fn measure(board: &Board, nets: &[NetId]) -> Vec<NetLengths> {
+    let options = LengthOptions {
+        skip_power: false,
+        ..LengthOptions::default()
+    };
+    compute_nets(board, options, nets)
+}
+
+/// Measure only the fixed partners of requested nets, once for all groups.
+fn partners(
+    board: &Board,
+    rules: &[Applied<'_>],
+    requested: &BTreeMap<NetId, usize>,
+    unjoined: &BTreeSet<NetId>,
+) -> BTreeMap<NetId, Vec<PadToPad>> {
+    let groups = rules.iter().filter(|(rule, nets)| {
+        !rule.within_pairs
+            && matches!(rule.kind, LengthRuleKind::Matched | LengthRuleKind::Skew)
+            && nets.iter().any(|id| requested.contains_key(id))
+    });
+    let ids: Vec<_> = groups
+        .flat_map(|(_, nets)| nets.iter().copied())
+        .filter(|id| !requested.contains_key(id) && !unjoined.contains(id))
+        .collect();
+    measure(board, &ids)
+        .into_iter()
+        .map(|net| (net.net, net.pairs))
+        .collect()
+}
 
 /// The rules that count: of the rules of one kind only one applies to a net. That
 /// is the one with the lowest priority number, and among those without a number the last one.
@@ -105,6 +136,47 @@ impl Limits {
             tolerance,
         })
     }
+
+    /// Routed members must already agree with each other. Only new routes need
+    /// the extra margin for differences between tools.
+    fn matched(
+        &self,
+        rule: &LengthRule,
+        mut lengths: impl Iterator<Item = i64>,
+    ) -> Result<LengthMatch, LengthRuleProblem> {
+        let tolerance = self
+            .tolerance
+            .or(self.max)
+            .ok_or(LengthRuleProblem::NoTolerance)?;
+        let mut group = LengthMatch {
+            max_skew_nm: Some(tolerance),
+            ..LengthMatch::default()
+        };
+        let Some(first) = lengths.next() else {
+            return Ok(group);
+        };
+        let (short, long) = lengths.fold((first, first), |(short, long), length| {
+            (short.min(length), long.max(length))
+        });
+        let skew = rule.tolerance.or(rule.max).unwrap_or(tolerance);
+        if long.abs_diff(short) > skew.unsigned_abs() {
+            return Err(LengthRuleProblem::RoutedNetsDiffer);
+        }
+        let min = long.saturating_sub(tolerance).max(0);
+        let max = short.saturating_add(tolerance).min(MAX_LENGTH);
+        if min > MAX_LENGTH {
+            return Err(LengthRuleProblem::TooLong);
+        }
+        if max < 0 {
+            return Err(LengthRuleProblem::NegativeLimit);
+        }
+        if min > max {
+            return Err(LengthRuleProblem::RoutedNetsDiffer);
+        }
+        group.min_length_nm = Some(min);
+        group.max_length_nm = Some(max);
+        Ok(group)
+    }
 }
 
 impl Planner<'_> {
@@ -124,8 +196,7 @@ impl Planner<'_> {
                 .request
                 .differential_pairs
                 .iter()
-                .map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
-                .find(|pair| pair.contains(&name));
+                .find(|pair| pair.positive_net == name || pair.negative_net == name);
             let widths: BTreeMap<String, i64> = sizes
                 .iter()
                 .map(|size| (size.layer.key(), size.width))
@@ -153,9 +224,15 @@ impl Planner<'_> {
                 Ok(())
             };
             if let Err(problem) = result {
-                let net = name.clone();
-                let reason = OpenReason::Impedance { net, problem };
-                for name in pair.unwrap_or_else(|| [name.clone(), name.clone()]) {
+                let reason = OpenReason::Impedance {
+                    net: name.clone(),
+                    problem,
+                };
+                if let Some(pair) = pair {
+                    let [a, b] = [pair.positive_net.clone(), pair.negative_net.clone()];
+                    self.skip_name(&a, &reason);
+                    self.skip_name(&b, &reason);
+                } else {
                     self.skip_name(&name, &reason);
                 }
                 continue;
@@ -176,6 +253,25 @@ impl Planner<'_> {
         }
     }
 
+    /// Index just the rule members once, before the request is adjusted.
+    fn requested(&self, rules: &[Applied<'_>]) -> BTreeMap<NetId, usize> {
+        if rules.is_empty() {
+            return BTreeMap::new();
+        }
+        let indices: BTreeMap<_, _> = self
+            .request
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(i, net)| (net.name.as_str(), i))
+            .collect();
+        rules
+            .iter()
+            .flat_map(|(_, nets)| nets)
+            .filter_map(|&id| Some((id, *indices.get(self.name(Some(id)))?)))
+            .collect()
+    }
+
     pub(super) fn length_rules(&mut self, rules: &[Applied<'_>]) {
         if self.options.ignore_length_rules {
             return;
@@ -187,17 +283,17 @@ impl Planner<'_> {
             .flat_map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
             .collect();
         let board = self.board;
+        let requested = self.requested(rules);
         let mut routed = None;
         let mut unjoined = None;
         for (rule, nets) in rules {
             let open: Vec<(NetId, usize)> = nets
                 .iter()
-                .filter_map(|&id| {
-                    let name = self.name(Some(id));
-                    let mut nets = self.request.nets.iter();
-                    Some((id, nets.position(|net| net.name == name)?))
-                })
+                .filter_map(|&id| Some((id, *requested.get(&id)?)))
                 .collect();
+            if rule.within_pairs || open.is_empty() {
+                continue;
+            }
             let single: Vec<(NetId, usize)> = open
                 .iter()
                 .copied()
@@ -205,7 +301,7 @@ impl Planner<'_> {
                 .collect();
             // The limits for one pair, or within each, are with the pair.
             let own = rule.kind == LengthRuleKind::Length;
-            if rule.within_pairs || single.is_empty() && (own || nets.len() <= 2) {
+            if single.is_empty() && (own || nets.len() <= 2) {
                 continue;
             }
             let limits = Limits::of(rule).and_then(|limits| match rule.kind {
@@ -216,39 +312,19 @@ impl Planner<'_> {
                     ..LengthMatch::default()
                 }),
                 LengthRuleKind::Matched | LengthRuleKind::Skew => {
-                    let unjoined = unjoined.get_or_insert_with(|| self.open_nets());
-                    let waiting = nets.iter().find(|&&id| {
-                        !open.iter().any(|&(other, _)| other == id) && unjoined.contains(&id)
-                    });
-                    if let Some(&other) = waiting {
-                        let net = board.nets[other].name.clone();
-                        Err(LengthRuleProblem::WaitsFor { net })
-                    } else if let Some(tolerance) = limits.tolerance.or(limits.max) {
-                        let measured = routed.get_or_insert_with(|| length::compute(board));
-                        let mut limits = LengthMatch {
-                            max_skew_nm: Some(tolerance),
-                            ..LengthMatch::default()
-                        };
-                        // Nets that are routed already set the length for the others.
-                        for net in measured.nets.iter().filter(|net| {
-                            nets.contains(&net.net) && !open.iter().any(|&(id, _)| id == net.net)
-                        }) {
-                            let lengths = || net.pairs.iter().map(|pair| pair.length);
-                            let most = lengths().max().map(|most| (most - tolerance).max(0));
-                            limits.min_length_nm = limits.min_length_nm.max(most);
-                            limits.max_length_nm = least(
-                                limits.max_length_nm,
-                                lengths().min().map(|length| length + tolerance),
-                            );
-                        }
-                        if limits.min_length_nm > limits.max_length_nm.or(Some(i64::MAX)) {
-                            Err(LengthRuleProblem::RoutedNetsDiffer)
-                        } else {
-                            Ok(limits)
-                        }
-                    } else {
-                        Err(LengthRuleProblem::NoTolerance)
+                    if open.len() == nets.len() {
+                        return limits.matched(rule, std::iter::empty());
                     }
+                    let unjoined = unjoined.get_or_insert_with(|| self.open_nets());
+                    let fixed = nets.iter().filter(|id| !requested.contains_key(*id));
+                    if let Some(&other) = fixed.clone().find(|id| unjoined.contains(*id)) {
+                        let net = board.nets[other].name.clone();
+                        return Err(LengthRuleProblem::WaitsFor { net });
+                    }
+                    let measured =
+                        routed.get_or_insert_with(|| partners(board, rules, &requested, unjoined));
+                    let pairs = fixed.filter_map(|id| measured.get(id)).flatten();
+                    limits.matched(rule, pairs.map(|pair| pair.length))
                 }
             });
             let limits = limits.and_then(|limits| {
@@ -277,7 +353,7 @@ impl Planner<'_> {
                                 ..limits.clone()
                             });
                         }
-                    } else if !names.is_empty() {
+                    } else {
                         names.sort_unstable();
                         self.request.length_matches.push(LengthMatch {
                             nets: names,
@@ -293,33 +369,35 @@ impl Planner<'_> {
                 }
             }
         }
-        // What cannot be routed takes the rest of its groups with it.
-        loop {
-            let out = |planner: &Self, name: &String| {
-                planner
-                    .skipped
-                    .keys()
-                    .any(|&id| planner.names[id] == Some(name.as_str()))
-            };
-            let split = |nets: &[&String]| {
-                let gone = nets.iter().find(|name| out(self, name))?;
-                let left = nets.iter().find(|name| !out(self, name))?;
-                Some([(*gone).clone(), (*left).clone()])
-            };
+        self.skip_partners();
+    }
+
+    /// What cannot be routed takes the rest of its groups with it.
+    fn skip_partners(&mut self) {
+        if self.request.length_matches.is_empty() && self.request.differential_pairs.is_empty() {
+            return;
+        }
+        let mut out: BTreeSet<String> = self
+            .skipped
+            .keys()
+            .filter_map(|&id| self.names[id].map(str::to_owned))
+            .collect();
+        while !out.is_empty() {
             let mut groups = self.request.length_matches.iter();
-            let pairs = self.request.differential_pairs.iter();
+            let mut pairs = self.request.differential_pairs.iter();
             let next = groups
-                .find_map(|group| split(&group.nets.iter().collect::<Vec<_>>()))
-                .map(|[gone, left]| (left, OpenReason::MatchedNetOpen { net: gone }))
+                .find_map(|group| split(&group.nets, &out))
+                .map(|[net, left]| (left, OpenReason::MatchedNetOpen { net }))
                 .or_else(|| {
-                    let mut nets = pairs.map(|p| [&p.positive_net, &p.negative_net]);
-                    let [net, left] = nets.find_map(|nets| split(&nets))?;
+                    let [net, left] = pairs
+                        .find_map(|pair| split(&[&pair.positive_net, &pair.negative_net], &out))?;
                     Some((left, OpenReason::OtherHalfOpen { net }))
                 });
             let Some((left, reason)) = next else {
                 break;
             };
             self.skip_name(&left, &reason);
+            out.insert(left);
         }
     }
 
@@ -336,7 +414,7 @@ impl Planner<'_> {
             .collect()
     }
 
-    pub(super) fn skip_name(&mut self, name: &str, reason: &OpenReason) {
+    fn skip_name(&mut self, name: &str, reason: &OpenReason) {
         if let Some(id) = self.names.iter().position(|net| *net == Some(name)) {
             self.skip(id, reason);
         }
@@ -389,6 +467,14 @@ impl Planner<'_> {
         };
         groups.iter().map(inside).sum()
     }
+}
+
+/// The first skipped and first remaining member, in request order.
+fn split(nets: &[impl AsRef<str>], out: &BTreeSet<String>) -> Option<[String; 2]> {
+    let mut nets = nets.iter().map(AsRef::as_ref);
+    let gone = nets.clone().find(|name| out.contains(*name))?;
+    let left = nets.find(|name| !out.contains(*name))?;
+    Some([gone.to_owned(), left.to_owned()])
 }
 
 /// That a rule of the board is not kept, and why.

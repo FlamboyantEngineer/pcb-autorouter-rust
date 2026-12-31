@@ -1340,8 +1340,6 @@ impl<'a> Geometry<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::slice;
-
     use super::*;
     use crate::protocol::Obstacle;
 
@@ -1367,16 +1365,21 @@ mod tests {
         request
     }
 
-    #[test]
-    fn exactly_the_clearance_is_enough_beside_every_kind_of_copper_and_edge() {
+    fn board_with_obstacle() -> Request {
         let mut request = board();
-        request.cutouts = vec![square(20 * NM, 20 * NM, 30 * NM, 30 * NM)];
         request.obstacles = vec![Obstacle {
             layer: "F".into(),
             net: "B".into(),
             polygon: square(60 * NM, 20 * NM, 70 * NM, 30 * NM),
             ..Obstacle::default()
         }];
+        request
+    }
+
+    #[test]
+    fn exactly_the_clearance_is_enough_beside_every_kind_of_copper_and_edge() {
+        let mut request = board_with_obstacle();
+        request.cutouts = vec![square(20 * NM, 20 * NM, 30 * NM, 30 * NM)];
         let geometry = Geometry::new(&request);
         let net = &request.nets[0];
         for (what, x, side) in [
@@ -1400,45 +1403,48 @@ mod tests {
         }
     }
 
+    /// Lay each shape first in turn, then keep the via for the via-to-via check.
+    fn check_both_orders(request: &Request, at: Point, clear: bool) -> Geometry<'_> {
+        let [a, b] = [&request.nets[0], &request.nets[1]];
+        let start = [10 * NM, 50 * NM];
+        let end = [90 * NM, 50 * NM];
+        let track = Track {
+            net: b.name.clone(),
+            layer: "F".into(),
+            start,
+            end,
+            width_nm: b.width_nm,
+        };
+        let mut with_track = Geometry::new(request);
+        with_track.add_net(b, &[track], &[]);
+        assert_eq!(with_track.via_clear(a, at), clear);
+        let via = Via {
+            net: b.name.clone(),
+            at,
+            diameter_nm: b.via_diameter_nm,
+            drill_nm: b.via_drill_nm,
+        };
+        let mut with_via = Geometry::new(request);
+        with_via.add_net(b, &[], &[via]);
+        assert_eq!(with_via.track_clear(a, 0, start, end), clear);
+        with_via
+    }
+
     #[test]
     fn a_via_and_a_track_keep_the_same_distance_in_both_orders() {
         for extra in [0, 1] {
-            check_via_spacing(extra);
-        }
-    }
-
-    fn check_via_spacing(extra: i64) {
-        let mut request = board();
-        for net in &mut request.nets {
-            net.via_diameter_nm += extra;
-            net.width_nm += extra;
-        }
-        let [a, b] = [&request.nets[0], &request.nets[1]];
-        for (nearer, clear) in [(0, true), (1, false)] {
-            let ends = [[10 * NM, 50 * NM], [90 * NM, 50 * NM]];
-            // Two extra half nanometres together add one nanometre.
-            let at = [50 * NM, 56 * NM + extra - nearer];
-            let track = Track {
-                net: b.name.clone(),
-                layer: "F".into(),
-                start: ends[0],
-                end: ends[1],
-                width_nm: b.width_nm,
-            };
-            let mut with_track = Geometry::new(&request);
-            with_track.add_net(b, slice::from_ref(&track), &[]);
-            assert_eq!(with_track.via_clear(a, at), clear);
-            let via = Via {
-                net: b.name.clone(),
-                at,
-                diameter_nm: b.via_diameter_nm,
-                drill_nm: b.via_drill_nm,
-            };
-            let mut with_via = Geometry::new(&request);
-            with_via.add_net(b, &[], slice::from_ref(&via));
-            assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
-            let next = [at[0] + 8 * NM + extra - nearer, at[1]];
-            assert_eq!(with_via.via_clear(a, next), clear);
+            let mut request = board();
+            for net in &mut request.nets {
+                net.via_diameter_nm += extra;
+                net.width_nm += extra;
+            }
+            for (nearer, clear) in [(0, true), (1, false)] {
+                // Two extra half nanometres together add one nanometre.
+                let at = [50 * NM, 56 * NM + extra - nearer];
+                let with_via = check_both_orders(&request, at, clear);
+                let next = [at[0] + 8 * NM + extra - nearer, at[1]];
+                assert_eq!(with_via.via_clear(&request.nets[0], next), clear);
+            }
         }
     }
 
@@ -1446,43 +1452,17 @@ mod tests {
     fn the_hole_of_a_new_via_keeps_its_distance_to_copper_in_both_orders() {
         let mut request = board();
         request.min_hole_to_copper_nm = 5 * NM;
-        let [a, b] = [&request.nets[0], &request.nets[1]];
-        let ends = [[10 * NM, 50 * NM], [90 * NM, 50 * NM]];
         for (nearer, clear) in [(0, true), (1, false)] {
             // The hole and the track have radii of 0.15 mm and 0.1 mm. The ring is only 0.15 mm wide.
             let at = [50 * NM, 57 * NM + NM / 2 - nearer];
-            let track = Track {
-                net: b.name.clone(),
-                layer: "F".into(),
-                start: ends[0],
-                end: ends[1],
-                width_nm: b.width_nm,
-            };
-            let mut with_track = Geometry::new(&request);
-            with_track.add_net(b, slice::from_ref(&track), &[]);
-            assert_eq!(with_track.via_clear(a, at), clear);
-            let via = Via {
-                net: b.name.clone(),
-                at,
-                diameter_nm: b.via_diameter_nm,
-                drill_nm: b.via_drill_nm,
-            };
-            let mut with_via = Geometry::new(&request);
-            with_via.add_net(b, &[], slice::from_ref(&via));
-            assert_eq!(with_via.track_clear(a, 0, ends[0], ends[1]), clear);
+            check_both_orders(&request, at, clear);
         }
     }
 
     #[test]
     fn copper_without_a_clearance_does_not_touch_other_copper() {
-        let mut request = board();
+        let mut request = board_with_obstacle();
         request.nets[0].clearance_nm = 0;
-        request.obstacles = vec![Obstacle {
-            layer: "F".into(),
-            net: "B".into(),
-            polygon: square(60 * NM, 20 * NM, 70 * NM, 30 * NM),
-            ..Obstacle::default()
-        }];
         let geometry = Geometry::new(&request);
         for (x, clear) in [(59 * NM, false), (59 * NM - 1, true)] {
             let track = [[x, 15 * NM], [x, 35 * NM]];

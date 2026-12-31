@@ -1,11 +1,11 @@
 //! Physical pin separation and the path between the selected pads.
 
 use ecad_model::board::Board;
-use ecad_model::length::{LengthOptions, compute_nets};
 use serde::{Deserialize, Serialize};
 
 use super::NoConnection;
 use super::connect::{nearest, pads, shared_net};
+use super::lengths::measure;
 use crate::PinDistance;
 
 /// The selected pads and their geometric and routed distances.
@@ -52,13 +52,8 @@ fn routed(board: &Board, pair: [usize; 2]) -> RoutedDistance {
     if pair.iter().any(|&i| board.pads[i].copper.is_none()) {
         return RoutedDistance::NoCopper;
     }
-    // A stored report can precede the most recent routing edit. Recompute
-    // just this net, including small power nets when explicitly queried.
-    let options = LengthOptions {
-        skip_power: false,
-        ..LengthOptions::default()
-    };
-    let lengths = compute_nets(board, options, &[net])
+    // A stored report can precede the most recent routing edit.
+    let lengths = measure(board, &[net])
         .pop()
         .expect("two copper pads on this net");
     if lengths.skipped.is_some() {

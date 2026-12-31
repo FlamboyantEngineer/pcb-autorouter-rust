@@ -137,15 +137,10 @@ fn another_tool_can_fill_the_pours_and_an_error_changes_nothing() {
     };
     let cancel = CancelToken::new();
     let mut router = Router::new();
-    route_board_with(
-        &mut board,
-        &options,
-        &mut router,
-        &cancel,
-        &mut fill,
-        &mut |_| {},
-    )
-    .unwrap();
+    let mut run = |board: &mut Board, fill: &mut dyn FnMut(&mut Board) -> Result<(), Error>| {
+        route_board_with(board, &options, &mut router, &cancel, fill, &mut |_| {})
+    };
+    run(&mut board, &mut fill).unwrap();
     assert!(count > 1);
 
     let mut board = start.clone();
@@ -153,25 +148,11 @@ fn another_tool_can_fill_the_pours_and_an_error_changes_nothing() {
         let message = "no".to_owned();
         Err(BoardError::Fill { message }.into())
     };
-    let result = route_board_with(
-        &mut board,
-        &options,
-        &mut router,
-        &cancel,
-        &mut fail,
-        &mut |_| {},
-    );
+    let result = run(&mut board, &mut fail);
     assert!(matches!(result, Err(Error::Board(BoardError::Fill { .. }))));
+    assert_eq!(board, start);
     cancel.cancel();
-    let mut fill = |board: &mut Board| fill_pours(board, &options);
-    let result = route_board_with(
-        &mut board,
-        &options,
-        &mut router,
-        &cancel,
-        &mut fill,
-        &mut |_| {},
-    );
+    let result = run(&mut board, &mut |board| fill_pours(board, &options));
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(board, start);
 }
