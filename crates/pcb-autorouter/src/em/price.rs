@@ -266,6 +266,47 @@ impl Field {
         })
     }
 
+    /// The tracks of other nets that can have a price in a window.
+    fn neighbours<'a>(
+        &'a self,
+        net: &Net,
+        window: Bounds,
+        laid: &'a [Segment],
+        with_fixed: bool,
+    ) -> Vec<&'a Segment> {
+        let own = self.numbers.get(&net.name).copied();
+        let Some(own) = own.filter(|&own| !self.facts[own].quiet) else {
+            return Vec::new();
+        };
+        let reach = self.stack.reach + net.width_nm;
+        let near = |segment: &&Segment| {
+            Bounds::between(segment.start, segment.end)
+                .grow(reach + segment.width)
+                .intersects(window)
+        };
+        let widest = 20_000_000.min(reach * 4);
+        let mut tracks: Vec<&Segment> = laid.iter().filter(near).collect();
+        if with_fixed {
+            tracks.extend(self.fixed.within(window.grow(widest)).filter(near));
+        }
+        tracks.retain(|segment| segment.net != own && !self.apart(own, segment.net));
+        tracks
+    }
+
+    /// How far a track of this width has to move from the line of another one until they no longer count for each other.
+    pub(crate) fn way_out(&self, width: i64) -> i64 {
+        self.stack.reach + width
+    }
+
+    /// The room that a window needs on each side, so that its net can keep away from the tracks that are there now. 0: none.
+    pub(crate) fn room(&self, net: &Net, window: Bounds) -> i64 {
+        if self.neighbours(net, window, &self.laid, true).is_empty() {
+            0
+        } else {
+            self.way_out(net.width_nm)
+        }
+    }
+
     /// What it costs more to enter each node of a grid for the coupling with tracks around it, in thousandths of a step.
     /// Empty: nothing.
     ///
@@ -279,28 +320,10 @@ impl Field {
         laid: &[Segment],
         with_fixed: bool,
     ) -> Vec<u32> {
-        let Some(&own) = self.numbers.get(&net.name) else {
+        let mut tracks = self.neighbours(net, grid.extent(), laid, with_fixed);
+        let Some(&own) = self.numbers.get(&net.name).filter(|_| !tracks.is_empty()) else {
             return Vec::new();
         };
-        if self.facts[own].quiet {
-            return Vec::new();
-        }
-        let reach = self.stack.reach + net.width_nm;
-        let window = grid.extent();
-        let near = |segment: &&Segment| {
-            Bounds::between(segment.start, segment.end)
-                .grow(reach + segment.width)
-                .intersects(window)
-        };
-        let widest = 20_000_000.min(reach * 4);
-        let mut tracks: Vec<&Segment> = laid.iter().filter(near).collect();
-        if with_fixed {
-            tracks.extend(self.fixed.within(window.grow(widest)).filter(near));
-        }
-        tracks.retain(|segment| segment.net != own && !self.apart(own, segment.net));
-        if tracks.is_empty() {
-            return Vec::new();
-        }
         tracks.sort_by_key(|segment| segment.net);
         let mut nets: Vec<Neighbour<'_>> = tracks
             .chunk_by(|a, b| a.net == b.net)

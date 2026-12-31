@@ -100,7 +100,9 @@ no proof that a board keeps a limit for emission or immunity.
   first needed and kept for the job. Nothing is stored for each pair of nets.
 - **AR-EM-11** A step beside another net costs more: `strength` times the weighted risk that 10 mm at that distance would have, in steps, at
   most 4 for one net and 8 for all. So the price grows with the length of a run and with how close it is. It is never negative, and the estimate of the distance that is left stays a lower bound. A
-  window prices the 64 nearest nets and counts the others. Behind a plane there is no price.
+  window prices the 64 nearest nets and counts the others. Behind a plane there is no price. A price can only act inside of
+  the [window](ROUTING.md#search) of a search. Where nets are laid at once it goes at least as far as `reach_nm` and a track, up to 400
+  steps of the grid. For a net on its own it is as in a job without this mode, so the first way can stay beside another net.
 - **AR-EM-12** Values also give a net a place in its pass, from −8 to 8, after `netclass_order`: from the routing
   priority, a small noise budget at a high impedance, or a steep step. Passes, pairs, capacitors and lengths keep their order.
   While nets are [laid at once](ROUTING.md#all-nets-at-once) it makes a crossing up to twice as dear for a net that
@@ -114,7 +116,9 @@ no proof that a board keeps a limit for emission or immunity.
   with the prices of a job without this mode. The first two are left out when they would move more than 24 nets and more than a
   quarter of all. So the rest of a quiet board
   stays, and only the last start costs what laying all nets does in a job without this mode.
-  Complete protected nets stay. A start counts only when fewer links are open. At the end nets are laid again, the one with the greatest risk first, one try each. A new route stays only when it is legal
+  Complete protected nets stay. A start counts only when fewer links are open. At the end nets are laid again, the one with the greatest risk first, one try each. The
+  window of such a try goes as far as `reach_nm` and a track around the net when something in it has a price, if that makes at most 720,000 grid
+  points. A net does not get this room before all are laid: on a full board it would take the place of others. A new route stays only when it is legal
   and complete, has at most 90 % of the risk of the old one, and is not longer than the saved risk is worth at
   the price above. The [clean-up](ROUTING.md#clean-up) drops routes that raise the risk. All of it ends at fixed counts.
 - **AR-EM-14** The search runs on the CPU. With `Backend::Gpu` the job says so in `Metrics::selection_reason` before
@@ -178,21 +182,22 @@ The equations were written from these, without code of others.
 
   | Nets | Time, off → on | Most | States, million | Vias | Length, mm | Risk |
   | --- | --- | --- | --- | --- | --- | --- |
-  | 40 | 42 → 48 ms | 1.3 | 0.22 → 0.20 | 8 → 12 | 289 → 292 | 0.58 → 0.08 |
-  | 80 | 138 → 219 ms | 2.4 | 1.03 → 1.30 | 40 → 56 | 811 → 816 | 2.3 → 0.35 |
-  | 160 | 0.58 → 1.27 s | 2.5 | 5.9 → 7.9 | 134 → 166 | 2242 → 2261 | 7.8 → 1.2 |
-  | 240 | 1.36 → 3.32 s | 2.4 | 15.6 → 20.3 | 292 → 346 | 4218 → 4241 | 17.2 → 3.6 |
-  | 320 | 4.43 → 8.17 s | 2.5 | 35.4 → 46.7 | 464 → 574 | 6390 → 6481 | 38.8 → 9.5 |
-  | 320, `light` | 4.49 → 6.65 s | 2.3 | 35.4 → 39.3 | 464 → 556 | 6390 → 6438 | 38.8 → 12.3 |
-  | 320, `thorough` | 4.49 → 13.2 s | 3.2 | 35.4 → 60.5 | 464 → 598 | 6390 → 6499 | 38.8 → 6.6 |
-  | 160, all critical | 0.59 → 1.87 s | 4.2 | 5.9 → 9.2 | 134 → 244 | 2242 → 2301 | 19.9 → 6.1 |
-  | 320, all critical | 4.68 → 9.80 s | 2.8 | 35.4 → 59.1 | 464 → 686 | 6390 → 6599 | 98.7 → 44.5 |
+  | 40 | 43 → 47 ms | 1.2 | 0.22 → 0.20 | 8 → 12 | 289 → 292 | 0.58 → 0.08 |
+  | 80 | 139 → 229 ms | 2.7 | 1.03 → 1.32 | 40 → 56 | 811 → 816 | 2.3 → 0.34 |
+  | 160 | 0.59 → 1.29 s | 2.3 | 5.9 → 7.9 | 134 → 166 | 2242 → 2261 | 7.8 → 1.2 |
+  | 240 | 1.36 → 3.37 s | 2.7 | 15.6 → 20.4 | 292 → 348 | 4218 → 4241 | 17.2 → 3.7 |
+  | 320 | 4.36 → 8.43 s | 2.5 | 35.4 → 46.9 | 464 → 574 | 6390 → 6481 | 38.8 → 9.4 |
+  | 320, `light` | 4.50 → 6.69 s | 2.5 | 35.4 → 39.4 | 464 → 556 | 6390 → 6438 | 38.8 → 12.3 |
+  | 320, `thorough` | 4.36 → 14.5 s | 4.0 | 35.4 → 61.9 | 464 → 594 | 6390 → 6506 | 38.8 → 6.3 |
+  | 160, all critical | 0.59 → 2.10 s | 4.6 | 5.9 → 9.5 | 134 → 246 | 2242 → 2302 | 19.9 → 6.1 |
+  | 320, all critical | 4.37 → 10.7 s | 2.9 | 35.4 → 60.2 | 464 → 688 | 6390 → 6595 | 98.7 → 47.3 |
 
   With 320 nets `balanced` left less risk than `light` and more than `thorough` on each of the 7 boards. Three of those 21 runs
   needed a start for an open net. The one with the nets around it was enough each time. States count such starts too.
 
-  The budget is three times the time of a job without the mode, and five times where all nets are critical or all are laid
-  again. Because of these costs and the additional vias the mode is opt-in. The most memory a process took went from 61 to 59 MB with
-  160 critical nets and from 172 to 174 MB with 320.
+  The budget is three times the time of a job without the mode, four times with `thorough`, and five times where all nets are critical or all are laid
+  again. The room for nets that are laid again takes 3 to 10 % of the time in `thorough`. These boards have planes close to their tracks and gain little by it. Two
+  nets 1 mm apart without a plane do: `thorough` left all of their risk before and leaves none now. Because of these costs and the additional vias the mode is opt-in. The most memory a process took went from 58 to 62 MB with
+  160 critical nets and from 174 to 172 MB with 320.
 - **AR-EM-19** The shared example `crates/ecad-project/tests/data/electrical/requests.json` of pcb-viewer-rust goes through
   the request and back without a change and routes.

@@ -452,6 +452,88 @@ fn a_sensitive_net_goes_around_the_switching_node_and_a_robust_one_stays() {
     }
 }
 
+/// Nets of 40 mm side by side at this pitch, the first a source and the others sensitive, with a lot of
+/// room around them and no plane, so that coupling reaches far.
+fn side_by_side(count: i64, pitch: i64, preset: ElectricalPreset) -> Request {
+    let mut request = board(60 * MM, 30 * MM, 1);
+    let mut nets = Vec::new();
+    for (index, name) in ["SW", "FB", "FB2"][..count as usize].iter().enumerate() {
+        let y = 14 * MM + index as i64 * pitch;
+        let ends = vec![terminal(10 * MM, y, F), terminal(50 * MM, y, F)];
+        request.nets.push(net(name, Pass::Other, ends));
+        nets.push((*name, if index == 0 { switch() } else { feedback() }));
+    }
+    know(&mut request, &nets, Vec::new());
+    let own = request.electrical.as_mut().unwrap();
+    own.stack = None;
+    own.options.preset = preset;
+    request
+}
+
+/// The risk of a job with this preset, up to the distance that `thorough` looks at.
+fn risk_far_out(request: &Request) -> f64 {
+    let reply = complete(request);
+    let mut far = request.clone();
+    far.electrical.as_mut().unwrap().options.reach_nm = Some(2_500_000);
+    far.electrical_report(&reply).unwrap().total_risk
+}
+
+/// AR-EM-13: a net that is laid again has room for the way around a neighbour.
+#[test]
+fn a_track_can_move_as_far_as_coupling_counts() {
+    for (negotiate, grid) in [
+        (false, 100_000),
+        (false, 50_000),
+        (false, 25_000),
+        (true, 100_000),
+    ] {
+        let mut request = side_by_side(2, MM, ElectricalPreset::Thorough);
+        request.negotiate = negotiate;
+        request.grid_nm = grid;
+        let on = risk_far_out(&request);
+        set_mode(&mut request, ElectricalMode::Off);
+        let off = risk_far_out(&request);
+        assert!(on < 0.1 * off, "{negotiate} {grid}: {on} of {off}");
+    }
+}
+
+/// AR-EM-11: nets that are laid at once have the same room on a fine grid, without the tries at the end.
+#[test]
+fn nets_laid_at_once_get_away_on_a_fine_grid() {
+    let mut request = beside_a_switch("FB", feedback());
+    request.negotiate = true;
+    request.grid_nm = 25_000;
+    let ends = [8, 12].map(|x| terminal(x * MM, 2 * MM, F));
+    request.nets.push(net("LED", Pass::Other, ends.into()));
+    let own = request.electrical.as_mut().unwrap();
+    own.stack = None;
+    own.options.preset = ElectricalPreset::Thorough;
+    own.options.reroutes = Some(0);
+    let on = risk_far_out(&request);
+    set_mode(&mut request, ElectricalMode::Off);
+    let off = risk_far_out(&request);
+    assert!(on < 0.1 * off, "{on} of {off}");
+}
+
+/// AR-EM-11: a preset that looks further and pays more leaves no more risk.
+#[test]
+fn thorough_is_not_worse_than_balanced_on_a_small_board() {
+    for (count, pitch) in [(2, MM), (3, MM), (3, 1_300_000)] {
+        for negotiate in [false, true] {
+            let [balanced, thorough] = [ElectricalPreset::Balanced, ElectricalPreset::Thorough]
+                .map(|preset| {
+                    let mut request = side_by_side(count, pitch, preset);
+                    request.negotiate = negotiate;
+                    risk_far_out(&request)
+                });
+            assert!(
+                thorough <= balanced,
+                "{count} {pitch} {negotiate}: {thorough} {balanced}"
+            );
+        }
+    }
+}
+
 /// AR-EM-7, AR-EM-11: the price is that of the board without a plane between, or with one.
 #[test]
 fn another_layer_costs_nothing_behind_a_plane() {

@@ -14,7 +14,7 @@ use crate::em::price::Field as Coupling;
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry, Prepared, cross, drills_separate, track_segment_legal};
 use crate::gpu::{Gpu, GpuOptions, WindowResult};
-use crate::grid::{Grid, grid_extent};
+use crate::grid::{Grid, MAX_NODES, grid_extent};
 use crate::octilinear::{ORTHO_COST, VIA_COST};
 use crate::protocol::{
     AttemptProfile, Backend, DecouplingResult, DecouplingStatus, DifferentialPairResult,
@@ -29,6 +29,9 @@ use crate::search::{Anchor, Frontier, Path, Search, anchors};
 const BATCH_NETS: usize = 32;
 const BATCH_NODES: usize = 120_000;
 const SEARCH_REACH: [i64; 3] = [8, 24, 64];
+/// Grid nodes of the largest window for a net that is laid again for its coupling. A net gets one such try, so it can be
+/// larger than the others.
+const ROOMY_NODES: usize = 4 * MAX_NODES;
 const POWER_WINDOW_LIMIT: usize = 320;
 const POWER_NODE_LIMIT: usize = 4_000_000;
 /// What each group adds to the two limits above in the second round, since each needs a link: a
@@ -185,6 +188,8 @@ pub(crate) struct Job {
     coupling: Option<(Coupling, Result<(), ElectricalFallback>)>,
     /// The searches look for any way at all, whatever its coupling.
     any_way: bool,
+    /// Nets are laid again for less coupling, in windows with room for that.
+    roomy: bool,
     #[cfg(test)]
     simulate_batches: bool,
 }
@@ -258,6 +263,7 @@ impl Job {
             threads,
             coupling: None,
             any_way: false,
+            roomy: false,
             #[cfg(test)]
             simulate_batches: false,
         })
@@ -905,6 +911,35 @@ impl Job {
         Ok(None)
     }
 
+    /// The grid nodes that a window can have.
+    fn window_limit(&self) -> usize {
+        if self.roomy { ROOMY_NODES } else { MAX_NODES }
+    }
+
+    /// How far a window goes around two groups: `reach`, or for a net that is laid again for its coupling up to where
+    /// the tracks around it no longer count. The first way of a net gets no such room: on a full board it would take
+    /// the place of others.
+    fn window_reach(
+        &self,
+        request: &Request,
+        net: &Net,
+        bounds: Bounds,
+        layers: usize,
+        [a, b]: [&[Terminal]; 2],
+        reach: i64,
+    ) -> i64 {
+        let Some(coupling) = self.priced_coupling().filter(|_| self.roomy) else {
+            return reach;
+        };
+        let room = coupling.room(net, route_window(a, b, reach).0);
+        let fits = || {
+            let range = route_window(a, b, room).0;
+            let (grid, origin) = (request.grid_nm, request.grid_origin_nm);
+            Grid::nodes_up_to(bounds, range, grid, layers, origin, ROOMY_NODES).is_some()
+        };
+        if room > reach && fits() { room } else { reach }
+    }
+
     fn find(&mut self, search: &Search<'_>, prepare_us: u128) -> Result<Option<Path>, Error> {
         self.find_window(search, prepare_us, false)
             .map(|(path, _)| path)
@@ -952,7 +987,9 @@ impl Job {
         previous: Option<&Grid>,
     ) -> Option<Grid> {
         if !self.metrics.gpu_grid_reuse {
-            return Grid::build(bounds, range, pitch, layers, geometry, net);
+            let rules = geometry.track_rules(net);
+            let limit = self.window_limit();
+            return Grid::build_large(bounds, range, pitch, layers, geometry, rules, limit);
         }
         let (grid, reused) =
             Grid::build_reusing(bounds, range, pitch, layers, geometry, net, previous)?;
@@ -1609,7 +1646,9 @@ impl Job {
             };
             let demand = self.corridor_demand.clone();
             let evidence = self.evidence[net].clone();
+            self.roomy = true;
             let laid = self.route_net(board, bounds, net, routes);
+            self.roomy = false;
             result.tries += 1;
             let better = match &laid {
                 Ok((copper, None)) if !copper.incomplete => {
@@ -2498,8 +2537,15 @@ impl Job {
                         );
                         return Ok(Some(reason));
                     }
-                    let (range, start, end) =
-                        route_window(&source, &target, request.grid_nm * reach);
+                    let reach = self.window_reach(
+                        request,
+                        net,
+                        bounds,
+                        layers.len(),
+                        [&source, &target],
+                        request.grid_nm * reach,
+                    );
+                    let (range, start, end) = route_window(&source, &target, reach);
                     let extent =
                         grid_extent(bounds, range, request.grid_nm, request.grid_origin_nm);
                     if previous.as_ref().is_some_and(
@@ -2668,8 +2714,15 @@ impl Job {
                 break;
             }
             let original_sizes = copper.sizes();
-            let reach = SEARCH_REACH[stage];
-            let (range, start, end) = route_window(&groups[a], &groups[b], request.grid_nm * reach);
+            let reach = self.window_reach(
+                request,
+                net,
+                bounds,
+                layers.len(),
+                [&groups[a], &groups[b]],
+                request.grid_nm * SEARCH_REACH[stage],
+            );
+            let (range, start, end) = route_window(&groups[a], &groups[b], reach);
             let connection = Connection {
                 request,
                 net,
@@ -2698,12 +2751,13 @@ impl Job {
             }
             let preparation = Instant::now();
             let widest = SEARCH_REACH.len() - 1;
-            let Some(nodes) = Grid::window_nodes(
+            let Some(nodes) = Grid::nodes_up_to(
                 bounds,
                 range,
                 request.grid_nm,
                 layers.len(),
                 request.grid_origin_nm,
+                self.window_limit(),
             ) else {
                 let elapsed_us = preparation.elapsed().as_micros();
                 self.metrics.grid_prepare_us += elapsed_us;
@@ -2720,8 +2774,16 @@ impl Job {
                 budget_hit = true;
                 continue;
             }
-            let mut grid = Grid::build(bounds, range, request.grid_nm, layers, geometry, net)
-                .expect("prepared routing window fits the fixed node limit");
+            let mut grid = Grid::build_large(
+                bounds,
+                range,
+                request.grid_nm,
+                layers,
+                geometry,
+                geometry.track_rules(net),
+                self.window_limit(),
+            )
+            .expect("prepared routing window fits the fixed node limit");
             let (laid, anchored) = self.search_window(
                 &connection,
                 &mut grid,
@@ -2734,9 +2796,11 @@ impl Job {
                 copper.record_branch([a, b], original_sizes);
                 parents[second] = first;
                 missing -= 1;
-            } else if let Some(next_reach) = SEARCH_REACH.get(stage + 1) {
-                let penalty = (next_reach - reach) * request.grid_nm;
-                pairs.push(Reverse((false, priority + penalty, a, b, stage + 1)));
+            } else if let Some((next, wider)) = (SEARCH_REACH.iter().enumerate())
+                .map(|(next, steps)| (next, steps * request.grid_nm))
+                .find(|&(next, wider)| next > stage && wider > reach)
+            {
+                pairs.push(Reverse((false, priority + wider - reach, a, b, next)));
             } else if anchored
                 && grid_extent(bounds, range, request.grid_nm, request.grid_origin_nm)
                     != whole_board

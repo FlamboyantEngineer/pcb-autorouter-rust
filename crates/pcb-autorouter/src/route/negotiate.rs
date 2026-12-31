@@ -22,7 +22,7 @@ use crate::search::{Scratch, Search, anchors, quick};
 
 /// Free space around the two groups of a link, in steps of the grid. The second is for links that found no way.
 const REACH: [i64; 2] = [40, 120];
-/// The same at most where vias are dear, so that a way without them is seen.
+/// The same at most where vias are dear, so that a way without them is seen, or where tracks keep away from others.
 const WIDEST_REACH: i64 = 400;
 /// The largest window, in nodes.
 const WINDOW_NODES: usize = 6_000_000;
@@ -93,10 +93,15 @@ fn via_price(request: &Request) -> u32 {
     request.costs.via / 3 * 4
 }
 
-/// [`REACH`], and more where a via is worth a longer detour.
-fn reach(request: &Request) -> [i64; 2] {
-    let detour = i64::from(request.costs.via / ORTHO_COST).min(WIDEST_REACH);
-    REACH.map(|reach| reach.max(detour))
+/// [`REACH`], and more where a via is worth a longer detour or on a grid so fine that a net could not get away from what
+/// it couples with.
+fn reach(request: &Request, coupling: Option<&Coupling>) -> [i64; 2] {
+    let detour = i64::from(request.costs.via / ORTHO_COST);
+    let width = request.nets.iter().map(|net| net.width_nm).max();
+    let way_out = coupling.zip(width).map_or(0, |(coupling, width)| {
+        coupling.way_out(width) / request.grid_nm + 1
+    });
+    REACH.map(|reach| reach.max(detour.max(way_out).min(WIDEST_REACH)))
 }
 
 /// Pairs of nets that cross, the lower one first.
@@ -120,6 +125,8 @@ struct Field<'a> {
     coupling: Option<&'a Coupling>,
     /// How often its price between these nets is halved by now.
     halved: u32,
+    /// See [`reach`].
+    reach: [i64; 2],
     bounds: Bounds,
     memory: HashMap<(usize, Point), u32>,
     crossing: u32,
@@ -159,6 +166,7 @@ pub(super) fn negotiate(
 ) -> (Option<Laid>, NegotiationMetrics) {
     let started = crate::clock::Instant::now();
     let (coupling, halved) = coupling.map_or((None, 0), |(own, halved)| (Some(own), halved));
+    let reach = reach(request, coupling);
     let mut metrics = NegotiationMetrics::default();
     let groups: Vec<_> = order
         .iter()
@@ -167,7 +175,7 @@ pub(super) fn negotiate(
         .collect();
     let mut tasks: Vec<Task<'_>> = groups
         .iter()
-        .map(|(index, groups)| task(request, *index, groups))
+        .map(|(index, groups)| task(request, reach, *index, groups))
         .collect();
     if tasks.len() < if laid.is_some() { 1 } else { 2 } {
         return (None, metrics);
@@ -178,8 +186,8 @@ pub(super) fn negotiate(
         nets: tasks.len(),
     });
     let known = boards.take().unwrap_or_else(|| {
-        let area = area(request, bounds, &tasks);
-        let (grids, looked_at) = free(request, geometry, area, &tasks, stop, threads);
+        let area = area(request, reach, bounds, &tasks);
+        let (grids, looked_at) = free(request, reach, geometry, area, &tasks, stop, threads);
         metrics.grid_nodes = looked_at;
         Boards {
             bounds: area,
@@ -194,6 +202,7 @@ pub(super) fn negotiate(
         geometry,
         coupling,
         halved,
+        reach,
         memory: HashMap::new(),
         crossing: CROSSING as u32,
         scratch: Mutex::default(),
@@ -351,8 +360,8 @@ fn places<'a>(net: &'a Net, geometry: &Geometry<'_>) -> Cow<'a, [Vec<Terminal>]>
 }
 
 /// Everything that the largest windows of the nets can reach.
-fn area(request: &Request, bounds: Bounds, tasks: &[Task<'_>]) -> Bounds {
-    let [first, last] = reach(request);
+fn area(request: &Request, reach: [i64; 2], bounds: Bounds, tasks: &[Task<'_>]) -> Bounds {
+    let [first, last] = reach;
     let more = request.grid_nm * (last - first);
     let all = tasks
         .iter()
@@ -526,7 +535,12 @@ impl Task<'_> {
     }
 }
 
-fn task<'a>(request: &'a Request, index: usize, groups: &'a [Vec<Terminal>]) -> Task<'a> {
+fn task<'a>(
+    request: &'a Request,
+    reach: [i64; 2],
+    index: usize,
+    groups: &'a [Vec<Terminal>],
+) -> Task<'a> {
     let net = &request.nets[index];
     let layers = routing_layers(request, net);
     // The shortest tree over the groups.
@@ -542,7 +556,7 @@ fn task<'a>(request: &'a Request, index: usize, groups: &'a [Vec<Terminal>]) -> 
         if first != second {
             parents[second] = first;
             let (range, start, end) =
-                route_window(&groups[a], &groups[b], request.grid_nm * reach(request)[0]);
+                route_window(&groups[a], &groups[b], request.grid_nm * reach[0]);
             links.push(Link {
                 groups: [a, b],
                 start,
@@ -583,6 +597,7 @@ type Sizes = [i64; 5];
 /// that no window of these nets can reach are closed. And the number of nodes that were looked at.
 fn free(
     request: &Request,
+    reach: [i64; 2],
     geometry: &Geometry<'_>,
     bounds: Bounds,
     tasks: &[Task<'_>],
@@ -617,7 +632,7 @@ fn free(
         };
         room -= board.edges.len();
         let extent = board.extent();
-        let [first, last] = reach(request);
+        let [first, last] = reach;
         let more = request.grid_nm * (last - first);
         let windows: Vec<Bounds> = (tasks.iter())
             .filter(|task| task.sizes() == key)
@@ -777,7 +792,7 @@ fn keep(field: &Field<'_>, tasks: &mut [Task<'_>], stop: &Stop, threads: usize) 
 /// Gives the links without a way more room, or gives up those that have had all.
 fn widen(field: &Field<'_>, task: &mut Task<'_>, failed: &[usize]) {
     task.open = false;
-    let reaches = reach(field.request);
+    let reaches = field.reach;
     let on_board = field.boards.contains_key(&task.sizes());
     for &index in failed {
         let link = &mut task.links[index];
@@ -1281,7 +1296,8 @@ mod tests {
             (3_200_000, 0, 3_000_000, true, false),
         ] {
             let request = pair(gap, spacing, holes);
-            let [a, b] = [0, 1].map(|index| task(&request, index, &request.nets[index].groups));
+            let [a, b] =
+                [0, 1].map(|index| task(&request, REACH, index, &request.nets[index].groups));
             assert_eq!(
                 meet(
                     &request,
@@ -1300,7 +1316,7 @@ mod tests {
     fn extra_track_spacing_applies_between_tasks_only_for_two_tracks() {
         let mut request = pair(3_100_000, 0, 0);
         request.track_spacing_nm.insert("S0".into(), 3_000_000);
-        let [a, b] = [0, 1].map(|index| task(&request, index, &request.nets[index].groups));
+        let [a, b] = [0, 1].map(|index| task(&request, REACH, index, &request.nets[index].groups));
         assert_ne!(a.sizes(), b.sizes());
         for (via_a, via_b) in [(false, false), (false, true), (true, false), (true, true)] {
             let first = copper(a.net, via_a);
@@ -1334,14 +1350,14 @@ mod tests {
         })
         .into();
         let geometry = Geometry::new(&request);
-        let task = task(&request, 0, &request.nets[0].groups);
+        let task = task(&request, REACH, 0, &request.nets[0].groups);
         let net = task.net;
         let link = task.links[0].range;
         let window = link.grow(request.grid_nm * (REACH[1] - REACH[0]));
         let board = Bounds::polygon(&request.outline);
         let never = Stop::default();
         let sizes = task.sizes();
-        let (free, _) = free(&request, &geometry, board, &[task], &never, 2);
+        let (free, _) = free(&request, REACH, &geometry, board, &[task], &never, 2);
         let whole = &free[&sizes];
         assert_eq!([whole.width, whole.height], [2001, 2001]);
         assert_eq!(whole.edges[0], 0, "the far corner is not looked at");
@@ -1363,7 +1379,7 @@ mod tests {
     #[test]
     fn only_other_nets_can_add_to_crossing_history() {
         let request = pair(500_000, 100_000, 0);
-        let tasks = [0, 1].map(|i| task(&request, i, &request.nets[i].groups));
+        let tasks = [0, 1].map(|i| task(&request, REACH, i, &request.nets[i].groups));
         let bounds = Bounds::between([0, 0], [1_000_000, 1_000_000]);
         let grid = Grid::closed(
             bounds,
@@ -1381,6 +1397,7 @@ mod tests {
             bounds,
             coupling: None,
             halved: 0,
+            reach: REACH,
             memory: [((0, [0, 0]), MEMORY)].into(),
             crossing: CROSSING as u32,
             scratch: Mutex::default(),

@@ -29,8 +29,8 @@
   laid at once, and at the widest window first for a net on its own. The clean-up does not move a track to a dearer layer. A GPU only has the prices above. A step in a `refill_risks` box costs its penalty more, at
   most 16,000 for all boxes together. With [`electrical`](EM-AWARE.md) a step beside a net that it would disturb costs more too.
 - **AR-RT-7** The search looks at a window around the two groups and widens it from 8 to 24 to 64 grid steps
-  when it finds nothing.
-- **AR-RT-8** A window has at most 180,000 grid points. A connection that is too long for it, or that has
+  when it finds nothing. A net that is laid again for its [coupling](EM-AWARE.md#routing) gets more room from the start.
+- **AR-RT-8** A window has at most 180,000 grid points, or 720,000 for a net that is laid again for its coupling. A connection that is too long for it, or that has
   nothing in the last window, is planned on a coarse grid first and then refined piece by piece. One whose
   last window was the whole board is not: there is nothing left to find.
 - **AR-RT-9** A new branch of a net can join at the pads and other terminals of the groups that are already

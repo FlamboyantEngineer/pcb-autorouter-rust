@@ -4,7 +4,7 @@ use crate::protocol::{Costs, Net, Point, Request};
 
 const VIA_OUT: u32 = 1 << 8;
 const VIA_IN: u32 = 1 << 9;
-const MAX_NODES: usize = 180_000;
+pub(crate) const MAX_NODES: usize = 180_000;
 
 pub(crate) fn grid_extent(
     board: Bounds,
@@ -67,9 +67,21 @@ impl Grid {
         layers: usize,
         grid_origin: Point,
     ) -> Option<usize> {
+        Self::nodes_up_to(board, window, pitch, layers, grid_origin, MAX_NODES)
+    }
+
+    /// The nodes of a window. `None`: more than `limit`.
+    pub(crate) fn nodes_up_to(
+        board: Bounds,
+        window: Bounds,
+        pitch: i64,
+        layers: usize,
+        grid_origin: Point,
+        limit: usize,
+    ) -> Option<usize> {
         let (_, width, height) = grid_extent(board, window, pitch, grid_origin)?;
         let nodes = width.checked_mul(height)?.checked_mul(layers)?;
-        (nodes <= MAX_NODES).then_some(nodes)
+        (nodes <= limit).then_some(nodes)
     }
 
     pub fn build(
