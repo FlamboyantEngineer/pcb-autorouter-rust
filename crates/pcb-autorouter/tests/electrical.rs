@@ -802,14 +802,9 @@ fn the_shared_example_goes_through_json_unchanged_and_routes() {
     let report = reply.electrical.as_ref().unwrap();
     assert!(report.active);
     assert_eq!(report.coverage.nets, 6);
-    // PWM has every value of a source and of a victim, so what FAULT does to it lacks only the edge.
-    let row = report
-        .worst
-        .iter()
-        .find(|row| row.victim == "PWM" && row.aggressor == "FAULT");
-    if let Some(row) = row {
-        assert!(row.assumed.contains(&Assumed::NominalEdge) && !row.quantitative);
-    }
+    // The swing of FAULT is known and its edge is not, so there is no voltage to give.
+    let row = pair(report, "FAULT", "MODE");
+    assert!(row.assumed.contains(&Assumed::NominalEdge) && !row.quantitative);
     let text = serde_json::to_string(&reply).unwrap();
     assert_eq!(
         serde_json::from_str::<Reply>(&text).unwrap().electrical,
