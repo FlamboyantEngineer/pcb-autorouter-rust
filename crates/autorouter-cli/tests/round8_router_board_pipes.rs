@@ -11,6 +11,8 @@ use std::{
 
 use ecad_model::Point;
 use ecad_model::board::{Board, Component, Pad, Track, Via};
+use ecad_model::geometry::{Contour, Shape};
+use ecad_model::layer::Layer;
 use pcb_autorouter::board::{BoardOptions, NetSelect, add_pours, route_board, suggest_pours};
 use serde_json::{Value, json};
 
@@ -144,7 +146,8 @@ fn an_error_is_a_line_with_a_code_and_ends_with_code_1() {
         assert_eq!(error["event"], "error");
         [&error["code"], &error["message"]].map(|text| text.as_str().unwrap().to_owned())
     };
-    let usage = "usage: pcb-autorouter [--lines | --board | --pin-distance | --crosstalk]";
+    let usage =
+        "usage: pcb-autorouter [--lines | --board | --pin-distance | --crosstalk | --electrical]";
     assert_eq!(error(&["--nothing"], ""), ["usage", usage]);
     assert_eq!(error(&["--lines", "extra"], ""), ["usage", usage]);
     assert_eq!(error(&[], "{ incomplete")[0], "json");
@@ -291,4 +294,47 @@ fn a_board_gets_the_copper_that_the_library_gives_it() {
     assert_eq!(answer["unmatched"][0]["name"], "NONE*");
     assert_eq!(answer["moves"], json!([]));
     assert_eq!(answer["mended"], json!(routed.mended));
+}
+
+/// AR-PRG-12, AR-EM-15
+#[test]
+fn electrical_reports_the_coupling_on_a_board_as_it_is() {
+    let mut board = Board {
+        copper_layer_count: 2,
+        outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(30.0, 10.0))],
+        ..Board::default()
+    };
+    for (name, y) in [("SW", 5.0), ("FB", 5.4)] {
+        let net = board.intern_net(name);
+        board.tracks.push(Track {
+            layer: Layer::TOP_COPPER,
+            width: 200_000,
+            shape: Shape::Line {
+                start: Point::from_mm(5.0, y),
+                end: Point::from_mm(25.0, y),
+            },
+            net: Some(net),
+            component: None,
+            id: None,
+        });
+    }
+    let nets = json!({
+        "SW": {"aggressor": {"voltage_swing_v": 5.0, "rise_time_s": 5e-9}},
+        "FB": {"victim": {"load_impedance_ohm": 1e5}}
+    });
+    let input = json!({"board": board, "options": {"electrical": {"nets": nets}}});
+    let output = run(&["--electrical"], serde_json::to_vec(&input).unwrap());
+    assert!(output.status.success());
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = &answer["electrical"];
+    assert_eq!(report["pairs"], 1);
+    assert_eq!(report["worst"][0]["aggressor"], "SW");
+    assert_eq!(report["worst"][0]["quantitative"], false);
+    assert_eq!(report["worst"][0].get("near_end_v"), None);
+    let none = run(
+        &["--electrical"],
+        serde_json::to_vec(&json!({"board": board})).unwrap(),
+    );
+    let none: Value = serde_json::from_slice(&none.stdout).unwrap();
+    assert_eq!(none, json!({"version": 1, "electrical": null}));
 }

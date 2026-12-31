@@ -2,8 +2,10 @@
 
 use ecad_model::board::{Board, NetId, Track, Via, Zone};
 use ecad_model::geometry::Polygon;
-use pcb_autorouter::board::{BoardOptions, OpenReason, Unmatched, fill_pours, route_board_with};
-use pcb_autorouter::{CancelToken, Error, GroundViaReport, MovementEdit, Router};
+use pcb_autorouter::board::{
+    BoardOptions, OpenReason, Unmatched, electrical_report, fill_pours, route_board_with,
+};
+use pcb_autorouter::{CancelToken, ElectricalReport, Error, GroundViaReport, MovementEdit, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::announce;
@@ -37,6 +39,9 @@ pub struct Answer {
     mended: Vec<NetId>,
     /// Names in the options that no net has.
     unmatched: Vec<Unmatched>,
+    /// The coupling of the finished board, when the options ask for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    electrical: Option<ElectricalReport>,
 }
 
 #[derive(Serialize)]
@@ -89,5 +94,23 @@ pub fn route(router: &mut Router, job: Job) -> Result<Answer, Error> {
         open,
         mended: routed.mended,
         unmatched: routed.unmatched,
+        electrical: routed.electrical,
+    })
+}
+
+/// What the program answers to `--electrical`.
+#[derive(Serialize)]
+pub struct Coupling {
+    version: u32,
+    /// `None` when the options have no `electrical`.
+    electrical: Option<ElectricalReport>,
+}
+
+/// Estimates the coupling on a board as it is.
+pub fn electrical(job: &Job) -> Result<Coupling, Error> {
+    let electrical = electrical_report(&job.board, &job.options)?;
+    Ok(Coupling {
+        version: 1,
+        electrical,
     })
 }
