@@ -18,9 +18,10 @@ use crate::grid::{Grid, grid_extent};
 use crate::octilinear::{ORTHO_COST, VIA_COST};
 use crate::protocol::{
     AttemptProfile, Backend, DecouplingResult, DecouplingStatus, DifferentialPairResult,
-    ElectricalFallback, Failure, Metrics, MovementEdit, Net, NetOutcome, NetProfile,
-    OptimizationMetrics, PadBreakout, PairFailure, PairStatus, Pass, Point, QualityRoute, Reply,
-    Request, Ripup, SearchMode, Terminal, Track, Unresolved, VERSION, Via, WindowProfile,
+    ElectricalFallback, Failure, Metrics, MovementEdit, NegotiationMetrics, Net, NetOutcome,
+    NetProfile, OptimizationMetrics, PadBreakout, PairFailure, PairStatus, Pass, Point,
+    QualityRoute, Reply, Request, Ripup, SearchMode, Terminal, Track, Unresolved, VERSION, Via,
+    WindowProfile,
 };
 use crate::router::{Progress, Stop};
 use crate::search::{Anchor, Frontier, Path, Search, anchors};
@@ -64,8 +65,15 @@ const LEAST_RISK: f64 = 0.05;
 const ENOUGH_LESS: f64 = 0.9;
 /// Weighted risk that no choice depends on.
 const NO_RISK: f64 = 1e-3;
-/// How often the price for coupling is halved for another start when nets stay open.
-const LOW_PRICE: u32 = 2;
+/// Other starts for nets that stay open: how far around such a net the nets are that move with it, `None` for all, and how
+/// often the price for coupling is halved, `None` for no price. The first ones keep the rest of a quiet board.
+const RESTARTS: [(Option<i64>, Option<u32>); 3] = [
+    (Some(2_000_000), Some(2)),
+    (Some(6_000_000), None),
+    (None, None),
+];
+/// A start for a part of the board has at most a quarter of its nets, or this many.
+const FEW_NETS: usize = 24;
 const NOT_REACHED: &str = "the job ended before this net was done";
 mod circuit;
 mod corridor;
@@ -671,7 +679,7 @@ impl Job {
         }
         let geometry = accepted_geometry(board, &fixed);
         self.show_routes(request, &[], &fixed);
-        let (laid, metrics) = negotiate::negotiate(
+        let (laid, mut metrics) = negotiate::negotiate(
             request,
             &geometry,
             self.active_coupling().zip(halved),
@@ -692,7 +700,15 @@ impl Job {
             .iter()
             .map(|(net, copper)| missing(*net, copper.as_ref()))
             .sum();
+        // The work of all of them, also of those without a gain.
+        let rescue = self.metrics.rescue.take();
+        metrics.expanded += rescue.as_ref().map_or(0, |own| own.expanded);
         if laid.len() < nets.len() || after >= before {
+            let expanded = metrics.expanded;
+            self.metrics.rescue = Some(NegotiationMetrics {
+                expanded,
+                ..rescue.unwrap_or(metrics)
+            });
             return;
         }
         self.metrics.rescue = Some(metrics);
@@ -706,6 +722,56 @@ impl Job {
                 with_links(reason, total - open, total)
             });
             routes[net] = copper;
+        }
+    }
+
+    /// Starts over for the nets that are open, first with those around them and then with all. `nets` has all that can
+    /// take part, in the order of the job and in that of a job without coupling.
+    fn restart(
+        &mut self,
+        board: &Prepared<'_>,
+        bounds: Bounds,
+        [nets, plain]: [&[usize]; 2],
+        routes: &mut [Option<Copper>],
+        unresolved: &mut [Option<String>],
+        progress: &mut dyn FnMut(Progress<'_>),
+    ) {
+        let request = board.request;
+        for (around, halved) in RESTARTS {
+            let open = |net: usize| unresolved[net].is_some();
+            if self.stop.ended() || !nets.iter().any(|&net| open(net)) {
+                return;
+            }
+            let areas: Option<Vec<Bounds>> = around.map(|around| {
+                let open = nets.iter().filter(|&&net| open(net));
+                open.map(|&net| {
+                    let ends = request.nets[net].groups.iter().flatten();
+                    let ends: Vec<Point> = ends.map(|end| [end.x_nm, end.y_nm]).collect();
+                    Bounds::polygon(&ends).grow(around)
+                })
+                .collect()
+            });
+            let near = |net: usize| {
+                let Some(areas) = &areas else {
+                    return true;
+                };
+                let tracks = routes[net].iter().flat_map(|copper| &copper.tracks);
+                let mut boxes = tracks.map(|track| Bounds::between(track.start, track.end));
+                boxes.any(|own| areas.iter().any(|area| area.intersects(own)))
+            };
+            let fixed = |net: usize| request.protected_nets.contains(&request.nets[net].name);
+            let order = if around.is_some() { nets } else { plain };
+            let order = order.iter().copied();
+            let own: Vec<usize> = order
+                .filter(|&net| open(net) || !fixed(net) && near(net))
+                .collect();
+            if around.is_some() && own.len() > FEW_NETS.max(nets.len() / 4) {
+                continue;
+            }
+            self.start_over(board, bounds, (&own, halved), routes, unresolved, progress);
+            if let Some(rescue) = &mut self.metrics.rescue {
+                rescue.routed = nets.iter().filter(|&&n| unresolved[n].is_none()).count();
+            }
         }
     }
 
@@ -1233,23 +1299,17 @@ impl Job {
                 progress,
             );
         }
-        for halved in [Some(LOW_PRICE), None] {
-            let mut together: Vec<usize> = order.iter().copied().filter(|&n| shared[n]).collect();
-            let open = together.iter().any(|&net| unresolved[net].is_some());
-            if self.active_coupling().is_none() || !open || self.stop.finished() {
-                break;
-            }
-            if halved.is_none() {
-                // As if nobody had said anything about the nets.
-                let none = vec![0; request.nets.len()];
-                together = planner::order(&board, &none, &mut Metrics::default());
-                together.retain(|&net| shared[net]);
-                together.sort_by_key(turn);
-            }
-            self.start_over(
+        if self.active_coupling().is_some() {
+            let together: Vec<usize> = order.iter().copied().filter(|&n| shared[n]).collect();
+            // As if nobody had said anything about the nets.
+            let none = vec![0; request.nets.len()];
+            let mut plain = planner::order(&board, &none, &mut Metrics::default());
+            plain.retain(|&net| shared[net]);
+            plain.sort_by_key(turn);
+            self.restart(
                 &active,
                 bounds,
-                (&together, halved),
+                [&together, &plain],
                 &mut routes,
                 &mut unresolved,
                 progress,
@@ -3565,6 +3625,97 @@ fn both_rounds_of_a_net_share_its_grid_nodes() {
             assert_eq!(job.evidence[0].budget_limited, !routed);
         }
     }
+}
+
+/// AR-EM-13: a net that stayed open is laid again with those around it alone. The rest of the board stays.
+#[test]
+fn a_restart_links_an_open_net_and_leaves_the_rest_of_the_board() {
+    const MM: i64 = 1_000_000;
+    let mut request = Request::new(
+        vec![[0, 0], [60 * MM, 0], [60 * MM, 20 * MM], [0, 20 * MM]],
+        vec!["F".to_owned()],
+    );
+    let end = |x: i64, y: i64| {
+        vec![Terminal {
+            x_nm: x * MM / 10,
+            y_nm: y * MM / 10,
+            layers: vec!["F".to_owned()],
+            ..Terminal::default()
+        }]
+    };
+    // Between its ends at the edge of the board the track of A goes around one end of B. C is far away.
+    let ends = [
+        ("A", [end(50, 3), end(150, 3)]),
+        ("B", [end(100, 50), end(100, 150)]),
+        ("C", [end(450, 50), end(550, 50)]),
+    ];
+    let nets = ends.map(|(name, groups)| Net {
+        name: name.to_owned(),
+        width_nm: 200_000,
+        clearance_nm: 200_000,
+        via_diameter_nm: 600_000,
+        via_drill_nm: 300_000,
+        groups: groups.into(),
+        ..Net::default()
+    });
+    request.nets = nets.into();
+    let known = ecad_model::electrical::NetElectrical {
+        aggressiveness: Some(2.0),
+        ..Default::default()
+    };
+    let mut electrical = crate::protocol::Electrical::default();
+    electrical.options.mode = crate::protocol::ElectricalMode::On;
+    electrical.nets.insert("A".to_owned(), known);
+    request.electrical = Some(electrical);
+
+    let laid = |net: &str, points: &[[i64; 2]]| {
+        let at = |point: [i64; 2]| point.map(|side| side * MM / 10);
+        let tracks = points.windows(2).map(|ends| Track {
+            net: net.to_owned(),
+            layer: "F".to_owned(),
+            start: at(ends[0]),
+            end: at(ends[1]),
+            width_nm: 200_000,
+        });
+        Some(Copper {
+            tracks: tracks.collect(),
+            ..Copper::default()
+        })
+    };
+    let around = laid("A", &[[50, 3], [50, 100], [150, 100], [150, 3]]);
+    // A straight way would be shorter, so C shows whether it was laid again.
+    let far = laid("C", &[[450, 50], [450, 90], [550, 90], [550, 50]]);
+    let start = [around, None, far];
+    let restart = |request: &Request| {
+        let mut routes = start.to_vec();
+        let mut unresolved = vec![None, Some("no way".to_owned()), None];
+        let mut job = Job::new(Backend::Cpu)
+            .unwrap()
+            .with_coupling(Coupling::of(request), Backend::Cpu);
+        job.restart(
+            &Prepared::new(request),
+            Bounds::polygon(&request.outline),
+            [&[0, 1, 2]; 2],
+            &mut routes,
+            &mut unresolved,
+            &mut |_| {},
+        );
+        (routes, unresolved, job.metrics.rescue)
+    };
+    let tracks = |copper: &Option<Copper>| copper.as_ref().map(|copper| copper.tracks.clone());
+
+    let (routes, unresolved, rescue) = restart(&request);
+    assert_eq!(unresolved, [None, None, None]);
+    assert!(routes[1].as_ref().is_some_and(|copper| !copper.incomplete));
+    assert_ne!(tracks(&routes[0]), tracks(&start[0]));
+    assert_eq!(tracks(&routes[2]), tracks(&start[2]));
+    assert_eq!(rescue.map(|own| (own.nets, own.routed)), Some((2, 3)));
+
+    // A net that has to stay is not laid again for another.
+    request.protected_nets.insert("A".to_owned());
+    let (routes, unresolved, _) = restart(&request);
+    assert_eq!(tracks(&routes[0]), tracks(&start[0]));
+    assert!(unresolved[1].is_some() && unresolved[0].is_none());
 }
 
 /// A finer grid than this takes too long.
