@@ -50,6 +50,7 @@ pub mod board;
 mod clock;
 pub mod crosstalk;
 mod distance;
+pub mod em;
 mod error;
 mod geometry;
 mod gpu;

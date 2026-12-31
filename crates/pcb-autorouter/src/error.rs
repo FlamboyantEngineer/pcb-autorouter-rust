@@ -137,4 +137,5 @@ parts!(
     DifferentialPairs "differential_pairs",
     LengthMatches "length_matches",
     Movement "movement",
+    Electrical "electrical",
 );

@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::clock::{self, Clock};
+use crate::em::price::Field;
 use crate::error::Error;
 use crate::gpu::{Gpu, GpuOptions};
 use crate::protocol::{Backend, Pass, Reply, Request};
@@ -225,8 +226,14 @@ impl Router {
     ) -> Result<Reply, Error> {
         validate(request).map_err(Error::Invalid)?;
         let stop = Stop::new(cancel.clone(), self.clock, request.time_limit_ms);
+        let coupling = Field::of(request);
+        // The GPU has fixed costs. Without a value to count with, the job is the one without coupling.
+        let backend = match &coupling {
+            Some((_, Ok(()))) if request.backend == Backend::Gpu => Backend::Cpu,
+            _ => request.backend,
+        };
         // A device that failed is not used again.
-        let cached = if request.backend == Backend::Gpu {
+        let cached = if backend == Backend::Gpu {
             self.gpu.take()
         } else {
             None
@@ -235,7 +242,8 @@ impl Router {
             .threads
             .or_else(|| thread::available_parallelism().ok());
         let threads = threads.map_or(1, NonZeroUsize::get);
-        let job = Job::start(request.backend, cached, &self.options, stop, threads)?;
+        let job = Job::start(backend, cached, &self.options, stop, threads)?;
+        let job = job.with_coupling(coupling, request.backend);
         let gpu = job.gpu_context();
         let reply = job.route(request, &mut progress);
         if gpu.is_some() && matches!(reply, Ok(_) | Err(Error::Cancelled)) {

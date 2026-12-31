@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Point, Polygon, VERSION};
+use super::{Electrical, Point, Polygon, VERSION};
 use crate::octilinear::{TURN_COST, VIA_COST};
 
 /// Where the search runs.
@@ -137,6 +137,10 @@ pub struct Request {
     /// Time for that clean-up, beside its limit on the work. With one, the result depends on how fast the machine is.
     #[serde(default)]
     pub optimization_budget_ms: Option<u32>,
+    /// What is known about the signals, so that tracks keep away from those that disturb them. The mode on needs the
+    /// CPU: a request for a GPU runs there too, see [`Metrics::selection_reason`](super::Metrics::selection_reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<Electrical>,
 }
 
 impl Request {
@@ -176,6 +180,7 @@ impl Request {
             optimize: false,
             time_limit_ms: None,
             optimization_budget_ms: None,
+            electrical: None,
         }
     }
 

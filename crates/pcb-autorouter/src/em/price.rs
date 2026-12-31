@@ -1,0 +1,538 @@
+//! What coupling costs in a search.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::noise::Stretch;
+use super::risk::{Directed, Facts};
+pub(crate) use super::runs::Segment;
+use super::runs::{Index, Survey, Together, survey};
+use super::stack::{LAYERS_APART, Shield, Stack};
+use crate::crosstalk;
+use crate::geometry::Bounds;
+use crate::grid::Grid;
+use crate::octilinear::ORTHO_COST;
+use crate::protocol::{
+    Electrical, ElectricalFallback, ElectricalMode, ElectricalOptions, ElectricalPreset, Net, Pass,
+    Point, Reply, Request, Track,
+};
+
+/// Neighbouring nets that a window is priced for. The others are counted.
+const NEIGHBOURS: usize = 64;
+/// The run that a risk is priced for, in metres.
+const PRICED_RUN: f64 = 10e-3;
+/// A step beside one net costs at most this many steps more, and beside all of them at most twice that.
+const MOST_STEPS: f64 = 4.0;
+/// Distances at which the price beside one net is known. Between them it is a straight line.
+const BINS: usize = 32;
+/// Pieces of a track beside a plane are priced on their own when they are longer than this.
+const PIECE: i64 = 2_000_000;
+
+/// The options with those of the preset filled in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub(crate) strength: f64,
+    pub(crate) reach: i64,
+    pub(crate) unknown_weight: f64,
+    pub(crate) reroutes: usize,
+    /// Nets laid again without a gain before it stops.
+    pub(crate) patience: usize,
+    pub(crate) worst: usize,
+}
+
+impl Limits {
+    pub(crate) fn new(options: &ElectricalOptions) -> Self {
+        let (strength, reach, reroutes, patience, worst) = match options.preset {
+            ElectricalPreset::Light => (1.0, 1_000_000, 8, 8, 16),
+            ElectricalPreset::Balanced => (2.0, 1_500_000, 24, 12, 16),
+            ElectricalPreset::Thorough => (4.0, 2_500_000, 64, 16, 64),
+        };
+        Self {
+            strength: options.strength.unwrap_or(strength),
+            reach: options.reach_nm.unwrap_or(reach),
+            unknown_weight: options.unknown_weight.unwrap_or(0.5),
+            reroutes: options.reroutes.unwrap_or(reroutes),
+            patience,
+            worst: options.worst.unwrap_or(worst),
+        }
+    }
+}
+
+/// Counts of the searches, which can run on several threads.
+#[derive(Default)]
+struct Counts {
+    windows: AtomicU64,
+    neighbours: AtomicU64,
+    left: AtomicU64,
+    comparisons: AtomicU64,
+}
+
+/// What a job knows about coupling. Nothing in it changes with the routes but `laid`.
+pub(crate) struct Field {
+    pub(crate) limits: Limits,
+    pub(crate) stack: Stack,
+    /// Those of the request come first, in its order, then those that only have copper on the board.
+    pub(crate) names: Vec<String>,
+    pub(crate) facts: Vec<Facts>,
+    numbers: HashMap<String, usize>,
+    layers: Vec<String>,
+    layer_numbers: HashMap<String, usize>,
+    partners: Vec<Option<usize>>,
+    /// Tracks that were there before the job.
+    fixed: Index,
+    /// Those of the other nets of the job, while one is laid.
+    laid: Vec<Segment>,
+    counts: Counts,
+}
+
+impl Field {
+    /// The field of a request and whether it counts in the search. `None`: the mode is off.
+    pub(crate) fn of(request: &Request) -> Option<(Self, Result<(), ElectricalFallback>)> {
+        let electrical = request.electrical.as_ref()?;
+        (electrical.options.mode == ElectricalMode::On).then(|| Self::new(request, electrical))
+    }
+
+    pub(crate) fn new(
+        request: &Request,
+        electrical: &Electrical,
+    ) -> (Self, Result<(), ElectricalFallback>) {
+        let limits = Limits::new(&electrical.options);
+        let planes = electrical.stack.iter().flat_map(|stack| &stack.planes);
+        let planes: Vec<&str> = planes.map(|plane| plane.net.as_str()).collect();
+        let known = |name: &str, supply: bool| {
+            let given = electrical.nets.get(name).map(Facts::new);
+            given.filter(Facts::usable).unwrap_or_else(|| {
+                Facts::unknown(
+                    supply || planes.contains(&name) || electrical.supplies.contains(name),
+                )
+            })
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut facts = Vec::new();
+        let mut numbers = HashMap::new();
+        for net in &request.nets {
+            numbers.insert(net.name.clone(), names.len());
+            names.push(net.name.clone());
+            facts.push(known(&net.name, net.pass == Pass::Power));
+        }
+        let mut widths: Vec<i64> = (request.nets.iter())
+            .flat_map(|net| {
+                std::iter::once(net.width_nm).chain(net.layer_widths_nm.values().copied())
+            })
+            .collect();
+        for item in &request.obstacles {
+            if let Some(track) = item
+                .straight_track
+                .as_ref()
+                .filter(|_| !item.net.is_empty())
+            {
+                widths.push(track.width_nm);
+                if !numbers.contains_key(&item.net) {
+                    numbers.insert(item.net.clone(), names.len());
+                    names.push(item.net.clone());
+                    facts.push(known(&item.net, false));
+                }
+            }
+        }
+        let mut partners = vec![None; names.len()];
+        for pair in &request.differential_pairs {
+            let members = [&pair.positive_net, &pair.negative_net].map(|name| numbers.get(name));
+            if let [Some(&a), Some(&b)] = members {
+                (partners[a], partners[b]) = (Some(b), Some(a));
+            }
+        }
+        let layer_numbers = request.layers.iter().cloned().zip(0..).collect();
+        let stack = Stack::new(request, electrical.stack.as_ref(), &widths, limits.reach);
+        let state = if limits.strength <= 0.0 {
+            Err(ElectricalFallback::NoWeight)
+        } else if facts.iter().any(Facts::usable) {
+            Ok(())
+        } else if electrical
+            .nets
+            .values()
+            .map(Facts::new)
+            .any(|facts| facts.usable())
+        {
+            Err(ElectricalFallback::NoKnownNet)
+        } else {
+            Err(ElectricalFallback::NoData)
+        };
+        let mut field = Self {
+            limits,
+            stack,
+            names,
+            facts,
+            numbers,
+            layers: request.layers.clone(),
+            layer_numbers,
+            partners,
+            fixed: Index::default(),
+            laid: Vec::new(),
+            counts: Counts::default(),
+        };
+        if state.is_ok() {
+            field.fixed = Index::new(field.on_board(request));
+        }
+        (field, state)
+    }
+
+    pub(crate) fn on_board(&self, request: &Request) -> Vec<Segment> {
+        let tracks = request.obstacles.iter().filter_map(|item| {
+            let track = item.straight_track.as_ref()?;
+            self.segment(
+                &item.net,
+                &item.layer,
+                [track.start, track.end],
+                track.width_nm,
+            )
+        });
+        tracks.collect()
+    }
+
+    fn segment(
+        &self,
+        net: &str,
+        layer: &str,
+        [start, end]: [Point; 2],
+        width: i64,
+    ) -> Option<Segment> {
+        Some(Segment {
+            net: *self.numbers.get(net)?,
+            layer: *self.layer_numbers.get(layer)?,
+            start,
+            end,
+            width,
+        })
+    }
+
+    /// All tracks of the finished board.
+    pub(crate) fn finished(&self, request: &Request, reply: &Reply) -> Index {
+        let mut all = Vec::new();
+        for (layer, tracks) in crosstalk::segments(request, reply) {
+            all.extend(tracks.iter().filter_map(|track| {
+                self.segment(track.net, layer, [track.start, track.end], track.width)
+            }));
+        }
+        Index::new(all)
+    }
+
+    /// Those tracks of a job as they are compared, with the widths that they get in the end.
+    pub(crate) fn segments<'a>(
+        &'a self,
+        net: &'a Net,
+        tracks: &'a [Track],
+    ) -> impl Iterator<Item = Segment> + 'a {
+        tracks.iter().filter_map(move |track| {
+            let width = net.width_on(&track.layer).min(track.width_nm);
+            self.segment(&net.name, &track.layer, [track.start, track.end], width)
+        })
+    }
+
+    /// Takes the tracks of the other nets as they are now, for the searches that follow.
+    pub(crate) fn set_laid(&mut self, laid: Vec<Segment>) {
+        self.laid = laid;
+    }
+
+    pub(crate) fn price_laid(&self, net: &Net, grid: &Grid) -> Vec<u32> {
+        self.price(net, grid, &self.laid, true)
+    }
+
+    /// Whether two nets have nothing to say about each other.
+    pub(crate) fn apart(&self, a: usize, b: usize) -> bool {
+        let (first, second) = (&self.facts[a], &self.facts[b]);
+        self.paired(a, b) || first.quiet || second.quiet || !first.known() && !second.known()
+    }
+
+    /// How far a net comes before others, as [`Facts::criticality`] has it.
+    pub(crate) fn criticality(&self, net: usize) -> i8 {
+        self.facts.get(net).map_or(0, Facts::criticality)
+    }
+
+    /// Both directions between two nets. A direction of which neither side is known is left out.
+    pub(crate) fn directions(&self, own: usize, other: usize) -> [Option<Directed>; 2] {
+        [(own, other), (other, own)].map(|(from, to)| {
+            let (from, to) = (&self.facts[from], &self.facts[to]);
+            let counts = from.aggressor || to.victim;
+            counts.then(|| Directed::new(from, to, self.limits.unknown_weight))
+        })
+    }
+
+    /// What it costs more to enter each node of a grid for the coupling with tracks around it, in thousandths of a step.
+    /// Empty: nothing.
+    ///
+    /// The price of a step is that of a 10 mm run at its distance, so a route pays for the length that it stays beside a
+    /// track. The dearest track of a net counts, not all of them, and the nets add up. It is never negative and has a
+    /// limit, so the least cost of the way to the target stays a lower bound.
+    pub(crate) fn price(
+        &self,
+        net: &Net,
+        grid: &Grid,
+        laid: &[Segment],
+        with_fixed: bool,
+    ) -> Vec<u32> {
+        let Some(&own) = self.numbers.get(&net.name) else {
+            return Vec::new();
+        };
+        if self.facts[own].quiet {
+            return Vec::new();
+        }
+        let reach = self.stack.reach + net.width_nm;
+        let window = grid.extent();
+        let near = |segment: &&Segment| {
+            Bounds::between(segment.start, segment.end)
+                .grow(reach + segment.width)
+                .intersects(window)
+        };
+        let widest = 20_000_000.min(reach * 4);
+        let mut tracks: Vec<&Segment> = laid.iter().filter(near).collect();
+        if with_fixed {
+            tracks.extend(self.fixed.within(window.grow(widest)).filter(near));
+        }
+        tracks.retain(|segment| segment.net != own && !self.apart(own, segment.net));
+        if tracks.is_empty() {
+            return Vec::new();
+        }
+        tracks.sort_by_key(|segment| segment.net);
+        let mut nets: Vec<Neighbour<'_>> = tracks
+            .chunk_by(|a, b| a.net == b.net)
+            .map(|tracks| {
+                let directions = self.directions(own, tracks[0].net);
+                Neighbour { tracks, directions }
+            })
+            .collect();
+        self.counts.windows.fetch_add(1, Ordering::Relaxed);
+        if nets.len() > NEIGHBOURS {
+            // Those that matter most, whatever their distance.
+            let left = nets.len() - NEIGHBOURS;
+            self.counts.left.fetch_add(left as u64, Ordering::Relaxed);
+            nets.sort_by_cached_key(|row| (Reverse(row.importance()), row.tracks[0].net));
+            nets.truncate(NEIGHBOURS);
+        }
+        self.counts
+            .neighbours
+            .fetch_add(nets.len() as u64, Ordering::Relaxed);
+        let plane = grid.plane();
+        let most = (2.0 * MOST_STEPS * f64::from(ORTHO_COST)) as u32;
+        let mut prices = vec![0_u32; grid.edges.len()];
+        let mut dearest = vec![0_u32; grid.edges.len()];
+        let mut touched: Vec<usize> = Vec::new();
+        for neighbour in &nets {
+            let mut curves: Vec<(usize, usize, i64, Option<Curve>)> = Vec::new();
+            for track in neighbour.tracks {
+                for (local, &layer) in grid.layers.iter().enumerate() {
+                    if layer.abs_diff(track.layer) > LAYERS_APART {
+                        continue;
+                    }
+                    let known = curves.iter().position(|(own, theirs, width, _)| {
+                        (*own, *theirs, *width) == (layer, track.layer, track.width)
+                    });
+                    let place = known.unwrap_or_else(|| {
+                        let widths = [net.width_on(self.layer(layer)), track.width];
+                        let curve = self.curve(neighbour, [layer, track.layer], widths);
+                        curves.push((layer, track.layer, track.width, curve));
+                        curves.len() - 1
+                    });
+                    let Some(curve) = &curves[place].3 else {
+                        continue;
+                    };
+                    let mut visit = |start, end| {
+                        grid.visit_apart(start, end, curve.reach, |node, squared| {
+                            let node = local * plane + node;
+                            let price = curve.at(squared.sqrt());
+                            if price > dearest[node] {
+                                if dearest[node] == 0 {
+                                    touched.push(node);
+                                }
+                                dearest[node] = price;
+                            }
+                        });
+                    };
+                    if self.stack.planes_between(layer, track.layer) {
+                        for (start, end) in pieces(track) {
+                            let radius = (track.width / 2).max(net.width_nm);
+                            let shield =
+                                self.stack.shield(layer, track.layer, [start, end], radius);
+                            if shield != Shield::Covered {
+                                visit(start, end);
+                            }
+                        }
+                    } else {
+                        visit(track.start, track.end);
+                    }
+                }
+            }
+            for node in touched.drain(..) {
+                let price = std::mem::take(&mut dearest[node]);
+                prices[node] = (prices[node] + price).min(most);
+            }
+        }
+        prices
+    }
+
+    pub(crate) fn layer(&self, number: usize) -> &str {
+        &self.layers[number]
+    }
+
+    pub(crate) fn has(&self, net: &str) -> bool {
+        self.numbers.contains_key(net)
+    }
+
+    /// Whether two nets are a differential pair, which couples on purpose.
+    pub(crate) fn paired(&self, a: usize, b: usize) -> bool {
+        self.partners[a] == Some(b)
+    }
+
+    /// The price beside a track for each distance. `None`: it has none.
+    fn curve(
+        &self,
+        neighbour: &Neighbour<'_>,
+        layers: [usize; 2],
+        widths: [i64; 2],
+    ) -> Option<Curve> {
+        let (table, turned) = self.stack.table(layers, widths)?;
+        let reach = self.stack.reach + widths[0].midpoint(widths[1]);
+        let step = f64::from(ORTHO_COST);
+        let prices: Vec<f64> = (0..BINS)
+            .map(|bin| {
+                let apart = reach as f64 * bin as f64 / (BINS - 1) as f64;
+                let coupling = table.at(Stack::offset(table, apart, widths));
+                let coupling = if turned { coupling.swapped() } else { coupling };
+                let risk: f64 = [(0, coupling), (1, coupling.swapped())]
+                    .into_iter()
+                    .filter_map(|(side, coupling)| {
+                        let run = Stretch {
+                            length: PRICED_RUN,
+                            coupling,
+                        };
+                        Some(neighbour.directions[side].as_ref()?.price(run))
+                    })
+                    .sum();
+                (self.limits.strength * risk).min(MOST_STEPS) * step
+            })
+            .collect();
+        // Below a thousandth of a step nothing changes.
+        (prices.iter().any(|&price| price >= 1.0)).then_some(Curve { reach, prices })
+    }
+
+    /// The weighted risk of everything that a net has beside others, in both directions.
+    pub(crate) fn exposure(&self, own: Vec<Segment>, others: &Index) -> f64 {
+        let own = Index::new(own);
+        let found = survey(&self.stack, others, Some(&own.segments), &|a, b| {
+            self.apart(a, b)
+        });
+        self.count(&found);
+        self.total(&found)
+    }
+
+    /// Everything that is beside each other among these tracks and of which something is known.
+    pub(crate) fn survey(&self, tracks: &Index) -> Survey {
+        let found = survey(&self.stack, tracks, None, &|a, b| self.apart(a, b));
+        self.count(&found);
+        found
+    }
+
+    pub(crate) fn count(&self, survey: &Survey) {
+        self.counts
+            .comparisons
+            .fetch_add(survey.comparisons, Ordering::Relaxed);
+    }
+
+    /// The weighted risk of all pairs.
+    pub(crate) fn total(&self, survey: &Survey) -> f64 {
+        survey
+            .pairs
+            .iter()
+            .map(|(&nets, own)| self.weighted(nets, own))
+            .sum()
+    }
+
+    /// The part that each net has in it. A pair counts for both.
+    pub(crate) fn shares(&self, survey: &Survey) -> BTreeMap<usize, f64> {
+        let mut shares = BTreeMap::new();
+        for (&nets, together) in &survey.pairs {
+            let risk = self.weighted(nets, together);
+            for net in nets {
+                *shares.entry(net).or_default() += risk;
+            }
+        }
+        shares
+    }
+
+    fn weighted(&self, [a, b]: [usize; 2], together: &Together) -> f64 {
+        let [there, back] = self.directions(a, b);
+        let risk = |directed: Option<Directed>, runs: &[Stretch]| {
+            directed.map_or(0.0, |own| own.risk(runs, together.known_stack).weighted())
+        };
+        risk(there, &together.runs) + risk(back, &together.turned())
+    }
+
+    /// An index of tracks that were there before and of these.
+    pub(crate) fn beside_fixed(&self, laid: impl Iterator<Item = Segment>) -> Index {
+        Index::new(self.fixed.segments.iter().copied().chain(laid).collect())
+    }
+
+    /// Windows, neighbours, neighbours left out and comparisons so far.
+    pub(crate) fn work(&self) -> [u64; 4] {
+        let counts = &self.counts;
+        [
+            &counts.windows,
+            &counts.neighbours,
+            &counts.left,
+            &counts.comparisons,
+        ]
+        .map(|count| count.load(Ordering::Relaxed))
+    }
+}
+
+/// The tracks of one net near a window, and what it and the net of the window do to each other.
+struct Neighbour<'a> {
+    tracks: &'a [&'a Segment],
+    directions: [Option<Directed>; 2],
+}
+
+impl Neighbour<'_> {
+    /// How much this neighbour matters at a usual distance, to compare it with others.
+    fn importance(&self) -> u64 {
+        let run = Stretch {
+            length: PRICED_RUN,
+            coupling: super::Coupling {
+                self_capacitance: [120e-12; 2],
+                mutual_capacitance: 6e-12,
+                self_inductance: [300e-9; 2],
+                mutual_inductance: 30e-9,
+                validity: super::Validity::Valid,
+            },
+        };
+        let risk = self
+            .directions
+            .iter()
+            .flatten()
+            .map(|own| own.price(run))
+            .sum::<f64>();
+        (risk * 1e6) as u64
+    }
+}
+
+struct Curve {
+    reach: i64,
+    prices: Vec<f64>,
+}
+
+impl Curve {
+    fn at(&self, apart: f64) -> u32 {
+        let place = apart / self.reach as f64 * (self.prices.len() - 1) as f64;
+        let bin = (place as usize).min(self.prices.len() - 2);
+        let part = (place - bin as f64).min(1.0);
+        let (from, to) = (self.prices[bin], self.prices[bin + 1]);
+        (from + part * (to - from)).round() as u32
+    }
+}
+
+fn pieces(track: &Segment) -> impl Iterator<Item = (Point, Point)> {
+    let [dx, dy] = [0, 1].map(|i| track.end[i] - track.start[i]);
+    let count = dx.abs().max(dy.abs()) / PIECE + 1;
+    let start = track.start;
+    let at = move |step: i64| [start[0] + dx * step / count, start[1] + dy * step / count];
+    (0..count).map(move |step| (at(step), at(step + 1)))
+}

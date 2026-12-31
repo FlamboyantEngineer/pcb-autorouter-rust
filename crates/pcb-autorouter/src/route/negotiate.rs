@@ -12,6 +12,7 @@ use super::{
     Copper, Geometry, Net, Pass, Point, Request, Terminal, Track, Via, component, copper_clear,
     emit_checked, group_distance, new_drills_clear, route_window, routing_layers, usable_groups,
 };
+use crate::em::price::Field as Coupling;
 use crate::geometry::{Bounds, drills_separate, trace_clearance_violated};
 use crate::grid::Grid;
 use crate::octilinear::ORTHO_COST;
@@ -51,6 +52,10 @@ const GROWTH: f64 = 1.35;
 const MAX_CROSSING: f64 = 30_000.0;
 /// Extra cost of a step where nets crossed before, for each time.
 const MEMORY: u32 = 700;
+
+/// Rounds with the full price for coupling. After them it falls by half every other round, since nets that still cross
+/// need a way more than a quiet one.
+const FULL_PRICE: usize = 6;
 
 /// Extra cost of a step beside another link of the same net, for each try.
 const OWN_PRICES: [u32; 3] = [500, 5_000, 30_000];
@@ -111,6 +116,10 @@ struct Field<'a> {
     boards: BTreeMap<Sizes, Grid>,
     request: &'a Request,
     geometry: &'a Geometry<'a>,
+    /// What tracks do to each other, when it counts.
+    coupling: Option<&'a Coupling>,
+    /// How often its price between these nets is halved by now.
+    halved: u32,
     bounds: Bounds,
     memory: HashMap<(usize, Point), u32>,
     crossing: u32,
@@ -130,7 +139,8 @@ type Laid = Vec<(usize, Option<Copper>)>;
 /// Lays the nets of `order` that [`takes_part`] lets in. With `laid`, the copper of each net of the request, it goes on
 /// from there. The result has only copper that is clear of all other, for a net that is not complete some of its links.
 /// `None`: with fewer than two nets, or when it leaves no fewer links open than `laid`. `boards` are from an earlier go
-/// with the same `geometry` and at least these nets, and are there for the next one afterwards.
+/// with the same `geometry` and at least these nets, and are there for the next one afterwards. The price of `coupling`
+/// starts halved this many times.
 #[expect(
     clippy::too_many_arguments,
     reason = "the board, its nets, and what limits and watches the job"
@@ -138,6 +148,7 @@ type Laid = Vec<(usize, Option<Copper>)>;
 pub(super) fn negotiate(
     request: &Request,
     geometry: &Geometry<'_>,
+    coupling: Option<(&Coupling, u32)>,
     bounds: Bounds,
     order: &[usize],
     laid: Option<&[Option<Copper>]>,
@@ -147,6 +158,7 @@ pub(super) fn negotiate(
     progress: &mut dyn FnMut(Progress<'_>),
 ) -> (Option<Laid>, NegotiationMetrics) {
     let started = crate::clock::Instant::now();
+    let (coupling, halved) = coupling.map_or((None, 0), |(own, halved)| (Some(own), halved));
     let mut metrics = NegotiationMetrics::default();
     let groups: Vec<_> = order
         .iter()
@@ -180,6 +192,8 @@ pub(super) fn negotiate(
         boards: known.grids,
         request,
         geometry,
+        coupling,
+        halved,
         memory: HashMap::new(),
         crossing: CROSSING as u32,
         scratch: Mutex::default(),
@@ -215,6 +229,7 @@ pub(super) fn negotiate(
     for round in 0..ROUNDS {
         field.crossing =
             (CROSSING * GROWTH.powi((first_round + round) as i32)).min(MAX_CROSSING) as u32;
+        field.halved = halved + (round.saturating_sub(FULL_PRICE) / 2) as u32;
         let crosses =
             |conflicts: &Conflicts, task| conflicts.iter().any(|&(a, b)| a == task || b == task);
         let mut waiting: Vec<usize> = (0..tasks.len())
@@ -288,7 +303,7 @@ pub(super) fn negotiate(
     });
     let (_, mut routes, conflicts) = best;
     metrics.crossings = conflicts.len();
-    part(request, &tasks, &mut routes, &conflicts);
+    part(request, coupling, &tasks, &mut routes, &conflicts);
     let routes = exact(request, geometry, &tasks, routes);
     let improved = missing(&tasks, &routes) < before;
     if improved {
@@ -409,9 +424,11 @@ fn kept(
     copper.with_branches(clear)
 }
 
-/// Takes out links until none cross, the one with the most crossings first.
+/// Takes out links until none cross, the one with the most crossings first. Of links with as many, one of a net that
+/// matters less goes.
 fn part(
     request: &Request,
+    coupling: Option<&Coupling>,
     tasks: &[Task<'_>],
     routes: &mut [Option<Copper>],
     conflicts: &Conflicts,
@@ -435,7 +452,12 @@ fn part(
         for link in crossings.iter().flatten() {
             *counts.entry(*link).or_default() += 1;
         }
-        let Some((&worst, _)) = counts.iter().max_by_key(|&(&link, &count)| (count, link)) else {
+        let rank = |&(&link, &count): &(&(usize, usize), &usize)| {
+            let net = tasks[link.0].index;
+            let criticality = coupling.map_or(0, |coupling| coupling.criticality(net));
+            (count, std::cmp::Reverse(criticality), link)
+        };
+        let Some((&worst, _)) = counts.iter().max_by_key(rank) else {
             break;
         };
         crossings.retain(|pair| !pair.contains(&worst));
@@ -691,6 +713,10 @@ fn build(field: &Field<'_>, task: &Task<'_>, link: &Link<'_>) -> Option<Grid> {
     }
     grid.price_layers(field.request);
     grid.price_refill_risks(field.request, task.net);
+    if let Some(coupling) = field.coupling {
+        let prices = coupling.price_laid(task.net, &grid).into_iter();
+        grid.add_prices(prices.map(|price| price >> field.halved).collect());
+    }
     Some(grid)
 }
 
@@ -984,13 +1010,31 @@ fn prices(
         if other != own
             && let Some(route) = route
         {
-            add(route, &tasks[other], field.crossing);
+            let index = tasks[other].index;
+            let price = field.coupling.map_or(field.crossing, |coupling| {
+                // A net that matters more is dearer to push aside, up to twice.
+                let more = coupling.criticality(index).max(0) as u32;
+                field.crossing + field.crossing / 8 * more
+            });
+            add(route, &tasks[other], price);
         }
     }
     // Only nearby foreign copper counts as a crossing for future rounds. A via's
     // base price, our own branches and earlier crossings are search costs alone.
     let taken = |prices: &[u32]| prices.iter().map(|&price| price > 0).collect();
     let (crossed, crossed_by_via) = (taken(&entry), taken(&vias));
+    if let Some(coupling) = field.coupling {
+        let others = routes.iter().enumerate().filter(|(other, _)| *other != own);
+        let others = others.filter_map(|(other, route)| Some((other, route.as_ref()?)));
+        let others: Vec<_> = others
+            .flat_map(|(other, route)| coupling.segments(tasks[other].net, &route.tracks))
+            .collect();
+        let more = coupling.price(net, grid, &others, false);
+        entry
+            .iter_mut()
+            .zip(more)
+            .for_each(|(price, more)| *price += more >> field.halved);
+    }
     for price in &mut vias {
         *price += via_price(field.request);
     }
@@ -1335,6 +1379,8 @@ mod tests {
             request: &request,
             geometry: &Geometry::new(&request),
             bounds,
+            coupling: None,
+            halved: 0,
             memory: [((0, [0, 0]), MEMORY)].into(),
             crossing: CROSSING as u32,
             scratch: Mutex::default(),

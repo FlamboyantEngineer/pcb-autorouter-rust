@@ -12,7 +12,7 @@ use super::{
     BoardError, BoardOptions, NetKind, NetSelect, OpenReason, PackageKind, Pass, PourSettings,
     checked, connect, fill_pours, route_board_with,
 };
-use crate::{CancelToken, Error, Progress, Router};
+use crate::{CancelToken, ElectricalReport, Error, Progress, Router};
 
 /// What a host does with [`Progress`].
 pub type OnProgress = Box<dyn FnMut(Progress<'_>) + Send>;
@@ -61,6 +61,8 @@ pub struct Autoroute {
     /// The board with the new copper of the last call of [`route`](Self::route) or [`again`](Self::again), for example
     /// to [measure](ecad_model::length::compute) it.
     pub routed: Option<Board>,
+    /// The coupling on that board, when [`BoardOptions::electrical`] has its mode on.
+    pub electrical: Option<ElectricalReport>,
     /// Gets told how far [`route`](Self::route) and [`again`](Self::again) are. It is called on their thread.
     pub progress: Option<OnProgress>,
     /// Runs the jobs. Give it a clock or a number of threads before the first call.
@@ -350,6 +352,7 @@ impl Autoroute {
     /// As [`route_board_with`].
     pub fn route(&mut self, board: &Snapshot) -> Result<Vec<Change>, Error> {
         self.routed = None;
+        self.electrical = None;
         self.errors.clear();
         self.open.clear();
         self.mended.clear();
@@ -505,6 +508,7 @@ impl Autoroute {
             &mut fill,
             &mut |event| tell(&mut self.progress, event),
         )?;
+        self.electrical = routed.electrical;
         let name = |net: NetId| board.nets[net].name.clone();
         let open = routed.open.into_iter();
         self.open.extend(open.map(|s| (name(s.net), s.reason)));

@@ -5,6 +5,7 @@ mod checked;
 mod connect;
 #[cfg(feature = "edit")]
 mod edit;
+mod electrical;
 mod islands;
 mod lengths;
 mod movable;
@@ -34,12 +35,13 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "edit")]
 pub use edit::{Autoroute, OnProgress};
+pub use electrical::electrical_report;
 
 use crate::error::Error;
 use crate::geometry::{Bounds, Geometry};
 use crate::protocol::{
-    Backend, Blocks, CornerGuard, Costs, Decoupling, DifferentialPair, Drill, Net, Obstacle, Pass,
-    Point, Polygon, Reply, Request, StraightTrack, Terminal,
+    Backend, Blocks, CornerGuard, Costs, Decoupling, DifferentialPair, Drill, Electrical, Net,
+    Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal,
 };
 use areas::Area;
 pub use checked::{Routed, route_board, route_board_with};
@@ -185,6 +187,10 @@ pub struct BoardOptions {
     pub pours: PourRules,
     /// What is different for single pours, as indices into [`Board::zones`]. It counts before what the zones say.
     pub zone_pours: BTreeMap<usize, PourSettings>,
+    /// What is known about the signals, by exact net name, so that tracks keep away from those that disturb them. The
+    /// layers across and the planes come from the board when [`Electrical::stack`] has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<Electrical>,
 }
 
 impl Default for BoardOptions {
@@ -230,6 +236,7 @@ impl Default for BoardOptions {
             via_protection: ViaProtection::default(),
             pours: PourRules::default(),
             zone_pours: BTreeMap::new(),
+            electrical: None,
         }
     }
 }
@@ -1049,6 +1056,7 @@ impl<'a> Planner<'a> {
             return Err(BoardError::NoTrackLayer.into());
         }
         self.edge()?;
+        self.signals();
         // Before anything is measured with these numbers.
         crate::validate::validate(&self.request).map_err(Error::Invalid)?;
         self.pads();

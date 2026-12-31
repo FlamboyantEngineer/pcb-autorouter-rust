@@ -324,6 +324,17 @@ impl Grid {
 
     /// Calls `visit` for the nodes of a plane that are nearer than `reach` to a line.
     pub(crate) fn visit_near(&self, a: Point, b: Point, reach: i64, mut visit: impl FnMut(usize)) {
+        self.visit_apart(a, b, reach, |node, _| visit(node));
+    }
+
+    /// The same, with the square of the distance of each node.
+    pub(crate) fn visit_apart(
+        &self,
+        a: Point,
+        b: Point,
+        reach: i64,
+        mut visit: impl FnMut(usize, f64),
+    ) {
         let (low, high) = if a[1] <= b[1] { (a, b) } else { (b, a) };
         let clamp = |value: i64, count: usize| value.clamp(0, count as i64);
         let first = clamp(
@@ -365,8 +376,9 @@ impl Grid {
                 } else {
                     ((ux * dx + uy * dy) / length).clamp(0.0, 1.0)
                 };
-                if (ux - part * dx).powi(2) + (uy - part * dy).powi(2) < squared {
-                    visit(self.node(x as usize, y as usize, 0));
+                let distance = (ux - part * dx).powi(2) + (uy - part * dy).powi(2);
+                if distance < squared {
+                    visit(self.node(x as usize, y as usize, 0), distance);
                 }
             }
         }
@@ -528,7 +540,12 @@ impl Grid {
     }
 
     pub(crate) fn price_entries(&mut self, cost: impl Fn(&Self, usize) -> u32) {
-        let prices: Vec<_> = (0..self.edges.len()).map(|node| cost(self, node)).collect();
+        let prices = (0..self.edges.len()).map(|node| cost(self, node));
+        self.add_prices(prices.collect());
+    }
+
+    /// Adds a price for each node. An empty list has none.
+    pub(crate) fn add_prices(&mut self, prices: Vec<u32>) {
         if self.entry_costs.is_empty() {
             self.entry_costs = prices;
         } else {

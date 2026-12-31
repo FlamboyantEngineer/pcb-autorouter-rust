@@ -43,12 +43,12 @@ pub struct Exposure {
 }
 
 #[derive(Clone, Copy)]
-struct Segment<'a> {
+pub(crate) struct Segment<'a> {
     source: TrackSource,
-    net: &'a str,
-    start: Point,
-    end: Point,
-    width: i64,
+    pub(crate) net: &'a str,
+    pub(crate) start: Point,
+    pub(crate) end: Point,
+    pub(crate) width: i64,
 }
 
 impl<'a> Segment<'a> {
@@ -145,7 +145,11 @@ impl Request {
     }
 }
 
-fn segments<'a>(request: &'a Request, reply: &'a Reply) -> BTreeMap<&'a str, Vec<Segment<'a>>> {
+/// The tracks of the finished board, by layer.
+pub(crate) fn segments<'a>(
+    request: &'a Request,
+    reply: &'a Reply,
+) -> BTreeMap<&'a str, Vec<Segment<'a>>> {
     let moves: HashMap<_, _> = reply
         .moves
         .iter()
@@ -199,36 +203,84 @@ fn unit(x: f64, y: f64) -> [f64; 2] {
     [x / length, y / length]
 }
 
+/// The part of two segments that lies side by side, on the line halfway between their directions. The distance across
+/// that line changes evenly along it.
+#[derive(Clone, Copy)]
+pub(crate) struct Beside {
+    origin: Point,
+    direction: [f64; 2],
+    /// How far the first segment leaves the line for each nanometre along it.
+    slope: f64,
+    /// Where it begins and ends.
+    pub(crate) ends: [f64; 2],
+    /// Distance between the middles there, with a sign for the side.
+    pub(crate) apart: [f64; 2],
+}
+
+impl Beside {
+    /// `None`: they have no length beside each other.
+    pub(crate) fn new([a0, a1]: [Point; 2], [b0, b1]: [Point; 2]) -> Option<Self> {
+        if a0 == a1 || b0 == b1 {
+            return None;
+        }
+        let delta = |from: Point, to: Point| [0, 1].map(|i| to[i] as f64 - from[i] as f64);
+        let direction = |from, to| {
+            let [x, y] = delta(from, to);
+            unit(x, y)
+        };
+        let [ax, ay] = direction(a0, a1);
+        let [bx, by] = direction(b0, b1);
+        let sign = (ax * bx + ay * by).signum();
+        let [dx, dy] = unit(ax + sign * bx, ay + sign * by);
+        let project = |point| {
+            let [x, y] = delta(a0, point);
+            [x * dx + y * dy, y * dx - x * dy]
+        };
+        let [end, rise] = project(a1);
+        let [x0, y0] = project(b0);
+        let [x1, y1] = project(b1);
+        let left = 0.0_f64.max(x0.min(x1));
+        let right = end.min(x0.max(x1));
+        if right <= left {
+            return None;
+        }
+        let separation = |x| y0 + (y1 - y0) * (x - x0) / (x1 - x0) - rise * x / end;
+        Some(Self {
+            origin: a0,
+            direction: [dx, dy],
+            slope: rise / end,
+            ends: [left, right],
+            apart: [left, right].map(separation),
+        })
+    }
+
+    pub(crate) fn length(&self) -> f64 {
+        self.ends[1] - self.ends[0]
+    }
+
+    /// The point between both middles at this part of the length, from 0 to 1.
+    pub(crate) fn middle(&self, part: f64) -> Point {
+        let along = self.ends[0] + part * self.length();
+        let across = self.slope * along + self.separation(part) / 2.0;
+        let [dx, dy] = self.direction;
+        [
+            self.origin[0] + (along * dx - across * dy).round() as i64,
+            self.origin[1] + (along * dy + across * dx).round() as i64,
+        ]
+    }
+
+    /// Distance between the middles at this part of the length.
+    pub(crate) fn separation(&self, part: f64) -> f64 {
+        self.apart[0] + part * (self.apart[1] - self.apart[0])
+    }
+}
+
 /// Project onto the angle bisector so exchanging the two segments gives the
 /// same overlap. The signed distance across that axis varies linearly, so we
 /// can clip the overlap to the requested spacing even for a slight taper.
 fn run(a: Segment<'_>, b: Segment<'_>, gap_nm: i64) -> Option<(f64, f64)> {
-    if a.start == a.end || b.start == b.end {
-        return None;
-    }
-    let delta = |from: Point, to: Point| [0, 1].map(|i| to[i] as f64 - from[i] as f64);
-    let direction = |s: Segment<'_>| {
-        let [x, y] = delta(s.start, s.end);
-        unit(x, y)
-    };
-    let [ax, ay] = direction(a);
-    let [bx, by] = direction(b);
-    let sign = (ax * bx + ay * by).signum();
-    let [dx, dy] = unit(ax + sign * bx, ay + sign * by);
-    let project = |point| {
-        let [x, y] = delta(a.start, point);
-        [x * dx + y * dy, y * dx - x * dy]
-    };
-    let [end, rise] = project(a.end);
-    let [x0, y0] = project(b.start);
-    let [x1, y1] = project(b.end);
-    let left = 0.0_f64.max(x0.min(x1));
-    let right = end.min(x0.max(x1));
-    if right <= left {
-        return None;
-    }
-    let separation = |x| y0 + (y1 - y0) * (x - x0) / (x1 - x0) - rise * x / end;
-    let [first, last] = [left, right].map(separation);
+    let beside = Beside::new([a.start, a.end], [b.start, b.end])?;
+    let [first, last] = beside.apart;
     let (low, high) = (first.min(last), first.max(last));
     let radii = f64::midpoint(a.width as f64, b.width as f64);
     let limit = radii + gap_nm as f64;
@@ -241,5 +293,5 @@ fn run(a: Segment<'_>, b: Segment<'_>, gap_nm: i64) -> Option<(f64, f64)> {
         1.0
     };
     let gap = (low.max(-high) - radii).max(0.0);
-    Some((gap, (right - left) * fraction))
+    Some((gap, beside.length() * fraction))
 }
