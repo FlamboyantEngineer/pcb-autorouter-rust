@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::geometry::{BlockerKey, cross};
+use crate::geometry::{BlockerKey, crossing};
 use crate::octilinear::{DIRECTIONS, is_segment};
 use crate::protocol::{BlockReason, Blocker, Failure, Fanout};
 use crate::search::Frontier;
@@ -260,12 +260,8 @@ fn group_scarcity(
     }
 }
 
-fn crossing([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
-    let opposite = |p: i128, q: i128| p.signum() * q.signum() == -1;
-    opposite(cross(a, b, c), cross(a, b, d)) && opposite(cross(c, d, a), cross(c, d, b))
-}
-
-pub(super) fn order(board: &Prepared<'_>, metrics: &mut Metrics) -> Vec<usize> {
+/// The order of the nets. `criticality` decides within a pass and a place that the request gives: higher is first.
+pub(super) fn order(board: &Prepared<'_>, criticality: &[i8], metrics: &mut Metrics) -> Vec<usize> {
     let started = Instant::now();
     let request = board.request;
     let geometry = board.geometry();
@@ -311,6 +307,7 @@ pub(super) fn order(board: &Prepared<'_>, metrics: &mut Metrics) -> Vec<usize> {
                 net.pass,
                 net.decoupling.is_empty(),
                 netclass_order,
+                Reverse(criticality[index]),
                 package_priority,
                 0,
                 0,
@@ -355,6 +352,7 @@ pub(super) fn order(board: &Prepared<'_>, metrics: &mut Metrics) -> Vec<usize> {
             net.pass,
             net.decoupling.is_empty(),
             netclass_order,
+            Reverse(criticality[index]),
             package_priority,
             scarcity.exits,
             scarcity.preferred,

@@ -122,10 +122,14 @@ fn run() -> Result<(), Failure> {
             let exposures = request.crosstalk(&reply, gap_nm, min_parallel_nm);
             answer(&CrosstalkReply { reply, exposures })
         }
+        (Some(arg), None) if arg == "--electrical" => {
+            let job = parse(&read(io::stdin().lock())?)?;
+            answer(&board::electrical(&job)?)
+        }
         _ => Err(Failure::new(
             "usage",
             format!(
-                "usage: {} [--lines | --board | --pin-distance | --crosstalk]",
+                "usage: {} [--lines | --board | --pin-distance | --crosstalk | --electrical]",
                 env!("CARGO_BIN_NAME")
             ),
         )),

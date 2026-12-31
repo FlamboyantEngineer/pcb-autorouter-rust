@@ -38,6 +38,7 @@
 | `open` | `{"net":…,"name":…,"reason":…,"message":…}` for each chosen net that is not connected |
 | `mended` | Nets that got copper because a new track parted their pour |
 | `unmatched` | Names in the options that no net has |
+| `electrical` | [Coupling](EM-AWARE.md#report) on the routed board, omitted unless the options turn it on |
 
 ## Measurements
 
@@ -47,6 +48,8 @@
 - **AR-PRG-11** With `--crosstalk` the input holds a `request`, positive `gap_nm` and nonnegative
   `min_parallel_nm`. The program routes it as in AR-PRG-1 and returns both `reply` and
   `exposures` as in [AR-XT-6](CROSSTALK.md). Bad thresholds give the error code `invalid`.
+- **AR-PRG-12** With `--electrical` the input is that of `--board`. Nothing is routed. The answer has `version` 1 and
+  `electrical`, the [report](EM-AWARE.md#report) on the board as it is, or `null` when the options have no `electrical`.
 
 ## Environment
 

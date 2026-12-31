@@ -8,7 +8,8 @@
   nets of AR-RT-17 that are supplies come after those with capacitors and the pairs, then the other fast nets, then the rest.
 - **AR-RT-2** Within a pass the order is `netclass_order`, then pads of packages with an edge to leave
   by, then pads inside a ball grid. When every net of the pass has two groups, the nets with the fewest
-  ways out of their pads come next, then those that cross the most others.
+  ways out of their pads come next, then those that cross the most others. With [`electrical`](EM-AWARE.md) the nets that
+  matter more come right after `netclass_order`.
 
 ## Ways out of a pad
 
@@ -26,10 +27,10 @@
   1414, a turn of 45 degrees 500 and a via 6000. `costs` can give a turn and a via other prices, and make each step on a layer
   dearer. Where a via is dearer, the search looks further to the side for a way without one: up to 400 grid steps when all nets are
   laid at once, and at the widest window first for a net on its own. The clean-up does not move a track to a dearer layer. A GPU only has the prices above. A step in a `refill_risks` box costs its penalty more, at
-  most 16,000 for all boxes together.
+  most 16,000 for all boxes together. With [`electrical`](EM-AWARE.md) a step beside a net that it would disturb costs more too.
 - **AR-RT-7** The search looks at a window around the two groups and widens it from 8 to 24 to 64 grid steps
-  when it finds nothing.
-- **AR-RT-8** A window has at most 180,000 grid points. A connection that is too long for it, or that has
+  when it finds nothing. A net that is laid again for its [coupling](EM-AWARE.md#routing) gets more room from the start.
+- **AR-RT-8** A window has at most 180,000 grid points, or 720,000 for a net that is laid again for its coupling. A connection that is too long for it, or that has
   nothing in the last window, is planned on a coarse grid first and then refined piece by piece. One whose
   last window was the whole board is not: there is nothing left to find.
 - **AR-RT-9** A new branch of a net can join at the pads and other terminals of the groups that are already
@@ -116,6 +117,7 @@ before its next window, in the second round too, and a pair before the next plac
 | Laying all nets at once, each time | 600 million search states, windows of 6 million grid points | the best result so far counts |
 | Grids of the board for that, one for each combination of track and via sizes | 80 million grid points in all | nets of the other sizes only get the space right around them, up to 40 million grid points for the windows of all nets; those without room are routed one by one |
 | Clean-up | 64 candidate checks and 8 changes per net, 20,000 checks for the job, `optimization_budget_ms` when set | the rest keeps its first version |
+| [Coupling between tracks](EM-AWARE.md#routing) | 64 neighbours per window, 1,024 tables, up to 256 nets laid again, 5,000,000 comparisons per look | the rest has no price, or the report is `truncated` |
 | Attempts to move copper | 16 per job | the net stays open |
 | Items moved at once | 16 | another move is tried |
 | Straight part of a differential pair to the side | 64 grid steps | it is looked for with turns |

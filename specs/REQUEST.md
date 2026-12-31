@@ -24,6 +24,8 @@ The API documentation describes every field. This file has the rules between the
 - **AR-REQ-13** Optional `track_spacing_nm` values are clearances, keyed by net name as
   in [AR-XT-1](CROSSTALK.md).
 - **AR-REQ-14** Optional `ground_vias` follows [AR-ST-1](STITCHING.md).
+- **AR-REQ-15** Optional `electrical` says what the signals are, see [EM-AWARE.md](EM-AWARE.md), which has its limits too.
+  It is off without `options.mode` set to `on`.
 - **AR-REQ-8** Shapes that do not fit a limit must be made larger by the caller, never smaller.
 - **AR-REQ-11** `costs` names layers of the board only. What it leaves out has its [usual price](ROUTING.md#search).
 - **AR-REQ-12** The items of `movement` need no `fingerprint`, and the scope no `version`. A `fingerprint` comes back as it was.

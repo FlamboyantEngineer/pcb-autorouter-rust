@@ -38,6 +38,7 @@ gives the same to other languages, as JSON.
 | Differential pairs | Side by side around corners and through pairs of vias, with limits on length and difference in length |
 | Ground vias | Return connections beside pair transitions and rows along both sides of selected tracks |
 | Crosstalk | Extra track spacing by net and a report of close parallel runs |
+| Coupling | Optional: tracks keep away from those that they would disturb, from what you know about the signals, with a report of what is left |
 | Pin distances | Straight, Manhattan, 45 degree and routed lengths between two pads |
 | Lengths | Limits for one net, or equal lengths over a group of nets and pairs, with meanders where one is too short |
 | Impedance | A width, and a gap for pairs, on each layer beside a ground plane, when you give them |
@@ -72,7 +73,7 @@ Rust 1.95 or newer.
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `board` | yes | Jobs from boards of `ecad-model`, and pours, with `i_overlay`. Without it, `serde` is the only dependency |
+| `board` | yes | Jobs from boards of `ecad-model`, and pours, with `i_overlay`. Without it, `serde` and `ecad-model` are the only dependencies |
 | `edit` | no | `board::Autoroute`: routes for a board that may change in the design tool meanwhile, with `ecad-edit` |
 | `gpu` | no | GPU search, with `wgpu` |
 
@@ -261,6 +262,29 @@ board API verifies the pours again after adding the vias. Inspect
 Choose widths, pair gaps, fence pitch and clearance for your stackup and signal
 requirements. The router checks geometry. Verify impedance, return paths and
 crosstalk with your electrical model and run the board tool's design checks.
+
+### Signals that disturb each other
+
+When you know what the signals are, tracks can keep away from those that they would disturb. It is off by default. In
+`BoardOptions` (also as JSON):
+
+```json
+{
+  "electrical": {
+    "options": {"mode": "on"},
+    "nets": {
+      "SW": {"aggressor": {"voltage_swing_v": 12.0, "rise_time_s": 4e-9, "edge_time_basis": "10_90"}},
+      "FB": {"victim": {"load_impedance_ohm": 100000.0, "allowable_noise_v": 0.01}}
+    }
+  }
+}
+```
+
+Heights and planes come from the board. `Routed::electrical` has the pairs of nets with the greatest risk that are left, in
+volts where everything needed for that is known. `board::electrical_report` measures a board before or after. These are
+estimates from closed formulas to compare routes by, and no proof that a board keeps a limit for emission. A job
+takes up to about three times as long, on a full board five times. See
+[the specification](specs/EM-AWARE.md) for the formulas, their errors and what is left out.
 
 ## Documentation
 

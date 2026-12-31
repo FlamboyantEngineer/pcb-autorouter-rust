@@ -46,7 +46,7 @@ Cargo fetches them; no source is committed here. `ecad-model` comes from a check
 
 | Crate | Use | License |
 | --- | --- | --- |
-| `ecad-model` | The board, only with `board` | MIT OR Apache-2.0 |
+| `ecad-model` | The board, and what is known about signals | MIT OR Apache-2.0 |
 | `serde` | The JSON form of requests and replies | MIT OR Apache-2.0 |
 | `serde_json` | JSON in the program and the tests | MIT OR Apache-2.0 |
 | `wgpu` | GPU search, only with the feature `gpu` | MIT OR Apache-2.0 |

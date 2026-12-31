@@ -67,6 +67,12 @@ pub(crate) fn cross(a: Point, b: Point, c: Point) -> i128 {
         - i128::from(b[1] - a[1]) * i128::from(c[0] - a[0])
 }
 
+/// Whether two lines cross. One that only touches the other does not.
+pub(crate) fn crossing([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
+    let opposite = |p: i128, q: i128| p.signum() * q.signum() == -1;
+    opposite(cross(a, b, c), cross(a, b, d)) && opposite(cross(c, d, a), cross(c, d, b))
+}
+
 pub(crate) fn edges(polygon: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     polygon
         .iter()
@@ -551,7 +557,7 @@ impl Boundary {
     }
 
     /// Same result as `near_boundary` on the whole polygon.
-    fn near(&self, a: Point, b: Point, radius: i64, clearance: i64) -> bool {
+    pub(crate) fn near(&self, a: Point, b: Point, radius: i64, clearance: i64) -> bool {
         let margin = radius + clearance;
         let nearby = Bounds::between(a, b).grow(margin);
         if !nearby.intersects(self.bounds) {

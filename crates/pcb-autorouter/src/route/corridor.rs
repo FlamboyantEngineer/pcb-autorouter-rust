@@ -184,6 +184,7 @@ impl Job {
             if grid.price_refill_risks(request, net) {
                 self.metrics.refill_risk_coarse_windows += 1;
             }
+            self.price_coupling(net, &mut grid);
             if !self.second_round {
                 grid.lead_pitch = request.grid_nm;
             }

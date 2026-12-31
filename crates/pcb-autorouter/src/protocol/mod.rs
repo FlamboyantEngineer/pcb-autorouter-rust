@@ -5,10 +5,12 @@
 //! out. The router does not care which way Y points.
 
 mod codes;
+mod electrical;
 mod reply;
 mod request;
 
 pub use codes::*;
+pub use electrical::*;
 pub use reply::*;
 pub use request::*;
 

@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
+use ecad_model::electrical::{MAX_BANDS, Property};
+
 use crate::error::{Invalid, RequestPart as Part};
 use crate::protocol::{
-    Backend, CornerGuard, Costs, DifferentialPair, Drill, LengthMatch, Net, Obstacle, Point,
-    RefillRisk, Request, Terminal, VERSION,
+    Backend, CornerGuard, Costs, DifferentialPair, Drill, Electrical, LengthMatch, Net, Obstacle,
+    Point, RefillRisk, Request, Terminal, VERSION,
 };
 use crate::shove;
 
@@ -29,6 +31,12 @@ const MAX_TERMINALS: usize = 4_096;
 const MAX_CAPACITORS: usize = 256;
 const MAX_PAIRS: usize = 256;
 const MAX_LENGTH_GROUPS: usize = 4_096;
+const MAX_STRENGTH: f64 = 10.0;
+const REACH: RangeInclusive<i64> = 1..=5_000_000;
+const MAX_ELECTRICAL_ROWS: usize = 256;
+const MAX_ELECTRICAL_NETS: usize = 65_536;
+const MAX_PERMITTIVITY: f64 = 50.0;
+const MAX_PLANES: usize = 4_096;
 
 type Check<T = ()> = Result<T, String>;
 
@@ -311,7 +319,122 @@ pub(crate) fn validate(request: &Request) -> Result<(), Invalid> {
         },
         |group| length_match(group, &nets),
     )?;
-    shove::validate(request, |at| point(*at), id).map_err(of(Part::Movement))
+    shove::validate(request, |at| point(*at), id).map_err(of(Part::Movement))?;
+    let own = request.electrical.as_ref();
+    own.map_or(Ok(()), |own| electrical(own, &layers))
+        .map_err(of(Part::Electrical))
+}
+
+/// Refuses what no signal and no board can have. What is missing is no error.
+fn electrical(own: &Electrical, layers: &HashSet<&String>) -> Check {
+    let options = &own.options;
+    for (what, value, most) in [
+        ("strength", options.strength, MAX_STRENGTH),
+        ("unknown_weight", options.unknown_weight, 1.0),
+    ] {
+        let value = value.unwrap_or(0.0);
+        check((0.0..=most).contains(&value), || {
+            format!("electrical.options.{what} is {value} and has to be from 0 to {most}")
+        })?;
+    }
+    if let Some(reach) = options.reach_nm {
+        within("electrical.options.reach_nm", reach, &REACH)?;
+    }
+    for (what, count) in [("reroutes", options.reroutes), ("worst", options.worst)] {
+        let count = count.unwrap_or(0);
+        check(count <= MAX_ELECTRICAL_ROWS, || {
+            format!("electrical.options.{what} is {count} and can be at most {MAX_ELECTRICAL_ROWS}")
+        })?;
+    }
+    at_most("electrical.nets", own.nets.len(), MAX_ELECTRICAL_NETS)?;
+    for (name, net) in &own.nets {
+        check((1..=MAX_NET_NAME).contains(&name.len()), || {
+            "electrical.nets has an empty or overlong net name".to_owned()
+        })?;
+        for (what, spectrum) in [
+            ("aggressor.spectrum", &net.aggressor.spectrum),
+            (
+                "victim.susceptibility_spectrum",
+                &net.victim.susceptibility_spectrum,
+            ),
+        ] {
+            let count = spectrum.as_ref().map_or(0, Vec::len);
+            at_most(
+                &format!("electrical.nets[{}].{what}", shown(name)),
+                count,
+                MAX_BANDS,
+            )?;
+        }
+        net.check().map_err(|(property, why)| {
+            let side = side_of(property);
+            format!("electrical.nets[{}].{side}{property}: {why}", shown(name))
+        })?;
+    }
+    let Some(stack) = &own.stack else {
+        return Ok(());
+    };
+    let count = layers.len();
+    let copper = &stack.copper_nm;
+    check(copper.is_empty() || copper.len() == count, || {
+        format!(
+            "electrical.stack.copper_nm has {} entries and has to have one for each layer",
+            copper.len()
+        )
+    })?;
+    for &height in copper {
+        within("electrical.stack.copper_nm", height, &(1..=1_000_000))?;
+    }
+    let spaces = &stack.dielectrics;
+    check(spaces.is_empty() || spaces.len() + 1 == count, || {
+        format!(
+            "electrical.stack.dielectrics has {} entries and has to have one between each two layers",
+            spaces.len()
+        )
+    })?;
+    for space in spaces {
+        within(
+            "electrical.stack.dielectrics.height_nm",
+            space.height_nm,
+            &SIZE,
+        )?;
+        let permittivity = space.permittivity.unwrap_or(1.0);
+        check((1.0..=MAX_PERMITTIVITY).contains(&permittivity), || {
+            format!(
+                "electrical.stack.dielectrics.permittivity is {permittivity} and has to be from 1 to {MAX_PERMITTIVITY}"
+            )
+        })?;
+    }
+    at_most("electrical.stack.planes", stack.planes.len(), MAX_PLANES)?;
+    for (index, plane) in stack.planes.iter().enumerate() {
+        let of = |why: String| format!("electrical.stack.planes[{index}]: {why}");
+        known(layers, &plane.layer).map_err(of)?;
+        for area in &plane.areas {
+            polygon("its outline", &area.outline).map_err(of)?;
+            for hole in &area.holes {
+                polygon("a hole of it", hole).map_err(of)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where a property is in the values of a net.
+fn side_of(property: Property) -> &'static str {
+    match property {
+        Property::VoltageSwingV
+        | Property::CurrentSwingA
+        | Property::RiseTimeS
+        | Property::FallTimeS
+        | Property::EdgeTimeBasis
+        | Property::SourceImpedanceOhm
+        | Property::RepetitionFrequencyHz
+        | Property::Spectrum => "aggressor.",
+        Property::LoadImpedanceOhm
+        | Property::InputCapacitanceF
+        | Property::AllowableNoiseV
+        | Property::SusceptibilitySpectrum => "victim.",
+        _ => "",
+    }
 }
 
 /// Checks a list, and says which entry is wrong and what it is called.

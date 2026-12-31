@@ -14,7 +14,9 @@ use super::{
 };
 use crate::error::Error;
 use crate::geometry::distance_squared;
-use crate::protocol::{Failure, LengthFailure, Point, RefillRisk, Reply, Unresolved};
+use crate::protocol::{
+    ElectricalReport, Failure, LengthFailure, Point, RefillRisk, Reply, Unresolved,
+};
 use crate::router::{CancelToken, Progress, Router, Stop};
 
 /// Attempts to find other ways for tracks that cut a pour.
@@ -54,6 +56,10 @@ pub struct Routed {
     pub bonds: Vec<BTreeSet<NetId>>,
     /// Names in the options that no net of the board has, see [`BoardOptions::unmatched`].
     pub unmatched: Vec<Unmatched>,
+    /// The coupling of the finished board, when [`BoardOptions::electrical`] has its mode on. Its work is that of the
+    /// first job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<ElectricalReport>,
 }
 
 /// Routes the chosen nets, fills the pours again, and makes sure that no pads are parted that were connected
@@ -200,7 +206,18 @@ pub fn route_board_with(
         .collect();
     work.bonds.sort();
     work.bonds.dedup();
+    let electrical = match reply.electrical.as_ref() {
+        Some(first) => {
+            super::electrical_report(&state.board, options)?.map(|own| ElectricalReport {
+                work: first.work,
+                total_risk_before: first.total_risk_before,
+                ..own
+            })
+        }
+        None => None,
+    };
     let routed = Routed {
+        electrical,
         reply,
         first_track: work.base.tracks.len(),
         first_via: work.base.vias.len(),

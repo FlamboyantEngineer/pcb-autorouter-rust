@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Backend, BlockReason, BreakoutStatus, DecouplingStatus, Failure, LengthFailure, LengthStatus,
-    MoveReason, PairFailure, PairStatus, Pass, Point, SearchMode,
+    Backend, BlockReason, BreakoutStatus, DecouplingStatus, ElectricalReport, Failure,
+    LengthFailure, LengthStatus, MoveReason, PairFailure, PairStatus, Pass, Point, SearchMode,
 };
 
 /// What the router proposes. Nothing here has been checked by the design tool: run its own
@@ -49,6 +49,9 @@ pub struct Reply {
     /// Nets that were made longer for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub length_tuning: Vec<LengthTuning>,
+    /// The coupling of the finished board, when [`Request::electrical`](super::Request::electrical) has its mode on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<ElectricalReport>,
     /// Counts and times.
     pub metrics: Metrics,
 }
