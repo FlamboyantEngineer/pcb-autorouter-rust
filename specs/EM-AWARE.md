@@ -24,7 +24,8 @@ no proof that a board keeps a limit for emission or immunity.
   stands. A direction counts when something is known of its source as a source or of its victim as a victim. The values
   are taken once, before the first search.
 - **AR-EM-4** Without the block, with `mode` off, or with nothing to go by, the reply is the one of a job without it, byte
-  for byte apart from the report. `ElectricalReport::fallback` says why: `no_data`, `no_known_net` or `no_weight`. A missing
+  for byte apart from the report. `ElectricalReport::fallback` says why: `no_data`, `no_known_net` or `no_weight`: a strength of 0, or
+  all sources or all victims at a weight of 0 and no priority. A missing
   value is no error. An impossible one refuses the request with the part `electrical` and names the net and the field. No
   estimate makes a connection illegal or leaves it open.
 
@@ -75,11 +76,14 @@ no proof that a board keeps a limit for emission or immunity.
   | --- | --- | --- |
   | `short` | *t* ≤ *T*/4 | `i = Cm dV/dt` through the ends of the victim in parallel with its capacitance, `v = M dI/dt` divided over them in series |
   | `matched` | longer, both ends of the victim 0.7 to 1.4 times its impedance | near `ΔV/4 (kC + kL) min(1, 2t/T)`, far `ΔV/2 (kC − kL) t/T` |
-  | `long` | longer, other ends or unknown ones | the first one over the length of a ramp, only to compare |
+  | `long` | longer, other ends or unknown ones | the first one over what a step passes in *T*/2, only to compare |
 
   `kC` and `kL` are mutual over own capacitance and inductance, both positive. The far end is negative where the
-  inductive part is greater, and 0 between two planes with one material. It is cut off at ΔV/2. Past ΔV/4, or with `kC + kL` over 0.5, the estimate is marked
+  inductive part is greater, and 0 between two planes with one material. It is cut off at ΔV/2. Past ΔV/4 there, or with `kC + kL` over 0.5 in any regime, the estimate is marked
   as past weak coupling. Without a current swing the current is what the impedance of the track takes. Volts come from the time domain alone; spectra only weigh.
+  A simulation of two lines in time gave the matched formulas within 4 % and the short one within 3 % between matched ends. A victim
+  with a driver of 5 to 50 Ω and an open receiver rings, which the short formula leaves out: the true peak was up to 1.8 times
+  the estimate, most with 5 Ω and some pF.
 - **AR-EM-9** The risk is the greater of the two voltages over the allowable noise. `quantitative` is true, and
   the volts are in the report, only when swing, edge time, an end of the victim and the noise are given, the heights are those of the
   board, a plane is there, and the regime is not `long` or past weak coupling. Otherwise the same formula runs with an ordinary 3.3 V step, 5 ns, 50 Ω and
@@ -104,9 +108,13 @@ no proof that a board keeps a limit for emission or immunity.
   capacitors, nets with length rules and protected nets are not laid again for coupling. The way of a pair is searched without
   prices, and its copper counts for all others.
 - **AR-EM-13** Links come first. Prices for coupling between nets laid at once fall by half every other round after
-  the sixth, and the second round of a job has none. When nets laid at once are still open, all are laid once more with a
-  quarter of the prices, then once in the order and with the prices of a job without this mode. Either stays only when fewer
-  links are open. At the end nets are laid again, the one with the greatest risk first, one try each. A new route stays only when it is legal
+  the sixth, and the second round of a job has none. When nets laid at once are still
+  open after the [other tries](ROUTING.md#all-nets-at-once), up to three other starts follow: with the nets up to 2 mm around the
+  ends of an open one and a quarter of the prices, with those up to 6 mm around and no price, and with all nets in the order and
+  with the prices of a job without this mode. The first two are left out when they would move more than 24 nets and more than a
+  quarter of all. So the rest of a quiet board
+  stays, and only the last start costs what laying all nets does in a job without this mode.
+  Complete protected nets stay. A start counts only when fewer links are open. At the end nets are laid again, the one with the greatest risk first, one try each. A new route stays only when it is legal
   and complete, has at most 90 % of the risk of the old one, and is not longer than the saved risk is worth at
   the price above. The [clean-up](ROUTING.md#clean-up) drops routes that raise the risk. All of it ends at fixed counts.
 - **AR-EM-14** The search runs on the CPU. With `Backend::Gpu` the job says so in `Metrics::selection_reason` before
@@ -119,7 +127,7 @@ no proof that a board keeps a limit for emission or immunity.
   number of estimates in volts and above the budget, pairs without an estimate, shielded pairs, the total and the worst
   risk, the total before nets were laid again, the pairs with the greatest risk, and the work. A pair has both nets, layers, length, least gap,
   mean coefficients, volts or none, regime, validity, shielding and what was assumed. One look at a board compares at
-  most 5,000,000 pairs of tracks; after that `truncated` is true.
+  most 5,000,000 pairs of tracks and pieces of their runs; after that `truncated` is true.
 
   `Request::electrical_report(&reply)` says the same of any reply, also with the mode off, to compare two of them.
   `board::electrical_report(&board, &options)` does it for a [board as it is](BOARD.md), and the
@@ -139,7 +147,9 @@ no proof that a board keeps a limit for emission or immunity.
   | Mutual inductance | −6 % | +12 % |
   | `kC + kL` | −12 % | +12 % |
 
-  The own values are those of each track alone, so they are off most where two tracks are very close. Against Cohn's exact
+  The own values are those of each track alone, so they are off most where two tracks are very close. A second solver,
+  with charges on the surfaces, agrees for five microstrips: own values within 3 %, mutual inductance 2 to 4 % lower and mutual
+  capacitance −2 to +10 %. Against Cohn's exact
   solution for thin striplines the coupling is within 6 % and the impedance within 3 %. This is the error of the cross-section alone. The voltage has that of the given values and of the model of
   the ends on top, and was not measured on a board.
 
@@ -162,23 +172,27 @@ The equations were written from these, without code of others.
   `tests/electrical.rs` has the behaviour with it: short and long runs, a feedback net and an ordinary one, planes, no other way,
   pairs and lengths, fixed copper, missing values and bands. `tests/electrical_board.rs` has boards.
 - **AR-EM-18** `cargo run --release --example electrical_benchmark` measures made-up boards of four layers with one
-  plane pair. These are single runs on a shared machine with four cores, `balanced` where nothing else is said. Risk is the total with weights. No net
-  stayed open in any of them.
+  plane pair. Each row is the median of 7 boards, `--seed 0` to `6`, with single runs on a shared machine with four cores,
+  `balanced` where nothing else is said. "Most" is the greatest factor in time. Risk is the total with weights up to 2.5 mm, the same
+  for all presets. With the mode no net stayed open. Without it one did, with 320 nets.
 
-  | Nets | Time, off → on | States, million | Vias | Length, mm | Risk |
-  | --- | --- | --- | --- | --- | --- |
-  | 40 | 38 → 46 ms | 0.15 → 0.13 | 4 → 4 | 260 → 261 | 0.25 → 0.01 |
-  | 80 | 110 → 117 ms | 0.73 → 0.64 | 30 → 52 | 741 → 750 | 4.5 → 0.15 |
-  | 160 | 0.63 → 1.30 s | 6.7 → 8.5 | 148 → 180 | 2317 → 2333 | 8.5 → 0.9 |
-  | 240 | 1.43 → 3.34 s | 17.0 → 20.6 | 274 → 352 | 3995 → 4028 | 17.0 → 2.3 |
-  | 320 | 5.24 → 24.9 s | 47.0 → 64.6 | 510 → 542 | 6814 → 6838 | 43.5 → 24.5 |
-  | 320, `light` | 5.53 → 10.2 s | 47.0 → 62.4 | 510 → 578 | 6814 → 6898 | 41.5 → 9.7 |
-  | 320, `thorough` | 5.25 → 16.8 s | 47.0 → 82.3 | 510 → 690 | 6814 → 6987 | 44.7 → 7.5 |
-  | 160, all critical | 0.63 → 1.82 s | 6.7 → 10.2 | 148 → 244 | 2317 → 2389 | 19.1 → 5.4 |
-  | 320, all critical | 5.25 → 14.2 s | 47.0 → 77.9 | 510 → 802 | 6814 → 7146 | 107 → 51 |
+  | Nets | Time, off → on | Most | States, million | Vias | Length, mm | Risk |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 40 | 42 → 48 ms | 1.3 | 0.22 → 0.20 | 8 → 12 | 289 → 292 | 0.58 → 0.08 |
+  | 80 | 138 → 219 ms | 2.4 | 1.03 → 1.30 | 40 → 56 | 811 → 816 | 2.3 → 0.35 |
+  | 160 | 0.58 → 1.27 s | 2.5 | 5.9 → 7.9 | 134 → 166 | 2242 → 2261 | 7.8 → 1.2 |
+  | 240 | 1.36 → 3.32 s | 2.4 | 15.6 → 20.3 | 292 → 346 | 4218 → 4241 | 17.2 → 3.6 |
+  | 320 | 4.43 → 8.17 s | 2.5 | 35.4 → 46.7 | 464 → 574 | 6390 → 6481 | 38.8 → 9.5 |
+  | 320, `light` | 4.49 → 6.65 s | 2.3 | 35.4 → 39.3 | 464 → 556 | 6390 → 6438 | 38.8 → 12.3 |
+  | 320, `thorough` | 4.49 → 13.2 s | 3.2 | 35.4 → 60.5 | 464 → 598 | 6390 → 6499 | 38.8 → 6.6 |
+  | 160, all critical | 0.59 → 1.87 s | 4.2 | 5.9 → 9.2 | 134 → 244 | 2242 → 2301 | 19.9 → 6.1 |
+  | 320, all critical | 4.68 → 9.80 s | 2.8 | 35.4 → 59.1 | 464 → 686 | 6390 → 6599 | 98.7 → 44.5 |
 
-  The budget is three times the time of a job without the mode, and five times where a full board needs the extra starts of AR-EM-13,
-  as the fifth row did. Its states leave out those starts. Because of these costs and the additional vias the mode is opt-in. The most memory a process took went from 60 to 59 MB with
-  160 critical nets and from 179 to 190 MB with 320.
+  With 320 nets `balanced` left less risk than `light` and more than `thorough` on each of the 7 boards. Three of those 21 runs
+  needed a start for an open net. The one with the nets around it was enough each time. States count such starts too.
+
+  The budget is three times the time of a job without the mode, and five times where all nets are critical or all are laid
+  again. Because of these costs and the additional vias the mode is opt-in. The most memory a process took went from 61 to 59 MB with
+  160 critical nets and from 172 to 174 MB with 320.
 - **AR-EM-19** The shared example `crates/ecad-project/tests/data/electrical/requests.json` of pcb-viewer-rust goes through
   the request and back without a change and routes.

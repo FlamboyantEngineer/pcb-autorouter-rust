@@ -6,7 +6,7 @@
 //!
 //! Each number is a count of nets. A row has the time, the search states, the open nets, the vias, the length and the
 //! weighted risk without the mode and with it. `--critical` makes a source and a victim of every net. `--light` and
-//! `--thorough` take another preset, and `--memory` runs one size in one mode and tells the most memory it took:
+//! `--thorough` take another preset, `--seed 1` places the pads in another way, and `--memory` runs one size in one mode and tells the most memory it took:
 //! `--memory off 80`.
 
 use std::error::Error;
@@ -19,6 +19,8 @@ use pcb_autorouter::{
 };
 
 const MM: i64 = 1_000_000;
+/// Space up to which coupling counts in the risk that is shown, that of `thorough`.
+const REACH: i64 = 2_500_000;
 
 /// A small generator of numbers that are the same on every machine.
 struct Numbers(u64);
@@ -33,7 +35,7 @@ impl Numbers {
 }
 
 /// Two layers of tracks around two planes. The board grows with the nets, so that it stays as full.
-fn board(count: i64, critical: bool, options: ElectricalOptions) -> Request {
+fn board(count: i64, seed: u64, critical: bool, options: ElectricalOptions) -> Request {
     let names = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(str::to_owned);
     let columns = ((count * 2) as f64).sqrt().ceil() as i64;
     let side = (columns + 2) * 3;
@@ -50,7 +52,7 @@ fn board(count: i64, critical: bool, options: ElectricalOptions) -> Request {
     let mut places: Vec<[i64; 2]> = (0..count * 2)
         .map(|n| [(n % columns + 1) * 3 * MM, (n / columns + 1) * 3 * MM])
         .collect();
-    let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+    let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15 ^ (seed << 20));
     let mut nets = std::collections::BTreeMap::new();
     for index in 0..count {
         let name = format!("N{index}");
@@ -130,6 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut options = ElectricalOptions::default();
     let mut critical = false;
     let mut memory = None;
+    let mut seed = 0;
     let mut sizes = Vec::new();
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -138,6 +141,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--light" => options.preset = ElectricalPreset::Light,
             "--thorough" => options.preset = ElectricalPreset::Thorough,
             "--memory" => memory = words.next(),
+            "--seed" => seed = words.next().ok_or("--seed needs a number")?.parse()?,
             size => sizes.push(size.parse::<i64>()?),
         }
     }
@@ -154,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if memory.as_ref().is_some_and(|only| only != name) {
                 continue;
             }
-            let request = board(size, critical, ElectricalOptions { mode, ..options });
+            let mut request = board(size, seed, critical, ElectricalOptions { mode, ..options });
             let mut best = Duration::MAX;
             let mut last = None;
             for _ in 0..if size > 100 { 1 } else { 3 } {
@@ -169,6 +173,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .as_ref()
                 .map(|own| own.work)
                 .unwrap_or_default();
+            // Each preset looks around as far as it prices. All are measured alike.
+            if let Some(own) = &mut request.electrical {
+                own.options.reach_nm = Some(REACH);
+            }
             let report = request.electrical_report(&reply).ok_or("no report")?;
             reply.apply_quality_routes();
             let length: f64 = (reply.tracks.iter())
@@ -177,11 +185,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     dx.hypot(dy) / 1e6
                 })
                 .sum();
-            let rounds = reply
-                .metrics
-                .negotiation
-                .as_ref()
-                .map_or(0, |own| own.expanded);
+            let rounds = [&reply.metrics.negotiation, &reply.metrics.rescue];
+            let rounds: u64 = rounds.into_iter().flatten().map(|own| own.expanded).sum();
             let expanded = (reply.metrics.cpu_expanded + rounds) as f64 / 1e6;
             println!(
                 "{size:4} {name:4} {:5} {expanded:8.2} {:4} {:4} {length:8.1} {:8.2} {:6.2} {:3}/{:<3} {:4} {:7}",
