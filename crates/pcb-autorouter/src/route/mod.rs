@@ -1622,8 +1622,8 @@ impl Job {
         }
         let mut index = coupling.beside_fixed(laid_segments(coupling, request, routes).into_iter());
         let found = coupling.survey(&index);
-        result.before = coupling.total(&found);
-        let shares = coupling.shares(&found);
+        let (total, shares) = coupling.shares(&found);
+        result.before = total;
         let share = |net: usize| shares.get(&net).copied().unwrap_or(0.0);
         let mut nets: Vec<usize> = (movable.iter().copied())
             .filter(|&net| {

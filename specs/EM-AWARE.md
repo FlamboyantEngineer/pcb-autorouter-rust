@@ -56,13 +56,15 @@ no proof that a board keeps a limit for emission or immunity.
   | `approximate` | outside of that |
   | `unsupported` | no plane beside the tracks where the formulas need one. A plane at the other side of the board stands in |
 
-- **AR-EM-6** Two tracks run beside each other over the length that their projections on the common direction share. A
-  slant changes the space along the way and is taken in pieces. Tracks with an angle of 5 degrees or more do not count
+- **AR-EM-6** Two tracks run beside each other over the length that their projections on the common direction share.
+  Only the part with an edge gap below `reach_nm` counts, using both track widths. A slant is cut at that limit
+  before it is taken in pieces. The least gap includes the ends of each unshielded piece.
+  Tracks with an angle of 5 degrees or more do not count
   as a run. The runs of two nets add up over bends and layers. Where two tracks of one net lie over each other, the length counts once.
   Direction of drawing has no meaning. Places where one net crosses the other are counted in `crossings` and are not part of
   the estimate.
-- **AR-EM-7** A plane between two layers shields a piece of a run when its real copper covers both tracks there, with a
-  margin. Pieces are at most 2 mm long, or 1/256 of the run. Splits, voids and edges therefore do not shield. A
+- **AR-EM-7** A plane between two layers shields a piece of a run when its real copper covers both tracks there,
+  including the outer edge of the wider track. Pieces are at most 2 mm long, or 1/256 of the run. Splits, voids and edges therefore do not shield. A
   plane whose copper is not known, such as a pour without a fill, shields nothing and is marked `unknown`. A layer is a
   reference when its fills cover half of the board or more. When more than a tenth of a run has no copper of its reference above or below, the
   figures are `unsupported`. Tracks more than two layers apart are not compared.

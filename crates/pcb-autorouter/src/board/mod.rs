@@ -19,6 +19,7 @@ mod select;
 mod shapes;
 mod stitch_checks;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ecad_model::board::{
@@ -72,6 +73,14 @@ const LIMIT: Bounds = Bounds {
     min: [-MAX_COORDINATE; 2],
     max: [MAX_COORDINATE; 2],
 };
+
+fn board_pairs(board: &Board) -> Cow<'_, [DiffPair]> {
+    if board.diff_pairs.is_empty() {
+        Cow::Owned(infer_diff_pairs(board))
+    } else {
+        Cow::Borrowed(&board.diff_pairs)
+    }
+}
 
 /// What to do with differential pairs. They come from [`Board::diff_pairs`], or from the net names when
 /// that is empty.
@@ -1388,13 +1397,8 @@ impl<'a> Planner<'a> {
         if self.options.pairs == Pairs::Single {
             return;
         }
-        let pairs = if self.board.diff_pairs.is_empty() {
-            infer_diff_pairs(self.board)
-        } else {
-            self.board.diff_pairs.clone()
-        };
         let mut used = BTreeSet::new();
-        for pair in pairs {
+        for pair in board_pairs(self.board).iter() {
             let members = [pair.positive, pair.negative];
             let nets = members.map(|member| {
                 let name = self.name(Some(member));
@@ -1416,7 +1420,7 @@ impl<'a> Planner<'a> {
                     if copper {
                         OpenReason::PairPartlyRouted
                     } else {
-                        let result = self.couple(&pair, [positive, negative], rules);
+                        let result = self.couple(pair, [positive, negative], rules);
                         if let Err(reason) = result {
                             for member in members {
                                 self.skip(member, &reason);

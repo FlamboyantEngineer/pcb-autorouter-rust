@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ecad_model::board::{Board, Net, NetId};
-use ecad_model::length::{infer_diff_pairs, is_power_net};
+use ecad_model::length::is_power_net;
 use ecad_model::nets::is_ground;
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +30,7 @@ pub enum NetKind {
 impl NetKind {
     /// The kind of every net of a board by its name, by net id. See [`BoardOptions::net_kinds`].
     pub fn all(board: &Board) -> Vec<Self> {
-        let inferred = board.diff_pairs.is_empty().then(|| infer_diff_pairs(board));
-        let pairs = inferred.as_ref().unwrap_or(&board.diff_pairs);
-        let paired: BTreeSet<NetId> = pairs
+        let paired: BTreeSet<NetId> = super::board_pairs(board)
             .iter()
             .flat_map(|pair| [pair.positive, pair.negative])
             .collect();
@@ -419,7 +417,8 @@ pub(super) fn matches(mut pattern: &str, mut text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, BoardOptions, Net, NetKind, NetSelect, infer_diff_pairs, matches};
+    use super::{Board, BoardOptions, Net, NetKind, NetSelect, matches};
+    use ecad_model::length::infer_diff_pairs;
 
     // AR-BRD-9, AR-BRD-11, AR-BRD-15
     #[test]

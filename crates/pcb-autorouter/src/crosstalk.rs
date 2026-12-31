@@ -211,15 +211,16 @@ pub(crate) struct Beside {
     direction: [f64; 2],
     /// How far the first segment leaves the line for each nanometre along it.
     slope: f64,
-    /// Where it begins and ends.
-    pub(crate) ends: [f64; 2],
+    /// Where the run within reach begins and how far it extends.
+    start: f64,
+    pub(crate) length: f64,
     /// Distance between the middles there, with a sign for the side.
-    pub(crate) apart: [f64; 2],
+    apart: [f64; 2],
 }
 
 impl Beside {
-    /// `None`: they have no length beside each other.
-    pub(crate) fn new([a0, a1]: [Point; 2], [b0, b1]: [Point; 2]) -> Option<Self> {
+    /// Clips the common projection to where the centre lines are less than `limit` apart.
+    pub(crate) fn new([a0, a1]: [Point; 2], [b0, b1]: [Point; 2], limit: f64) -> Option<Self> {
         if a0 == a1 || b0 == b1 {
             return None;
         }
@@ -245,22 +246,38 @@ impl Beside {
             return None;
         }
         let separation = |x| y0 + (y1 - y0) * (x - x0) / (x1 - x0) - rise * x / end;
+        let [first, last] = [left, right].map(separation);
+        let (low, high) = (first.min(last), first.max(last));
+        if low >= limit || high <= -limit {
+            return None;
+        }
+        // A slant can enter or leave reach anywhere along the projection, on either side.
+        let apart = [first, last].map(|distance| distance.clamp(-limit, limit));
+        let (start, fraction) = if high > low {
+            let enter = (apart[0] - first) / (last - first);
+            let fraction = (high.min(limit) - low.max(-limit)) / (high - low);
+            (left + (right - left) * enter, fraction)
+        } else {
+            (left, 1.0)
+        };
         Some(Self {
             origin: a0,
             direction: [dx, dy],
             slope: rise / end,
-            ends: [left, right],
-            apart: [left, right].map(separation),
+            start,
+            length: (right - left) * fraction,
+            apart,
         })
     }
 
-    pub(crate) fn length(&self) -> f64 {
-        self.ends[1] - self.ends[0]
+    /// A change of sign means that the centres meet somewhere in the run.
+    pub(crate) fn gap([first, last]: [f64; 2], radii: f64) -> f64 {
+        (first.min(last).max(-first.max(last)) - radii).max(0.0)
     }
 
     /// The point between both middles at this part of the length, from 0 to 1.
     pub(crate) fn middle(&self, part: f64) -> Point {
-        let along = self.ends[0] + part * self.length();
+        let along = self.start + part * self.length;
         let across = self.slope * along + self.separation(part) / 2.0;
         let [dx, dy] = self.direction;
         [
@@ -279,19 +296,8 @@ impl Beside {
 /// same overlap. The signed distance across that axis varies linearly, so we
 /// can clip the overlap to the requested spacing even for a slight taper.
 fn run(a: Segment<'_>, b: Segment<'_>, gap_nm: i64) -> Option<(f64, f64)> {
-    let beside = Beside::new([a.start, a.end], [b.start, b.end])?;
-    let [first, last] = beside.apart;
-    let (low, high) = (first.min(last), first.max(last));
     let radii = f64::midpoint(a.width as f64, b.width as f64);
     let limit = radii + gap_nm as f64;
-    if low >= limit || high <= -limit {
-        return None;
-    }
-    let fraction = if high > low {
-        (high.min(limit) - low.max(-limit)) / (high - low)
-    } else {
-        1.0
-    };
-    let gap = (low.max(-high) - radii).max(0.0);
-    Some((gap, beside.length() * fraction))
+    let beside = Beside::new([a.start, a.end], [b.start, b.end], limit)?;
+    Some((Beside::gap(beside.apart, radii), beside.length))
 }

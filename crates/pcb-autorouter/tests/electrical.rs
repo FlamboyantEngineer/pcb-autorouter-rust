@@ -1,10 +1,12 @@
 //! Tracks that keep away from those that disturb them: `specs/EM-AWARE.md`.
 
+mod electrical_fixture;
 mod round8_router_search_support;
 
 use std::num::NonZeroUsize;
 
-use ecad_model::electrical::{Aggressor, Band, EdgeBasis, NetElectrical, Victim};
+use ecad_model::electrical::{Aggressor, Band, NetElectrical, Victim};
+use electrical_fixture::switch;
 use pcb_autorouter::em::{Regime, Validity};
 use pcb_autorouter::{
     Assumed, Dielectric, Electrical, ElectricalFallback, ElectricalMode, ElectricalOptions,
@@ -18,30 +20,8 @@ use round8_router_search_support::{
 
 const L2: &str = "In1.Cu";
 
-/// A fast switching node.
-fn switch() -> NetElectrical {
-    NetElectrical {
-        aggressor: Aggressor {
-            voltage_swing_v: Some(12.0),
-            rise_time_s: Some(4e-9),
-            edge_time_basis: Some(EdgeBasis::From10To90),
-            ..Aggressor::default()
-        },
-        ..NetElectrical::default()
-    }
-}
-
-/// The feedback of a regulator: a high impedance and a small budget.
 fn feedback() -> NetElectrical {
-    NetElectrical {
-        victim: Victim {
-            load_impedance_ohm: Some(100_000.0),
-            input_capacitance_f: Some(5e-12),
-            allowable_noise_v: Some(0.01),
-            ..Victim::default()
-        },
-        ..NetElectrical::default()
-    }
+    electrical_fixture::feedback(Some(5e-12))
 }
 
 /// An input that takes a lot.
@@ -104,13 +84,23 @@ fn set_mode(request: &mut Request, mode: ElectricalMode) {
 }
 
 /// A straight track that is on the board already.
-fn track(net: &str, layer: &str, [x0, y0]: [i64; 2], [x1, y1]: [i64; 2]) -> Obstacle {
-    let half = 100_000;
+fn track(net: &str, layer: &str, start: [i64; 2], end: [i64; 2]) -> Obstacle {
+    track_with_width(net, layer, start, end, 200_000)
+}
+
+fn track_with_width(
+    net: &str,
+    layer: &str,
+    [x0, y0]: [i64; 2],
+    [x1, y1]: [i64; 2],
+    width_nm: i64,
+) -> Obstacle {
+    let half = width_nm / 2;
     Obstacle {
         straight_track: Some(StraightTrack {
             start: [x0, y0],
             end: [x1, y1],
-            width_nm: 200_000,
+            width_nm,
         }),
         item_id: Some(format!("{net} {x0} {y0}")),
         ..obstacle(
@@ -151,14 +141,9 @@ fn measured(
 
 /// The report of a board as it is.
 fn report_before(request: &Request) -> ElectricalReport {
-    let mut empty = request.clone();
-    empty.nets.clear();
-    empty.differential_pairs.clear();
-    empty.length_matches.clear();
-    empty.netclass_order.clear();
-    let reply = route(&empty).unwrap();
+    let reply = route(request).unwrap();
     assert_eq!(reply.tracks, []);
-    request.electrical_report(&reply).unwrap()
+    reply.electrical.unwrap()
 }
 
 fn known() -> [(&'static str, NetElectrical); 2] {
@@ -209,7 +194,45 @@ fn the_length_beside_each_other_counts_once_whatever_the_pieces_and_the_directio
     assert!(less < 0.62 * whole, "{less} {whole}");
 }
 
-/// AR-EM-6: a slant, and lines that cross at a right angle.
+/// AR-EM-6: the edge of a wide track can be within reach even when its centre is in a distant cell.
+#[test]
+fn unequal_widths_count_in_either_order() {
+    let line = |name, y, width| track_with_width(name, F, [5 * MM, y], [45 * MM, y], width);
+    let mut tracks = vec![
+        line("SW", 10_100_000, 200_000),
+        line("FB", 12_500_000, 2 * MM),
+    ];
+    let first = measured(tracks.clone(), &known(), 2);
+    tracks.reverse();
+    let other = measured(tracks, &known(), 2);
+    assert_eq!(first.worst, other.worst);
+    let row = pair(&first, "SW", "FB");
+    assert!((row.gap_nm - 1_300_000.0).abs() < 1.0);
+    assert!((row.parallel_nm - 40e6).abs() < 1.0);
+}
+
+/// AR-EM-6: less than half a millimetre at one end of a taper is within reach.
+#[test]
+fn a_taper_counts_up_to_the_limit_and_reports_its_closest_gap() {
+    let mut request = board(60 * MM, 20 * MM, 2);
+    request.obstacles = vec![
+        track("SW", F, [5 * MM, 10 * MM], [45 * MM, 10 * MM]),
+        track("FB", F, [5 * MM, 11_675_000], [45 * MM, 13_675_000]),
+    ];
+    know(&mut request, &known(), Vec::new());
+    for _ in 0..2 {
+        let reply = route(&request).unwrap();
+        let exposure = &request.crosstalk(&reply, 1_500_000, 0)[0];
+        let row = pair(reply.electrical.as_ref().unwrap(), "SW", "FB");
+        assert!((480_000.0..510_000.0).contains(&row.parallel_nm), "{row:?}");
+        assert!((row.gap_nm - 1_475_000.0).abs() < 1_000.0);
+        assert!((row.parallel_nm - exposure.parallel_nm).abs() < 1.0);
+        assert!((row.gap_nm - exposure.gap_nm).abs() < 1.0);
+        request.obstacles.reverse();
+    }
+}
+
+/// AR-EM-6: lines that cross at a right angle.
 #[test]
 fn crossings_are_counted_and_not_taken_for_length() {
     let report = measured(
@@ -289,6 +312,30 @@ fn a_plane_between_shields_where_it_has_copper() {
     }]);
     assert_eq!(row(&unknown).shielding, Shielding::Unknown);
     assert!(row(&unknown).risk > 1.0);
+}
+
+/// AR-EM-7: a slot at the outer edge of the wider track breaks the shield.
+#[test]
+fn a_plane_must_cover_both_track_widths() {
+    let mut request = board(60 * MM, 20 * MM, 4);
+    request.obstacles = vec![
+        track("SW", F, [5 * MM, 10 * MM], [45 * MM, 10 * MM]),
+        track_with_width(
+            "FB",
+            "In2.Cu",
+            [5 * MM, 10 * MM],
+            [45 * MM, 10 * MM],
+            2 * MM,
+        ),
+    ];
+    let mut ground = plane(L2, request.outline.clone());
+    ground.areas[0]
+        .holes
+        .push(rect(2 * MM, 10_650_000, 50 * MM, 11_100_000));
+    know(&mut request, &known(), vec![ground]);
+    let report = report_before(&request);
+    assert_eq!(report.shielded_pairs, 0);
+    assert_eq!(pair(&report, "SW", "FB").shielding, Shielding::Open);
 }
 
 /// AR-EM-3, AR-EM-8, AR-EM-9: volts only with all values, and each direction on its own.
@@ -575,7 +622,7 @@ fn a_net_with_no_other_way_is_still_laid() {
 #[test]
 fn pairs_and_matched_lengths_keep_their_rules() {
     let mut request = round8_router_search_support::pair();
-    let mut names = vec![("P".to_owned(), switch()), ("N".to_owned(), switch())];
+    let mut nets = vec![("P", switch()), ("N", switch())];
     for (index, name) in ["A0", "A1"].into_iter().enumerate() {
         let y = 9 * MM + index as i64 * 2 * MM;
         let ends = vec![
@@ -583,17 +630,13 @@ fn pairs_and_matched_lengths_keep_their_rules() {
             terminal((30 + 4 * index as i64) * MM, y, F),
         ];
         request.nets.push(net(name, Pass::Other, ends));
-        names.push((name.to_owned(), feedback()));
+        nets.push((name, feedback()));
     }
     request.length_matches.push(LengthMatch {
         nets: vec!["A0".to_owned(), "A1".to_owned()],
         max_skew_nm: Some(200_000),
         ..LengthMatch::default()
     });
-    let nets: Vec<_> = names
-        .iter()
-        .map(|(name, own)| (name.as_str(), own.clone()))
-        .collect();
     know(
         &mut request,
         &nets,
@@ -898,7 +941,8 @@ fn the_report_is_bounded_and_the_presets_differ() {
     let own = request.electrical.as_mut().unwrap();
     own.options.worst = Some(3);
     own.options.preset = ElectricalPreset::Light;
-    let report = route(&request).unwrap().electrical.unwrap();
+    let reply = route(&request).unwrap();
+    let report = reply.electrical.as_ref().unwrap();
     assert_eq!(report.worst.len(), 3);
     assert!(report.pairs > 3);
     let risks: Vec<f64> = report
@@ -908,6 +952,15 @@ fn the_report_is_bounded_and_the_presets_differ() {
         .collect();
     assert!(risks.is_sorted_by(|a, b| a >= b));
     assert!(report.work.reroutes <= 8);
+
+    // Changing the row limit cannot affect totals, or which rows come first.
+    request.electrical.as_mut().unwrap().options.worst = Some(256);
+    let mut full = request.electrical_report(&reply).unwrap();
+    assert_eq!(full.worst.len(), full.pairs);
+    assert_eq!(report.worst, full.worst[..3]);
+    request.electrical.as_mut().unwrap().options.worst = Some(0);
+    full.worst.clear();
+    assert_eq!(request.electrical_report(&reply).unwrap(), full);
 }
 
 /// AR-EM-1, AR-EM-19: the values that the shared model makes of a design are those of a request.
