@@ -66,7 +66,8 @@ The module `board` (feature `board`, on by default) makes a request from a board
   request range of 0 to 4 m, the remaining members stay open. All open members have to be in the same
   call. A net with a rule stays open when it joins more than two pads
   or has copper already, and so does the rest of its group. It is laid on one layer that both pads reach, and
-  changes layer only when that has no way. A group can have several pairs and single nets: all of them get longer. When the
+  changes layer only when that has no way. A group can have several pairs and single nets. A match between
+  halves of different pairs still applies when one of them is already routed. When the
   group misses its limits, they stay open too. A rule with `within_pairs` compares the two nets of each pair and nothing else.
   A net stays open if its rule limits the delay, contradicts itself, has a negative minimum, target, maximum or tolerance,
   or asks for matching without a tolerance or maximum. These checks also apply to coupled pairs, including skew in units of time.
@@ -116,10 +117,11 @@ The module `board` (feature `board`, on by default) makes a request from a board
   tracks. Each named ground or fence net must identify one board net.
 - **AR-BRD-56** `electrical` makes tracks [keep away](EM-AWARE.md) from those they disturb, by exact net name. A plan fills in
   what the block leaves out: thickness of copper, heights and permittivity from the stack-up of the board, the fills of
-  its supplies and grounds as planes, and the names of the supplies. A dielectric of several sheets counts as one with their height together. A pour without a fill and a negative layer have unknown
+  its supplies and grounds as planes (including fixed fills), and the names of the supplies. A dielectric of several sheets counts as one with their height together. A pour without a fill and a negative layer have unknown
   copper. A board without a stack-up gets an ordinary one, marked `assumed`. `Routed::electrical` and
   `Autoroute::electrical` report on the board with its new copper and its fills after the last refill, and the work of the first job. `electrical_report` says the same of a
-  board as it is, also with the mode off: call it before and after to compare.
+  board as it is, also with the mode off. Both board reports exempt the two members of a declared or
+  inferred pair from one another, including after routing, unless `Pairs::Single` was chosen.
 - **AR-BRD-20** `movable` lets straight tracks and plain through vias of the nets it chooses [shift](ROUTING.md#making-room), in a
   region and up to a distance. Copper of the routed nets and of parts stays. When more than 512 fit, those nearest to
   the pads to connect are taken.

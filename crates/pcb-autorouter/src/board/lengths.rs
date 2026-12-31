@@ -276,11 +276,17 @@ impl Planner<'_> {
         if self.options.ignore_length_rules {
             return;
         }
-        let paired: BTreeSet<String> = self
+        let paired: BTreeMap<String, usize> = self
             .request
             .differential_pairs
             .iter()
-            .flat_map(|pair| [pair.positive_net.clone(), pair.negative_net.clone()])
+            .enumerate()
+            .flat_map(|(i, pair)| {
+                [
+                    (pair.positive_net.clone(), i),
+                    (pair.negative_net.clone(), i),
+                ]
+            })
             .collect();
         let board = self.board;
         let requested = self.requested(rules);
@@ -294,14 +300,16 @@ impl Planner<'_> {
             if rule.within_pairs || open.is_empty() {
                 continue;
             }
+            let pair_of = |index: usize| paired.get(&self.request.nets[index].name);
             let single: Vec<(NetId, usize)> = open
                 .iter()
                 .copied()
-                .filter(|&(id, _)| !paired.contains(self.name(Some(id))))
+                .filter(|&(_, index)| pair_of(index).is_none())
                 .collect();
-            // The limits for one pair, or within each, are with the pair.
+            // A rule on two nets may compare halves of different pairs, or one half with fixed copper.
             let own = rule.kind == LengthRuleKind::Length;
-            if single.is_empty() && (own || nets.len() <= 2) {
+            let same_pair = matches!(open.as_slice(), [(_, a), (_, b)] if nets.len() == 2 && pair_of(*a) == pair_of(*b));
+            if single.is_empty() && (own || nets.len() < 2 || same_pair) {
                 continue;
             }
             let limits = Limits::of(rule).and_then(|limits| match rule.kind {

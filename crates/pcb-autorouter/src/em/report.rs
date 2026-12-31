@@ -1,11 +1,11 @@
 //! The coupling of a finished board, for a person.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use super::noise::Stretch;
 use super::price::Field;
-use super::risk::{Directed, Facts};
+use super::risk::{Facts, Risk};
 use super::runs::{Index, Survey, Together, survey};
 use super::{Assumed, Validity};
 use crate::protocol::{
@@ -23,14 +23,21 @@ impl Request {
 
     /// The same for the board before the job.
     #[cfg(feature = "board")]
-    pub(crate) fn board_report(&self) -> Option<ElectricalReport> {
-        self.report_of(|field| Index::new(field.on_board(self)))
+    pub(crate) fn board_report(&self, pairs: &[[&str; 2]]) -> Option<ElectricalReport> {
+        self.report_of(|field| {
+            // Routed pairs are no longer in the job, but still couple on purpose.
+            for [positive, negative] in pairs {
+                field.pair_nets(positive, negative);
+            }
+            Index::new(field.on_board(self))
+        })
     }
 
-    fn report_of(&self, tracks: impl Fn(&Field) -> Index) -> Option<ElectricalReport> {
+    fn report_of(&self, tracks: impl FnOnce(&mut Field) -> Index) -> Option<ElectricalReport> {
         let electrical = self.electrical.as_ref()?;
-        let (field, state) = Field::new(self, electrical);
-        let mut report = field.report(electrical, state, &tracks(&field));
+        let (mut field, state) = Field::new(self, electrical);
+        let tracks = tracks(&mut field);
+        let mut report = field.report(electrical, state, &tracks);
         report.active &= electrical.options.mode == ElectricalMode::On;
         Some(report)
     }
@@ -83,62 +90,53 @@ impl Field {
     }
 
     fn fill(&self, report: &mut ElectricalReport, found: &Survey) {
-        let mut pairs = Vec::new();
+        let mut worst = BTreeMap::new();
         report.truncated = found.truncated;
         for (&[a, b], together) in &found.pairs {
             if together.parallel <= 0.0 {
                 report.shielded_pairs += usize::from(together.shielded > 0.0);
                 continue;
             }
-            let directions = self.directions(a, b);
-            if directions.iter().all(Option::is_none) {
+            let mut risks = self.risks([a, b], together).peekable();
+            if risks.peek().is_none() {
                 report.unknown_pairs += 1;
                 continue;
             }
             report.parallel_nm += together.parallel;
-            let [there, back] = directions;
-            let rows = [
-                (there, [a, b], together.runs.clone()),
-                (back, [b, a], together.turned()),
-            ];
-            for (directed, nets, runs) in rows {
-                if let Some(directed) = directed {
-                    pairs.push(self.pair(&directed, nets, &runs, together));
+            for (nets, risk) in risks {
+                report.pairs += 1;
+                report.quantitative += usize::from(risk.quantitative);
+                report.over_budget += usize::from(risk.quantitative && risk.value > 1.0);
+                report.worst_risk = report.worst_risk.max(risk.value);
+                report.total_risk += risk.weighted();
+
+                // Keep only the requested rows, ordered by weighted risk to nine places, then by name.
+                let score = (risk.weighted() * 1e9).min(1e18) as u64;
+                let rank = (Reverse(score), nets.map(|net| self.names[net].as_str()));
+                if worst.len() == self.limits.worst {
+                    if worst.last_key_value().is_none_or(|(last, _)| *last <= rank) {
+                        continue;
+                    }
+                    worst.pop_last();
                 }
+                worst.insert(rank, self.pair(risk, nets, together));
             }
         }
-        report.pairs = pairs.len();
-        for pair in &pairs {
-            report.quantitative += usize::from(pair.quantitative);
-            report.over_budget += usize::from(pair.quantitative && pair.risk > 1.0);
-            report.worst_risk = report.worst_risk.max(pair.risk);
-            report.total_risk += pair.risk * pair.weight;
-        }
-        // A total order: the risk to nine places, then the names.
-        let rank = |pair: &ElectricalPair| {
-            let risk = (pair.risk * pair.weight * 1e9).min(1e18) as u64;
-            (Reverse(risk), pair.aggressor.clone(), pair.victim.clone())
-        };
-        pairs.sort_by_cached_key(rank);
-        pairs.truncate(self.limits.worst);
-        report.worst = pairs;
+        report.worst = worst.into_values().collect();
     }
 
-    fn pair(
-        &self,
-        directed: &Directed,
-        [from, to]: [usize; 2],
-        runs: &[Stretch],
-        together: &Together,
-    ) -> ElectricalPair {
-        let risk = directed.risk(runs, together.known_stack);
+    fn pair(&self, risk: Risk, [from, to]: [usize; 2], together: &Together) -> ElectricalPair {
+        let runs = &together.runs;
         let length: f64 = runs.iter().map(|run| run.length).sum();
         let mean = |value: fn(&Stretch) -> f64| {
             runs.iter().map(|run| value(run) * run.length).sum::<f64>() / length
         };
-        let mut layers: BTreeSet<[usize; 2]> = together.layers.clone();
+        let mut layers: Vec<_> = together.layers.iter().copied().collect();
         if from > to {
-            layers = layers.into_iter().map(|[a, b]| [b, a]).collect();
+            for pair in &mut layers {
+                pair.swap(0, 1);
+            }
+            layers.sort_unstable();
         }
         let validity = runs.iter().map(|run| run.coupling.validity).max();
         let mut validity = validity.unwrap_or(Validity::Unsupported);

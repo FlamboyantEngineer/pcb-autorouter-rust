@@ -1,6 +1,8 @@
 //! Pairs of `ecad-model` boards with the sizes and lengths of their rules (`specs/BOARD.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
+
 use std::collections::BTreeSet;
 
 use ecad_model::Point;
@@ -182,6 +184,46 @@ fn a_matched_group_of_pairs_gets_one_length() {
         longest >= 30e6 && longest - shortest <= 200_001.0,
         "{lengths:?}"
     );
+}
+
+/// AR-BRD-12: a two-net match can span pairs, including one that is already routed.
+#[test]
+fn positive_halves_of_different_pairs_keep_their_match() {
+    let mut board = board(Layer::TOP_COPPER);
+    board.length_rules.push(LengthRule {
+        kind: LengthRuleKind::Matched,
+        nets: vec![0, 2],
+        enabled: true,
+        tolerance: Some(mm(0.2)),
+        ..LengthRule::default()
+    });
+    let mut options = options();
+    let plan = Plan::new(&board, &options).unwrap();
+    let group = &plan.request.length_matches[0];
+    assert_eq!(group.nets, ["LANE0_P", "LANE1_P"]);
+    assert_eq!(group.max_skew_nm, Some(mm(0.15)));
+
+    options.nets = NetSelect::prefix("LANE1");
+    let waiting = Plan::new(&board, &options).unwrap();
+    assert_eq!(waiting.skipped.len(), 2);
+    assert_eq!(waiting.request.differential_pairs, []);
+    assert!(waiting.skipped.iter().any(|item| matches!(
+        &item.reason, OpenReason::LengthRule {
+            problem: LengthRuleProblem::WaitsFor { net }, ..
+        } if net == "LANE0_P"
+    )));
+
+    for (net, y) in [(0, 4.75), (1, 5.25)] {
+        board
+            .tracks
+            .push(board_fixture::track(net, [4.0, y], [34.0, y]));
+    }
+    let fixed = Plan::new(&board, &options).unwrap();
+    assert_eq!(fixed.skipped, []);
+    let group = &fixed.request.length_matches[0];
+    assert_eq!(group.nets, ["LANE1_P"]);
+    assert_eq!(group.min_length_nm, Some(mm(29.85)));
+    assert_eq!(group.max_length_nm, Some(mm(30.15)));
 }
 
 /// AR-BRD-17, AR-DP-12

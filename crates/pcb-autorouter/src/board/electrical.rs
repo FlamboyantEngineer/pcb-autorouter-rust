@@ -4,7 +4,7 @@ use ecad_model::board::{Board, NetId, Zone};
 use ecad_model::layer::{Layer, StackEntry, StackMaterial};
 
 use super::shapes::{self, ring};
-use super::{BoardOptions, LIMIT, NetKind, Planner, is_pour};
+use super::{BoardOptions, LIMIT, NetKind, Pairs, Planner, board_pairs};
 use crate::error::Error;
 use crate::protocol::{
     Dielectric, Electrical, ElectricalMode, ElectricalReport, ElectricalStack, PlaneArea,
@@ -35,11 +35,19 @@ pub fn electrical_report(
     let mut planner = Planner::new(board, options);
     planner.edge()?;
     planner.tracks();
+    let pairs = if options.pairs == Pairs::Single {
+        Vec::new()
+    } else {
+        board_pairs(board)
+            .iter()
+            .map(|pair| [pair.positive, pair.negative].map(|id| planner.name(Some(id))))
+            .collect()
+    };
     let electrical = planner.electrical(given);
     let mut request = planner.request;
     request.electrical = Some(electrical);
     crate::validate::validate(&request).map_err(Error::Invalid)?;
-    Ok(request.board_report())
+    Ok(request.board_report(&pairs))
 }
 
 impl Planner<'_> {
@@ -57,7 +65,7 @@ impl Planner<'_> {
         let mut own = given.clone();
         own.supplies
             .extend(supplies.filter(|name| !name.is_empty()));
-        own.stack = Some(given.stack.clone().unwrap_or_else(|| self.stack()));
+        own.stack.get_or_insert_with(|| self.stack());
         own
     }
 
@@ -111,7 +119,7 @@ impl Planner<'_> {
         let whole = self.request.outline.as_slice();
         let whole = shapes::double_area(whole);
         let zones = board.zones.iter().filter(|zone| {
-            is_pour(zone)
+            zone.keepout.is_none()
                 && self.layers.contains(&zone.layer)
                 && zone.net.is_some_and(|net| self.is_supply(net))
         });

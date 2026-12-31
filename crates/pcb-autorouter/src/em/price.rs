@@ -1,11 +1,11 @@
 //! What coupling costs in a search.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::noise::Stretch;
-use super::risk::{Directed, Facts};
+use super::risk::{Directed, Facts, Risk};
 pub(crate) use super::runs::Segment;
 use super::runs::{Index, Survey, Together, survey};
 use super::stack::{LAYERS_APART, Shield, Stack};
@@ -90,7 +90,15 @@ impl Field {
     /// The field of a request and whether it counts in the search. `None`: the mode is off.
     pub(crate) fn of(request: &Request) -> Option<(Self, Result<(), ElectricalFallback>)> {
         let electrical = request.electrical.as_ref()?;
-        (electrical.options.mode == ElectricalMode::On).then(|| Self::new(request, electrical))
+        if electrical.options.mode == ElectricalMode::Off {
+            return None;
+        }
+        let (mut field, state) = Self::new(request, electrical);
+        // Only searches need the old track index. Reports build one for the finished board.
+        if state.is_ok() {
+            field.fixed = Index::new(field.on_board(request));
+        }
+        Some((field, state))
     }
 
     pub(crate) fn new(
@@ -99,7 +107,7 @@ impl Field {
     ) -> (Self, Result<(), ElectricalFallback>) {
         let limits = Limits::new(&electrical.options);
         let planes = electrical.stack.iter().flat_map(|stack| &stack.planes);
-        let planes: Vec<&str> = planes.map(|plane| plane.net.as_str()).collect();
+        let planes: HashSet<&str> = planes.map(|plane| plane.net.as_str()).collect();
         let known = |name: &str, supply: bool| {
             let given = electrical.nets.get(name).map(Facts::new);
             given.filter(Facts::usable).unwrap_or_else(|| {
@@ -135,13 +143,7 @@ impl Field {
                 }
             }
         }
-        let mut partners = vec![None; names.len()];
-        for pair in &request.differential_pairs {
-            let members = [&pair.positive_net, &pair.negative_net].map(|name| numbers.get(name));
-            if let [Some(&a), Some(&b)] = members {
-                (partners[a], partners[b]) = (Some(b), Some(a));
-            }
-        }
+        let partners = vec![None; names.len()];
         let layer_numbers = request.layers.iter().cloned().zip(0..).collect();
         let stack = Stack::new(request, electrical.stack.as_ref(), &widths, limits.reach);
         // With all sources or all victims at 0 there is no price, and only a priority can change something.
@@ -179,10 +181,16 @@ impl Field {
             laid: Vec::new(),
             counts: Counts::default(),
         };
-        if state.is_ok() {
-            field.fixed = Index::new(field.on_board(request));
+        for pair in &request.differential_pairs {
+            field.pair_nets(&pair.positive_net, &pair.negative_net);
         }
         (field, state)
+    }
+
+    pub(super) fn pair_nets(&mut self, positive: &str, negative: &str) {
+        if let (Some(&a), Some(&b)) = (self.numbers.get(positive), self.numbers.get(negative)) {
+            (self.partners[a], self.partners[b]) = (Some(b), Some(a));
+        }
     }
 
     pub(crate) fn on_board(&self, request: &Request) -> Vec<Segment> {
@@ -258,7 +266,7 @@ impl Field {
     }
 
     /// Both directions between two nets. A direction of which neither side is known is left out.
-    pub(crate) fn directions(&self, own: usize, other: usize) -> [Option<Directed>; 2] {
+    fn directions(&self, own: usize, other: usize) -> [Option<Directed>; 2] {
         [(own, other), (other, own)].map(|(from, to)| {
             let (from, to) = (&self.facts[from], &self.facts[to]);
             let counts = from.aggressor || to.victim;
@@ -284,10 +292,10 @@ impl Field {
                 .grow(reach + segment.width)
                 .intersects(window)
         };
-        let widest = 20_000_000.min(reach * 4);
         let mut tracks: Vec<&Segment> = laid.iter().filter(near).collect();
         if with_fixed {
-            tracks.extend(self.fixed.within(window.grow(widest)).filter(near));
+            let distance = self.fixed.distance(self.stack.reach, net.width_nm);
+            tracks.extend(self.fixed.within(window.grow(distance)).filter(near));
         }
         tracks.retain(|segment| segment.net != own && !self.apart(own, segment.net));
         tracks
@@ -470,7 +478,7 @@ impl Field {
     }
 
     /// The weighted risk of all pairs.
-    pub(crate) fn total(&self, survey: &Survey) -> f64 {
+    fn total(&self, survey: &Survey) -> f64 {
         survey
             .pairs
             .iter()
@@ -478,24 +486,44 @@ impl Field {
             .sum()
     }
 
-    /// The part that each net has in it. A pair counts for both.
-    pub(crate) fn shares(&self, survey: &Survey) -> BTreeMap<usize, f64> {
+    /// A pair counts once in the total and for both nets in the shares.
+    pub(crate) fn shares(&self, survey: &Survey) -> (f64, BTreeMap<usize, f64>) {
+        let mut total = 0.0;
         let mut shares = BTreeMap::new();
         for (&nets, together) in &survey.pairs {
             let risk = self.weighted(nets, together);
+            total += risk;
             for net in nets {
                 *shares.entry(net).or_default() += risk;
             }
         }
-        shares
+        (total, shares)
     }
 
-    fn weighted(&self, [a, b]: [usize; 2], together: &Together) -> f64 {
-        let [there, back] = self.directions(a, b);
-        let risk = |directed: Option<Directed>, runs: &[Stretch]| {
-            directed.map_or(0.0, |own| own.risk(runs, together.known_stack).weighted())
-        };
-        risk(there, &together.runs) + risk(back, &together.turned())
+    fn weighted(&self, nets: [usize; 2], together: &Together) -> f64 {
+        self.risks(nets, together)
+            .map(|(_, risk)| risk.weighted())
+            .sum()
+    }
+
+    /// The first track is the source. Only reverse the runs when that direction counts.
+    pub(super) fn risks(
+        &self,
+        [a, b]: [usize; 2],
+        together: &Together,
+    ) -> impl Iterator<Item = ([usize; 2], Risk)> {
+        self.directions(a, b)
+            .into_iter()
+            .zip([[a, b], [b, a]])
+            .filter_map(move |(directed, nets)| {
+                let directed = directed?;
+                let risk = if nets[0] == a {
+                    directed.risk(&together.runs, together.known_stack)
+                } else {
+                    directed.risk(&together.turned(), together.known_stack)
+                };
+                Some((nets, risk))
+            })
     }
 
     /// An index of tracks that were there before and of these.

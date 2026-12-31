@@ -94,43 +94,59 @@ impl Induced {
 
 /// The voltage that a step induces over these runs. Runs of 0 length, or none, give 0.
 pub fn induced(runs: &[Stretch], step: &Step, ends: &Ends) -> Induced {
-    let mut runs: Vec<&Stretch> = runs.iter().filter(|run| run.length > 0.0).collect();
+    // Every sample of a search price is a single run. Its window fits on the stack.
+    if let [run] = runs {
+        return if run.length > 0.0 {
+            estimate(&mut [(run, 0.0)], step, ends)
+        } else {
+            Induced::default()
+        };
+    }
+    let mut window: Vec<_> = runs
+        .iter()
+        .filter(|run| run.length > 0.0)
+        .map(|run| (run, 0.0))
+        .collect();
+    estimate(&mut window, step, ends)
+}
+
+fn estimate(window: &mut [(&Stretch, f64)], step: &Step, ends: &Ends) -> Induced {
     let flight = |run: &Stretch| {
         let [source, victim] = run.coupling.delay();
         run.length * f64::midpoint(source, victim)
     };
     let strength = |run: &Stretch| run.coupling.capacitive() + run.coupling.inductive();
-    let strong = runs.iter().any(|run| strength(run) > 2.0 * WEAK);
-    let time: f64 = runs.iter().map(|run| flight(run)).sum();
+    let strong = window.iter().any(|(run, _)| strength(run) > 2.0 * WEAK);
+    let time: f64 = window.iter().map(|(run, _)| flight(run)).sum();
     if time <= 0.0 || step.ramp <= 0.0 {
         return Induced::default();
     }
     let short = time <= step.ramp / 4.0;
     // The near end sees a ramp from both ends of half its length. The runs that couple most count first.
-    runs.sort_by(|a, b| strength(b).total_cmp(&strength(a)));
-    let window = |mut left: f64| {
-        let parts = runs.iter().map(move |run| {
-            let time = flight(run);
-            let part = (left / time).clamp(0.0, 1.0);
-            left -= time * part;
-            (*run, part)
-        });
-        parts.collect::<Vec<_>>()
+    window.sort_by(|(a, _), (b, _)| strength(b).total_cmp(&strength(a)));
+    let mut left = if short { time } else { step.ramp / 2.0 };
+    for (run, part) in &mut *window {
+        let delay = flight(run);
+        *part = (left / delay).clamp(0.0, 1.0);
+        left -= delay * *part;
+    }
+    let matched = || {
+        let line = window
+            .iter()
+            .map(|(run, _)| run.coupling.impedance()[1] * flight(run))
+            .sum::<f64>()
+            / time;
+        let matches = |end: Option<f64>| end.is_some_and(|end| MATCHED.contains(&(end / line)));
+        matches(ends.source) && matches(ends.load)
     };
-    let near_window = window(if short { time } else { step.ramp / 2.0 });
-    let weighted = |value: &dyn Fn(&Stretch) -> f64| -> f64 {
-        runs.iter().map(|run| value(run) * flight(run)).sum::<f64>() / time
-    };
-    let line = weighted(&|run| run.coupling.impedance()[1]);
-    let matches = |end: Option<f64>| end.is_some_and(|end| MATCHED.contains(&(end / line)));
-    if !short && matches(ends.source) && matches(ends.load) {
-        let near = near_window
+    if !short && matched() {
+        let near = window
             .iter()
             .map(|(run, part)| strength(run) * flight(run) * part * 2.0 / step.ramp)
             .sum::<f64>();
-        let far = runs
+        let far = window
             .iter()
-            .map(|run| (run.coupling.capacitive() - run.coupling.inductive()) * flight(run))
+            .map(|(run, _)| (run.coupling.capacitive() - run.coupling.inductive()) * flight(run))
             .sum::<f64>();
         let far = step.swing / 2.0 * far / step.ramp;
         let most = step.swing / 2.0;
@@ -142,7 +158,7 @@ pub fn induced(runs: &[Stretch], step: &Step, ends: &Ends) -> Induced {
         };
     }
     let over = |value: &dyn Fn(&Stretch) -> f64| -> f64 {
-        near_window
+        window
             .iter()
             .map(|(run, part)| value(run) * run.length * part)
             .sum()

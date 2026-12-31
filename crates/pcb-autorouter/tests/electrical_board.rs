@@ -2,56 +2,31 @@
 //! (`specs/EM-AWARE.md`, `specs/BOARD.md`).
 #![cfg(feature = "board")]
 
+pub mod board_fixture;
 mod demo;
+mod electrical_fixture;
+
+use board_fixture::{pad, track};
 
 use ecad_model::Point;
-use ecad_model::board::{Board, Net, Pad, PadShape, Track};
-use ecad_model::electrical::{Aggressor, EdgeBasis, NetElectrical, Victim};
-use ecad_model::geometry::{Contour, Shape, Size, mm};
-use ecad_model::layer::{Layer, LayerSpan, StackEntry, StackMaterial};
+use ecad_model::board::{Board, Net, Pad};
+use ecad_model::geometry::{Contour, Polygon, Size, mm};
+use ecad_model::layer::{StackEntry, StackMaterial};
+use electrical_fixture::{feedback, switch};
 use pcb_autorouter::board::{
-    BoardOptions, NetSelect, Plan, Pour, add_pours, electrical_report, fill_pours, route_board,
+    BoardOptions, NetSelect, Pairs, Plan, Pour, add_pours, electrical_report, fill_pours,
+    route_board,
 };
 use pcb_autorouter::{
     Backend, Electrical, ElectricalFallback, ElectricalMode, ElectricalOptions, Error, Request,
     RequestPart, Shielding, route,
 };
 
-fn switch() -> NetElectrical {
-    NetElectrical {
-        aggressor: Aggressor {
-            voltage_swing_v: Some(12.0),
-            rise_time_s: Some(4e-9),
-            edge_time_basis: Some(EdgeBasis::From10To90),
-            ..Aggressor::default()
-        },
-        ..NetElectrical::default()
-    }
-}
-
-fn feedback() -> NetElectrical {
-    NetElectrical {
-        victim: Victim {
-            load_impedance_ohm: Some(100_000.0),
-            allowable_noise_v: Some(0.01),
-            ..Victim::default()
-        },
-        ..NetElectrical::default()
-    }
-}
-
 /// A switching node on top, a net to lay beside it, and ground on the two inner layers.
 fn board() -> Board {
-    let pad = |net: usize, x: f64| Pad {
-        position: Point::from_mm(x, 10.4),
-        shape: PadShape::Rect,
+    let pad_at = |x| Pad {
         size: Size::new(mm(0.4), mm(0.2)),
-        copper: Some(LayerSpan {
-            from: Layer::TOP_COPPER,
-            to: Layer::TOP_COPPER,
-        }),
-        net: Some(net),
-        ..Pad::default()
+        ..pad(1, x, 10.4)
     };
     let foil = |layer| StackEntry {
         layer: Some(layer),
@@ -69,20 +44,10 @@ fn board() -> Board {
         copper_layer_count: 4,
         outlines: vec![Contour::rect(Point::ZERO, Point::from_mm(60.0, 20.0))],
         nets: ["SW", "FB", "GND"].map(Net::new).into(),
-        pads: vec![pad(1, 8.0), pad(1, 52.0)],
+        pads: vec![pad_at(8.0), pad_at(52.0)],
+        tracks: vec![track(0, [10.0, 10.0], [50.0, 10.0])],
         ..Board::default()
     };
-    board.tracks.push(Track {
-        layer: Layer::TOP_COPPER,
-        width: mm(0.2),
-        shape: Shape::Line {
-            start: Point::from_mm(10.0, 10.0),
-            end: Point::from_mm(50.0, 10.0),
-        },
-        net: Some(0),
-        component: None,
-        id: None,
-    });
     let [first, second, third, last] = board.copper_layers()[..] else {
         panic!("four layers");
     };
@@ -108,7 +73,11 @@ fn options() -> BoardOptions {
                 mode: ElectricalMode::On,
                 ..ElectricalOptions::default()
             },
-            nets: [("SW".to_owned(), switch()), ("FB".to_owned(), feedback())].into(),
+            nets: [
+                ("SW".to_owned(), switch()),
+                ("FB".to_owned(), feedback(None)),
+            ]
+            .into(),
             ..Electrical::default()
         }),
         ..BoardOptions::default()
@@ -158,6 +127,51 @@ fn the_plan_has_the_stack_up_and_the_fills_of_the_board() {
     assert!(report.assumed_stack);
 }
 
+/// AR-BRD-56: a ground fill with the same boundary as its zone is fixed copper.
+#[test]
+fn fixed_ground_copper_shields_between_layers() {
+    let mut board = board();
+    let inner = board.copper_layers()[2];
+    board.tracks.push(ecad_model::board::Track {
+        layer: inner,
+        ..track(1, [10.0, 10.0], [50.0, 10.0])
+    });
+    let ground = &mut board.zones[0];
+    ground.fill = vec![Polygon::simple(ground.outline.clone())];
+    let report = electrical_report(&board, &options()).unwrap().unwrap();
+    assert_eq!((report.shielded_pairs, report.pairs), (1, 0));
+}
+
+/// AR-EM-12: the members of a finished pair no longer have a routing job.
+#[test]
+fn board_reports_exempt_both_listed_and_inferred_pairs() {
+    let mut board = board();
+    board.tracks.push(track(1, [10.0, 10.4], [50.0, 10.4]));
+    board.nets[0] = Net::new("DATA_P");
+    board.nets[1] = Net::new("DATA_N");
+    let mut options = options();
+    options.electrical.as_mut().unwrap().nets = [
+        ("DATA_P".to_owned(), switch()),
+        ("DATA_N".to_owned(), feedback(None)),
+    ]
+    .into();
+    for listed in [false, true] {
+        if listed {
+            board.diff_pairs = ecad_model::length::infer_diff_pairs(&board);
+            assert_eq!(board.diff_pairs.len(), 1);
+        }
+        for (mode, count) in [
+            (Pairs::Coupled { gap: None }, 0),
+            (Pairs::Skip, 0),
+            (Pairs::Single, 1),
+        ] {
+            options.pairs = mode;
+            let report = electrical_report(&board, &options).unwrap().unwrap();
+            assert_eq!(report.pairs, count, "{listed} {mode:?}");
+        }
+    }
+}
+
 /// AR-EM-13, AR-EM-15, AR-EM-17.
 #[test]
 fn a_routed_board_has_a_report_to_compare_with_one_without_the_mode() {
@@ -203,7 +217,11 @@ fn the_demo_board_stays_complete_with_electrical_data() {
     let (before, none) = open(&options);
     assert_eq!(none, None);
     let nets = board.nets.iter().enumerate().map(|(index, net)| {
-        let own = if index % 2 == 0 { switch() } else { feedback() };
+        let own = if index % 2 == 0 {
+            switch()
+        } else {
+            feedback(None)
+        };
         (net.name.clone(), own)
     });
     let usual = self::options();

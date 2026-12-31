@@ -82,6 +82,7 @@ fn joined(segments: Vec<Segment>) -> Vec<Segment> {
 pub(crate) struct Index {
     pub(crate) segments: Vec<Segment>,
     cells: HashMap<[i64; 2], Vec<u32>>,
+    widest: i64,
 }
 
 /// The boxes around the pieces of a line that are no longer than a cell.
@@ -107,6 +108,11 @@ impl Index {
         let segments = joined(segments);
         let mut index = Self {
             cells: HashMap::new(),
+            widest: segments
+                .iter()
+                .map(|segment| segment.width)
+                .max()
+                .unwrap_or(0),
             segments,
         };
         for (number, segment) in index.segments.iter().enumerate() {
@@ -120,6 +126,11 @@ impl Index {
             }
         }
         index
+    }
+
+    /// Cells contain centre lines. The queried track can be much narrower than the ones in the index.
+    pub(crate) fn distance(&self, reach: i64, width: i64) -> i64 {
+        reach + width.midpoint(self.widest)
     }
 
     /// The numbers of the tracks that come near these boxes, in order.
@@ -211,7 +222,8 @@ pub(crate) fn survey(
     let tracks = own.unwrap_or(&index.segments);
     'tracks: for (number, a) in tracks.iter().enumerate() {
         // From the middle of one to that of the other.
-        let near = index.near(boxes(a.start, a.end).map(|area| area.grow(stack.reach + a.width)));
+        let distance = index.distance(stack.reach, a.width);
+        let near = index.near(boxes(a.start, a.end).map(|area| area.grow(distance)));
         for other in near {
             if own.is_none() && other as usize <= number {
                 continue;
@@ -257,30 +269,23 @@ fn compare(
     let widths = [a.width, b.width];
     let half = (a.width + b.width) as f64 / 2.0;
     let limit = half + stack.reach as f64;
-    let Some(beside) = Beside::new([a.start, a.end], [b.start, b.end]) else {
+    let Some(beside) = Beside::new([a.start, a.end], [b.start, b.end], limit) else {
         return 0;
     };
-    let [first, last] = beside.apart;
-    if first.min(last) >= limit || first.max(last) <= -limit {
-        return 0;
-    }
     let Some((table, turned)) = stack.table([a.layer, b.layer], widths) else {
         return 0;
     };
     let pair = pairs.entry(key).or_insert_with(fresh);
     pair.known_stack &= stack.known(a.layer, b.layer);
     let planes = stack.planes_between(a.layer, b.layer);
-    let pieces = (beside.length() / PIECE).ceil().clamp(1.0, PIECES);
-    let length = beside.length() / pieces;
+    let pieces = (beside.length / PIECE).ceil().clamp(1.0, PIECES);
+    let length = beside.length / pieces;
     for piece in 0..pieces as usize {
         let part = |more: f64| (piece as f64 + more) / pieces;
         let apart = [0.0, 0.5, 1.0].map(|more| beside.separation(part(more)));
-        if apart[1].abs() >= limit {
-            continue;
-        }
         let line = [part(0.0), part(1.0)].map(|at| beside.middle(at));
         let widest = apart[0].abs().max(apart[2].abs());
-        let radius = (widest / 2.0 + half / 2.0) as i64;
+        let radius = widest.midpoint(a.width.max(b.width) as f64).ceil() as i64;
         if planes {
             match stack.shield(a.layer, b.layer, line, radius) {
                 Shield::Covered => {
@@ -317,9 +322,7 @@ fn compare(
         }
         pair.layers.insert([a.layer, b.layer]);
         pair.parallel += length;
-        pair.gap = pair
-            .gap
-            .min(((apart[1].abs() - half).max(0.0)).min((widest - half).max(0.0)));
+        pair.gap = pair.gap.min(Beside::gap([apart[0], apart[2]], half));
         pair.add(Stretch {
             length: length * 1e-9,
             coupling,
