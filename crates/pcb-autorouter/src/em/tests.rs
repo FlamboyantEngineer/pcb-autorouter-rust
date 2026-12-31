@@ -412,3 +412,21 @@ fn a_high_impedance_and_a_fast_edge_are_worse_and_other_ends_are_not_exact() {
     );
     assert_eq!(at(1e6, 1e-9, 0.2).regime, Regime::Long);
 }
+
+/// AR-EM-8: two tracks that couple strongly change each other's signal, however short the run.
+#[test]
+fn strong_coupling_is_marked_in_every_regime() {
+    let near = CrossSection {
+        widths: [0.5 * MM; 2],
+        heights: [0.8 * MM, 0.7 * MM],
+        cover: Cover::Plane(1.5 * MM),
+        ..broadside()
+    };
+    let coupling = of(near);
+    assert!(coupling.capacitive() + coupling.inductive() > 0.5);
+    for length in [5.0 * MM, 300.0 * MM] {
+        let ends = matched(near);
+        assert!(induced(&run(near, length), &step(1e-9), &ends).bounded);
+        assert!(!induced(&run(stripline(), length), &step(1e-9), &ends).bounded);
+    }
+}

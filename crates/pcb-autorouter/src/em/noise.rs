@@ -10,7 +10,10 @@
 //!   `FEXT = dV/2 (kC - kL) t/T`, for weak coupling and no loss. `FEXT` is negative where the inductive part is
 //!   greater, as over a plane with air above, and 0 between two planes.
 //! - **Long**, with other ends: reflections add up in ways that these formulas do not tell. The first case with the
-//!   length over which a ramp is wide stands in, for comparisons only.
+//!   length that a step passes in half its ramp stands in, for comparisons only.
+//!
+//! The first case leaves out that the inductance of the victim and a capacitance at its end can ring. With a low driver
+//! and an open receiver the true peak was up to 1.8 times the estimate in a simulation of the line.
 //!
 //! The first two agree where they meet: with both ends at the impedance of the line the parts of the first are the
 //! terms of the second. See C. R. Paul, "Introduction to Electromagnetic Compatibility", for the first and
@@ -97,6 +100,7 @@ pub fn induced(runs: &[Stretch], step: &Step, ends: &Ends) -> Induced {
         run.length * f64::midpoint(source, victim)
     };
     let strength = |run: &Stretch| run.coupling.capacitive() + run.coupling.inductive();
+    let strong = runs.iter().any(|run| strength(run) > 2.0 * WEAK);
     let time: f64 = runs.iter().map(|run| flight(run)).sum();
     if time <= 0.0 || step.ramp <= 0.0 {
         return Induced::default();
@@ -134,7 +138,7 @@ pub fn induced(runs: &[Stretch], step: &Step, ends: &Ends) -> Induced {
             near: step.swing / 4.0 * near,
             far: far.clamp(-most, most),
             regime: Regime::Matched,
-            bounded: far.abs() > most / 2.0 || runs.iter().any(|run| strength(run) > 2.0 * WEAK),
+            bounded: strong || far.abs() > most / 2.0,
         };
     }
     let over = |value: &dyn Fn(&Stretch) -> f64| -> f64 {
@@ -170,6 +174,6 @@ pub fn induced(runs: &[Stretch], step: &Step, ends: &Ends) -> Induced {
         near: capacitive + shares[0] * inductive,
         far: capacitive - shares[1] * inductive,
         regime: if short { Regime::Short } else { Regime::Long },
-        bounded: false,
+        bounded: strong,
     }
 }

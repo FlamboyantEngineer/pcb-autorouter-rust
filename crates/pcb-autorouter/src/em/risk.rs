@@ -105,6 +105,11 @@ impl Facts {
         self.known() || self.priority.is_some()
     }
 
+    /// What it weighs as a source and as a victim.
+    pub(crate) fn weights(&self) -> [f64; 2] {
+        [self.aggressiveness, self.susceptibility]
+    }
+
     /// How far its routing comes before that of others, from -8 to 8. 0 is usual.
     pub(crate) fn criticality(&self) -> i8 {
         let priority = self.priority.unwrap_or(1.0).clamp(1.0 / 16.0, 16.0);
@@ -162,7 +167,7 @@ fn overlap(from: &Facts, to: &Facts) -> Option<f64> {
                 break;
             }
             if a[0] <= b[1] {
-                most = most.max(a[2] * b[2]);
+                most = most.max((a[2] * b[2]).min(f64::MAX));
             }
         }
     }
@@ -246,7 +251,12 @@ impl Directed {
             budget,
             assumed,
             given,
-            weight: from.aggressiveness * to.susceptibility * spectral,
+            // Values have no greatest, so their product can be past every number. The least it can be is 0.
+            weight: if from.aggressiveness <= 0.0 || to.susceptibility <= 0.0 {
+                0.0
+            } else {
+                (from.aggressiveness * to.susceptibility * spectral).min(MOST_WEIGHT)
+            },
             unknown_weight,
             overlap,
         }
@@ -267,8 +277,13 @@ impl Directed {
                 assumed.insert(why);
             }
         }
-        let quantitative =
-            self.given && solid && supported && induced.regime != Regime::Long && !induced.bounded;
+        let quantitative = self.given
+            && solid
+            && supported
+            && induced.regime != Regime::Long
+            && !induced.bounded
+            && induced.near.is_finite()
+            && induced.far.is_finite();
         Risk {
             value: (induced.peak() / self.budget).min(1e6),
             quantitative,
@@ -281,7 +296,7 @@ impl Directed {
 
     fn weight(&self, given: bool) -> f64 {
         let known = if given { 1.0 } else { self.unknown_weight };
-        (self.weight * known).clamp(0.0, MOST_WEIGHT)
+        self.weight * known
     }
 
     /// The weighted risk of one run, without what a report needs.

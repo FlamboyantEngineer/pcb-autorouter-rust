@@ -7,10 +7,10 @@ use std::num::NonZeroUsize;
 use ecad_model::electrical::{Aggressor, Band, EdgeBasis, NetElectrical, Victim};
 use pcb_autorouter::em::{Regime, Validity};
 use pcb_autorouter::{
-    Assumed, Dielectric, Electrical, ElectricalMode, ElectricalOptions, ElectricalPair,
-    ElectricalPreset, ElectricalReport, ElectricalStack, Failure, LengthMatch, LengthStatus,
-    Obstacle, PairStatus, Pass, PlaneArea, PlaneCopper, Polygon, Reply, Request, RequestPart,
-    Router, Shielding, StraightTrack, route,
+    Assumed, Dielectric, Electrical, ElectricalFallback, ElectricalMode, ElectricalOptions,
+    ElectricalPair, ElectricalPreset, ElectricalReport, ElectricalStack, Failure, LengthMatch,
+    LengthStatus, Obstacle, PairStatus, Pass, PlaneArea, PlaneCopper, Polygon, Reply, Request,
+    RequestPart, Router, Shielding, StraightTrack, route,
 };
 use round8_router_search_support::{
     B, F, MM, board, bus, complete, length, net, obstacle, rect, routed, terminal, violations,
@@ -748,6 +748,65 @@ fn a_time_limit_and_a_token_end_the_job_as_before() {
     request.time_limit_ms = None;
     let reply = Router::new().route_with(&request, &cancel, |_| {});
     assert_eq!(reply, Err(pcb_autorouter::Error::Cancelled));
+}
+
+/// AR-EM-4: weights of 0 leave nothing to count, so the job is the one without the mode.
+#[test]
+fn nets_that_weigh_nothing_change_nothing() {
+    for source in [true, false] {
+        let mut request = beside_a_switch("FB", feedback());
+        for own in request.electrical.as_mut().unwrap().nets.values_mut() {
+            *(if source {
+                &mut own.aggressiveness
+            } else {
+                &mut own.susceptibility
+            }) = Some(0.0);
+        }
+        let on = route(&request).unwrap();
+        let report = on.electrical.unwrap();
+        assert!(!report.active);
+        assert_eq!(report.fallback, Some(ElectricalFallback::NoWeight));
+        set_mode(&mut request, ElectricalMode::Off);
+        assert_eq!(on.tracks, route(&request).unwrap().tracks);
+    }
+}
+
+/// AR-EM-2, AR-EM-11, AR-EM-15: any finite value is allowed, and none makes a number in the report that is none.
+#[test]
+fn extreme_values_give_finite_numbers() {
+    let mut request = beside_a_switch("FB", feedback());
+    let nets = &mut request.electrical.as_mut().unwrap().nets;
+    let loud = |level| {
+        Some(vec![Band {
+            level: Some(level),
+            ..Band::new(1.0, 1e12)
+        }])
+    };
+    let sw = nets.get_mut("SW").unwrap();
+    sw.aggressor.voltage_swing_v = Some(1e308);
+    sw.aggressor.rise_time_s = Some(1e-300);
+    sw.aggressor.spectrum = loud(1e300);
+    sw.aggressiveness = Some(1e300);
+    let fb = nets.get_mut("FB").unwrap();
+    fb.victim.susceptibility_spectrum = loud(1e300);
+    fb.victim.allowable_noise_v = Some(1e-300);
+    fb.susceptibility = Some(1e300);
+    for unknown_weight in [0.0, 1.0] {
+        for swing in [Some(1e308), None] {
+            let own = request.electrical.as_mut().unwrap();
+            own.options.unknown_weight = Some(unknown_weight);
+            own.nets.get_mut("SW").unwrap().aggressor.voltage_swing_v = swing;
+            let report = complete(&request).electrical.unwrap();
+            assert!(report.total_risk.is_finite() && report.worst_risk.is_finite());
+            assert_eq!(report.quantitative, 0);
+            // JSON has no infinity. What is none comes back as something else.
+            let text = serde_json::to_string(&report).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ElectricalReport>(&text).unwrap(),
+                report
+            );
+        }
+    }
 }
 
 /// AR-EM-10, AR-EM-15: a preset is what its options say, and the list of the worst has its length.

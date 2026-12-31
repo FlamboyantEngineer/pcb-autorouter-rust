@@ -144,7 +144,15 @@ impl Field {
         }
         let layer_numbers = request.layers.iter().cloned().zip(0..).collect();
         let stack = Stack::new(request, electrical.stack.as_ref(), &widths, limits.reach);
-        let state = if limits.strength <= 0.0 {
+        // With all sources or all victims at 0 there is no price, and only a priority can change something.
+        let weightless = |side: usize| {
+            let mut loud = facts.iter().filter(|own| !own.quiet);
+            loud.all(|own| own.weights()[side] <= 0.0)
+        };
+        let weightless = (weightless(0) || weightless(1))
+            && facts.iter().any(Facts::known)
+            && facts.iter().all(|own| own.priority.is_none());
+        let state = if limits.strength <= 0.0 || weightless {
             Err(ElectricalFallback::NoWeight)
         } else if facts.iter().any(Facts::usable) {
             Ok(())

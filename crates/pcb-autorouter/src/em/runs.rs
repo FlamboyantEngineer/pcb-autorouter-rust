@@ -15,7 +15,7 @@ const CELL: i64 = 2_000_000;
 const PIECE: f64 = 2_000_000.0;
 /// Pieces of one run. Those of a longer one are longer.
 const PIECES: f64 = 256.0;
-/// Comparisons of two tracks in one look at the board.
+/// Comparisons of two tracks, or of the pieces of their run, in one look at the board.
 pub(crate) const COMPARISONS: u64 = 5_000_000;
 /// The part of a run that may lack its plane, as at the holes around vias, before the figures no longer hold.
 const BROKEN: f64 = 0.1;
@@ -229,9 +229,8 @@ pub(crate) fn survey(
                 survey.truncated = true;
                 break 'tracks;
             }
-            survey.comparisons += 1;
             let (a, b) = if a.net < b.net { (a, b) } else { (b, a) };
-            compare(stack, a, b, &mut survey.pairs);
+            survey.comparisons += 1 + compare(stack, a, b, &mut survey.pairs);
         }
     }
     for pair in survey.pairs.values_mut() {
@@ -240,27 +239,33 @@ pub(crate) fn survey(
     survey
 }
 
-fn compare(stack: &Stack, a: &Segment, b: &Segment, pairs: &mut BTreeMap<[usize; 2], Together>) {
+/// Adds what two tracks have beside each other. Returns the pieces that it looked at.
+fn compare(
+    stack: &Stack,
+    a: &Segment,
+    b: &Segment,
+    pairs: &mut BTreeMap<[usize; 2], Together>,
+) -> u64 {
     let key = [a.net, b.net];
     if !nearly_parallel(a.start, a.end, b.start, b.end) {
         if a.layer != b.layer && crossing([a.start, a.end], [b.start, b.end]) {
             let pair = pairs.entry(key).or_insert_with(fresh);
             pair.crossings += 1;
         }
-        return;
+        return 0;
     }
     let widths = [a.width, b.width];
     let half = (a.width + b.width) as f64 / 2.0;
     let limit = half + stack.reach as f64;
     let Some(beside) = Beside::new([a.start, a.end], [b.start, b.end]) else {
-        return;
+        return 0;
     };
     let [first, last] = beside.apart;
     if first.min(last) >= limit || first.max(last) <= -limit {
-        return;
+        return 0;
     }
     let Some((table, turned)) = stack.table([a.layer, b.layer], widths) else {
-        return;
+        return 0;
     };
     let pair = pairs.entry(key).or_insert_with(fresh);
     pair.known_stack &= stack.known(a.layer, b.layer);
@@ -320,6 +325,7 @@ fn compare(stack: &Stack, a: &Segment, b: &Segment, pairs: &mut BTreeMap<[usize;
             coupling,
         });
     }
+    pieces as u64
 }
 
 fn fresh() -> Together {
