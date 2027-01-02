@@ -1,15 +1,12 @@
 //! Differential pairs between the pads of real parts.
 
+pub mod rules_fixture;
+use rules_fixture::{MM, rect};
+
 use pcb_autorouter::{
     Backend, DifferentialPair, DifferentialPairResult, Drill, Net, Obstacle, PairFailure,
-    PairStatus, Pass, Point, Polygon, Reply, Request, Terminal, route,
+    PairStatus, Pass, Point, Reply, Request, Terminal, route,
 };
-
-const MM: i64 = 1_000_000;
-
-fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
-    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-}
 
 fn board(width: i64, height: i64) -> Request {
     let layers = vec!["F".into(), "B".into()];

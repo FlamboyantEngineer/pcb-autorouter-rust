@@ -1,16 +1,13 @@
 //! Existing copper that makes room.
 
+pub mod rules_fixture;
+use rules_fixture::{MM, net, rect};
+
 use pcb_autorouter::{
     Backend, Error, Failure, LengthMatch, MovementGeometry, MovementItem, MovementPosition,
     MovementScope, Net, Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal,
     route,
 };
-
-const MM: i64 = 1_000_000;
-
-fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
-    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-}
 
 fn wall(polygon: Polygon) -> Obstacle {
     Obstacle {
@@ -83,22 +80,11 @@ fn board(chamfer: i64, need: i64, travel: i64) -> Request {
         wall(rect(-MM, 0, 700_000, 10 * MM)),
         wall(rect(16_300_000, 0, 21 * MM, 10 * MM)),
     ]);
-    let end = |x| {
-        vec![Terminal {
-            x_nm: x,
-            y_nm: y + 900_000,
-            layers: vec!["F".into()],
-            ..Terminal::default()
-        }]
-    };
+    let line = [5 * MM, 13 * MM].map(|x| [x, y + 900_000]);
     request.nets.push(Net {
-        name: "NEW".into(),
         width_nm,
         clearance_nm: 100_000,
-        via_diameter_nm: 600_000,
-        via_drill_nm: 300_000,
-        groups: vec![end(5 * MM), end(13 * MM)],
-        ..Net::default()
+        ..net("NEW", line)
     });
     request
 }

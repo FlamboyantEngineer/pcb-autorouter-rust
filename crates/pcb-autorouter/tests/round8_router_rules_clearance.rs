@@ -1,21 +1,9 @@
 //! Gaps of exactly the clearance.
 
-use pcb_autorouter::{Backend, Net, Obstacle, Polygon, Request, Terminal, route};
+pub mod rules_fixture;
+use rules_fixture::{MM, net, rect};
 
-const MM: i64 = 1_000_000;
-
-fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
-    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-}
-
-fn end(x: i64, y: i64) -> Vec<Terminal> {
-    vec![Terminal {
-        x_nm: x,
-        y_nm: y,
-        layers: vec!["F".into()],
-        ..Terminal::default()
-    }]
-}
+use pcb_autorouter::{Backend, Obstacle, Request, route};
 
 /// Whether a track of 0.2 mm with a clearance of 0.2 mm gets through a gap of 0.6 mm that is narrower on both sides.
 fn passes(kind: &str, narrower: i64) -> bool {
@@ -41,15 +29,9 @@ fn passes(kind: &str, narrower: i64) -> bool {
             }
         }
     }
-    request.nets.push(Net {
-        name: "A".into(),
-        width_nm: 200_000,
-        clearance_nm: 200_000,
-        via_diameter_nm: 600_000,
-        via_drill_nm: 300_000,
-        groups: vec![end(2 * MM, 5 * MM), end(18 * MM, 5 * MM)],
-        ..Net::default()
-    });
+    request
+        .nets
+        .push(net("A", [[2 * MM, 5 * MM], [18 * MM, 5 * MM]]));
     route(&request).unwrap().unresolved.is_empty()
 }
 

@@ -106,10 +106,15 @@ const OPEN_BEFORE_AT_ONCE: &[(&str, &str)] = &[
     ("small 54", "N0 N1"),
 ];
 
+fn small(count: u64) -> Vec<(String, Request)> {
+    (1..=count)
+        .map(|seed| (format!("small {seed}"), random(seed, 15, 12)))
+        .collect()
+}
+
 /// Made-up boards of 15 and of 70 mm, and six with a bus, by name.
 fn boards() -> Vec<(String, Request)> {
-    let mut boards = Vec::new();
-    boards.extend((1..=150).map(|seed| (format!("small {seed}"), random(seed, 15, 12))));
+    let mut boards = small(150);
     boards.extend((1..=30).map(|seed| (format!("large {seed}"), random(seed, 70, 25))));
     for shift in [0, 30, 60] {
         for layers in [2, 4] {
@@ -139,25 +144,30 @@ fn open_nets(boards: &[(String, Request)]) -> BTreeMap<String, BTreeSet<String>>
     open.into_inner().unwrap()
 }
 
-fn known(before: &[(&str, &str)]) -> BTreeMap<String, BTreeSet<String>> {
-    let nets = |nets: &str| nets.split(' ').map(str::to_owned).collect();
-    let rows = before.iter();
-    rows.map(|(name, open)| ((*name).to_owned(), nets(open)))
-        .collect()
-}
-
-fn count(open: &BTreeMap<String, BTreeSet<String>>) -> usize {
-    open.values().map(BTreeSet::len).sum()
+fn compare(
+    boards: &[(String, Request)],
+    baseline: &[(&str, &str)],
+    accepts: fn(&BTreeSet<String>, &BTreeSet<String>) -> bool,
+) -> (usize, usize) {
+    let open = open_nets(boards);
+    let known: BTreeMap<_, BTreeSet<_>> = baseline
+        .iter()
+        .map(|&(name, nets)| (name, nets.split_whitespace().map(str::to_owned).collect()))
+        .collect();
+    let empty = BTreeSet::new();
+    for (name, nets) in &open {
+        let before = known.get(name.as_str()).unwrap_or(&empty);
+        assert!(accepts(nets, before), "{name}: {nets:?}, before {before:?}");
+    }
+    (
+        open.values().map(BTreeSet::len).sum(),
+        known.values().map(BTreeSet::len).sum(),
+    )
 }
 
 #[test]
 fn ar_rt_20_no_net_that_was_complete_is_lost() {
-    let (open, before) = (open_nets(&boards()), known(OPEN_BEFORE));
-    for (name, nets) in &open {
-        let known = before.get(name).cloned().unwrap_or_default();
-        assert!(nets.is_subset(&known), "{name}: {nets:?}, before {known:?}");
-    }
-    let (open, before) = (count(&open), count(&before));
+    let (open, before) = compare(&boards(), OPEN_BEFORE, BTreeSet::is_subset);
     assert!(
         open * 5 < before * 4,
         "{open} nets are open, {before} before"
@@ -167,19 +177,12 @@ fn ar_rt_20_no_net_that_was_complete_is_lost() {
 /// The nets give way to each other, so another net than before can be open, but never more of them.
 #[test]
 fn ar_rt_20_no_board_has_more_open_nets_when_all_are_laid_at_once() {
-    let mut boards = boards();
-    boards.truncate(60);
+    let mut boards = small(60);
     for (_, request) in &mut boards {
         request.negotiate = true;
     }
-    let (open, before) = (open_nets(&boards), known(OPEN_BEFORE_AT_ONCE));
-    for (name, nets) in &open {
-        let known = before.get(name).cloned().unwrap_or_default();
-        assert!(
-            nets.len() <= known.len(),
-            "{name}: {nets:?}, before {known:?}"
-        );
-    }
-    let (open, before) = (count(&open), count(&before));
+    let (open, before) = compare(&boards, OPEN_BEFORE_AT_ONCE, |nets, before| {
+        nets.len() <= before.len()
+    });
     assert!(open < before, "{open} nets are open, {before} before");
 }

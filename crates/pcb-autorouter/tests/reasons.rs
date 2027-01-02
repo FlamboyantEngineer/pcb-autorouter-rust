@@ -11,46 +11,21 @@ use pcb_autorouter::board::{
     BoardOptions, LengthRuleProblem, NetSelect, OpenReason, Pairs, PathProblem, SizeProblem,
     Skipped, route_board,
 };
+pub mod rules_fixture;
+use rules_fixture::{MM, rect};
+
 use pcb_autorouter::{
     BlockReason, Blocker, CornerGuard, Decoupling, DifferentialPair, Drill as RequestDrill,
     Failure, Fanout, LengthFailure, LengthMatch, MovementScope, Net, Obstacle, PairFailure,
-    RefillRisk, Reply, Request, RequestPart, Terminal, Unresolved, route,
+    RefillRisk, Reply, Request, RequestPart, Unresolved, route,
 };
 
-const MM: i64 = 1_000_000;
-
-fn end(x: i64, y: i64) -> Vec<Terminal> {
-    vec![Terminal {
-        x_nm: x,
-        y_nm: y,
-        layers: vec!["F".into()],
-        ..Terminal::default()
-    }]
-}
-
 fn net(name: &str, y: i64) -> Net {
-    Net {
-        name: name.into(),
-        width_nm: 200_000,
-        clearance_nm: 200_000,
-        via_diameter_nm: 600_000,
-        via_drill_nm: 300_000,
-        groups: vec![end(2 * MM, y), end(18 * MM, y)],
-        ..Net::default()
-    }
-}
-
-fn square(x: i64, y: i64, half: i64) -> Vec<[i64; 2]> {
-    vec![
-        [x - half, y - half],
-        [x + half, y - half],
-        [x + half, y + half],
-        [x - half, y + half],
-    ]
+    rules_fixture::net(name, [[2 * MM, y], [18 * MM, y]])
 }
 
 fn request() -> Request {
-    let edge = vec![[0, 0], [20 * MM, 0], [20 * MM, 10 * MM], [0, 10 * MM]];
+    let edge = rect(0, 0, 20 * MM, 10 * MM);
     let mut request = Request::new(edge, vec!["F".into(), "B".into()]);
     request.nets = vec![net("A", 3 * MM), net("B", 7 * MM)];
     request
@@ -110,7 +85,7 @@ fn a_refusal_names_the_field_and_the_entry_that_is_wrong() {
         (Part::Obstacles, Some(1), "clearance is -5 nm", |r| {
             let good = Obstacle {
                 layer: "F".into(),
-                polygon: square(MM, MM, 10),
+                polygon: rect(MM - 10, MM - 10, MM + 10, MM + 10),
                 ..Obstacle::default()
             };
             r.obstacles = vec![

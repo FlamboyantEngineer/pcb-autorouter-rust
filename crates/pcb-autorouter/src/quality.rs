@@ -144,6 +144,7 @@ pub fn simplify(
     let mut changed = false;
     let mut budget = MAX_PROBES.min(*probes);
     *probes -= budget;
+    let mut fixed = Vec::new();
     for _ in 0..MAX_EDITS {
         if budget == 0 || stop.ended() {
             break;
@@ -155,7 +156,8 @@ pub fn simplify(
             }
             // Overlapping shortcuts can cover the same long run. Test its
             // original contacts only once, before spending the probe budget.
-            let mut fixed = Vec::with_capacity(tracks.len());
+            fixed.clear();
+            fixed.reserve(tracks.len());
             for track in &tracks {
                 if stop.ended() {
                     return None;
@@ -232,7 +234,7 @@ fn pad_tail_prune(native: &Native<'_>, copper: &Copper<'_>, stop: &Stop) -> Opti
                 }
                 let mut tail = vec![index];
                 let mut root = other_end(track, leaf);
-                let mut best = None;
+                let mut best = 0;
                 while request.on_grid(root) && covers(&obstacle.polygon, root) {
                     let Some(keep) = next_track(copper, track, &tail, root) else {
                         break;
@@ -252,14 +254,15 @@ fn pad_tail_prune(native: &Native<'_>, copper: &Copper<'_>, stop: &Stop) -> Opti
                         )
                         && !tail_has_other_attachment(native, copper, &tail, keep, pad_id)
                     {
-                        best = Some(tail.clone());
+                        best = tail.len();
                     }
                     tail.push(keep);
                     root = other_end(retained, root);
                 }
-                if let Some(remove_tracks) = best {
+                if best > 0 {
+                    tail.truncate(best);
                     return Some(Edit {
-                        remove_tracks,
+                        remove_tracks: tail,
                         remove_vias: Vec::new(),
                         tracks: Vec::new(),
                     });

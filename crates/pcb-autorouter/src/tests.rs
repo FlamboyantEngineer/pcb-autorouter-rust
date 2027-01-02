@@ -2400,13 +2400,27 @@ fn quality_routes_replace_the_copper_of_their_net_only() {
         width_nm: 1,
     };
     reply.tracks = vec![track("A", 1), track("B", 2)];
-    reply.quality_routes = vec![crate::QualityRoute {
-        net: "A".to_owned(),
-        tracks: vec![track("A", 3)],
-        vias: Vec::new(),
-    }];
+    let via = |net: &str, x| crate::Via {
+        net: net.to_owned(),
+        at: [x, 0],
+        diameter_nm: 10,
+        drill_nm: 4,
+    };
+    reply.vias = vec![via("B", 2), via("A", 1)];
+    reply.quality_routes = [0, 3]
+        .map(|x| crate::QualityRoute {
+            net: "A".to_owned(),
+            tracks: vec![track("A", x)],
+            vias: vec![via("A", x)],
+        })
+        .into();
+    let (mut tracks, mut vias) = (Vec::new(), Vec::new());
+    reply.visit_copper(|_, _, t| tracks.push(t.clone()), |v| vias.push(v.clone()));
     reply.apply_quality_routes();
     assert_eq!(reply.tracks, [track("B", 2), track("A", 3)]);
+    assert_eq!(reply.vias, [via("B", 2), via("A", 3)]);
+    assert_eq!(reply.tracks, tracks);
+    assert_eq!(reply.vias, vias);
     assert_eq!(reply.quality_routes, []);
 }
 
