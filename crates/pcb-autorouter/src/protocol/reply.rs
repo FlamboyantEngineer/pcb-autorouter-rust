@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -61,11 +63,55 @@ impl Reply {
     /// the list. All of them fit together; keep the first version to fall back on when the
     /// design tool rejects the result.
     pub fn apply_quality_routes(&mut self) {
-        for route in std::mem::take(&mut self.quality_routes) {
-            self.tracks.retain(|track| track.net != route.net);
-            self.vias.retain(|via| via.net != route.net);
-            self.tracks.extend(route.tracks);
-            self.vias.extend(route.vias);
+        if self.quality_routes.is_empty() {
+            return;
+        }
+        let keep = self.survives();
+        self.tracks.retain(|track| keep(&track.net, None));
+        self.vias.retain(|via| keep(&via.net, None));
+        for (i, route) in self.quality_routes.drain(..).enumerate() {
+            self.tracks
+                .extend(route.tracks.into_iter().filter(|t| keep(&t.net, Some(i))));
+            self.vias
+                .extend(route.vias.into_iter().filter(|v| keep(&v.net, Some(i))));
+        }
+    }
+
+    /// A later route replaces all earlier copper of its net, including a previous alternative.
+    fn survives(&self) -> impl Fn(&str, Option<usize>) -> bool + use<> {
+        let last: HashMap<_, _> = self
+            .quality_routes
+            .iter()
+            .enumerate()
+            .map(|(i, route)| (route.net.clone(), i))
+            .collect();
+        move |net, route| last.get(net).copied() <= route
+    }
+
+    /// Read the result of applying the alternatives without cloning or modifying this reply.
+    pub(crate) fn visit_copper<'a>(
+        &'a self,
+        mut track: impl FnMut(Option<usize>, usize, &'a Track),
+        mut via: impl FnMut(&'a Via),
+    ) {
+        let keep = self.survives();
+        let original = (None, &self.tracks, &self.vias);
+        let alternatives = self
+            .quality_routes
+            .iter()
+            .enumerate()
+            .map(|(i, route)| (Some(i), &route.tracks, &route.vias));
+        for (route, tracks, vias) in std::iter::once(original).chain(alternatives) {
+            for (index, item) in tracks.iter().enumerate() {
+                if keep(&item.net, route) {
+                    track(route, index, item);
+                }
+            }
+            for item in vias {
+                if keep(&item.net, route) {
+                    via(item);
+                }
+            }
         }
     }
 }

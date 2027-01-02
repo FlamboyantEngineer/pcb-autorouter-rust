@@ -211,6 +211,41 @@ fn unequal_widths_count_in_either_order() {
     assert!((row.parallel_nm - 40e6).abs() < 1.0);
 }
 
+/// AR-EM-6: only the wider parts in the middle of a track are within reach.
+#[test]
+fn overlapping_widths_follow_the_outer_edge_without_counting_a_length_twice() {
+    let line = |a: i64, b: i64, width| {
+        track_with_width("SW", F, [a * MM, 10 * MM], [b * MM, 10 * MM], width)
+    };
+    let other = track("FB", F, [5 * MM, 12_400_000], [45 * MM, 12_400_000]);
+    let split = vec![
+        line(5, 15, 200_000),
+        line(15, 20, 2 * MM),
+        line(20, 30, 2_400_000),
+        line(30, 40, 2 * MM),
+        line(40, 45, 200_000),
+        other.clone(),
+    ];
+    let expected = measured(split, &known(), 2);
+    let row = pair(&expected, "SW", "FB");
+    assert!((row.gap_nm - 1_100_000.0).abs() < 1.0);
+    assert!((row.parallel_nm - 25e6).abs() < 1.0);
+    let mut overlapping = vec![
+        line(5, 45, 200_000),
+        line(15, 35, 2 * MM),
+        line(30, 20, 2_400_000),
+        line(25, 40, 2 * MM),
+        other,
+    ];
+    for _ in 0..2 {
+        assert_eq!(
+            measured(overlapping.clone(), &known(), 2).worst,
+            expected.worst
+        );
+        overlapping[..4].reverse();
+    }
+}
+
 /// AR-EM-6: less than half a millimetre at one end of a taper is within reach.
 #[test]
 fn a_taper_counts_up_to_the_limit_and_reports_its_closest_gap() {

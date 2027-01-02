@@ -23,6 +23,7 @@
   For a board use the request from `Plan::new`. The report includes named straight
   tracks on the board after the moves in the reply, plus the new tracks. Where a
   net has a simpler route in `quality_routes`, its tracks replace that net's new tracks.
+  If the same net occurs again, only the last replacement counts, as when applying the reply.
   The two members of a differential pair are exempt from each other.
 - **AR-XT-5** Report one row per pair of segments of different nets on the same layer
   that run within five degrees of parallel in either direction. Project onto their

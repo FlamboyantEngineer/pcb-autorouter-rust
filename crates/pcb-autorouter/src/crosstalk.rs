@@ -3,7 +3,7 @@
 //! Set [`Request::track_spacing_nm`] before routing to keep tracks apart.
 //! [`Request::crosstalk`] measures geometry after routing. It does not estimate a voltage.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -100,7 +100,12 @@ impl Request {
         }
         let partners = self.partner_nets();
         let mut exposures = Vec::new();
-        for (layer, mut tracks) in segments(self, reply) {
+        let mut layers = BTreeMap::<&str, Vec<_>>::new();
+        for_each_segment(self, reply, |layer, track| {
+            layers.entry(layer).or_default().push(track);
+        });
+        for (layer, mut tracks) in layers {
+            let first = exposures.len();
             // Sweep across the short dimension of a bus, so distant parallel
             // lanes fall outside the window before any trigonometry is needed.
             let extents = [0, 1].map(|i| {
@@ -139,23 +144,23 @@ impl Request {
                     }
                 }
             }
+            exposures[first..].sort_unstable_by_key(|row| row.tracks);
         }
-        exposures.sort_unstable_by(|a, b| a.layer.cmp(&b.layer).then(a.tracks.cmp(&b.tracks)));
         exposures
     }
 }
 
-/// The tracks of the finished board, by layer.
-pub(crate) fn segments<'a>(
+/// Visit the tracks of the finished board, including replacements and shifts.
+pub(crate) fn for_each_segment<'a>(
     request: &'a Request,
     reply: &'a Reply,
-) -> BTreeMap<&'a str, Vec<Segment<'a>>> {
+    mut visit: impl FnMut(&'a str, Segment<'a>),
+) {
     let moves: HashMap<_, _> = reply
         .moves
         .iter()
         .map(|edit| (edit.id.as_str(), edit.after))
         .collect();
-    let mut layers = BTreeMap::<&str, Vec<_>>::new();
     for (index, item) in request.obstacles.iter().enumerate() {
         let Some(track) = &item.straight_track else {
             continue;
@@ -167,35 +172,27 @@ pub(crate) fn segments<'a>(
             Some(&MovementPosition::Track { start, end }) => (start, end),
             _ => (track.start, track.end),
         };
-        layers.entry(&item.layer).or_default().push(Segment {
-            source: TrackSource::Existing(index),
-            net: &item.net,
-            start,
-            end,
-            width: track.width_nm,
-        });
+        visit(
+            &item.layer,
+            Segment {
+                source: TrackSource::Existing(index),
+                net: &item.net,
+                start,
+                end,
+                width: track.width_nm,
+            },
+        );
     }
-    let mut replaced = HashSet::new();
-    for (route, alternative) in reply.quality_routes.iter().enumerate() {
-        replaced.insert(alternative.net.as_str());
-        for (track, item) in alternative.tracks.iter().enumerate() {
-            let source = TrackSource::Simplified { route, track };
-            layers
-                .entry(&item.layer)
-                .or_default()
-                .push(Segment::routed(source, item));
-        }
-    }
-    for (index, track) in reply.tracks.iter().enumerate() {
-        if !replaced.contains(track.net.as_str()) {
-            let source = TrackSource::Routed(index);
-            layers
-                .entry(&track.layer)
-                .or_default()
-                .push(Segment::routed(source, track));
-        }
-    }
-    layers
+    reply.visit_copper(
+        |route, track, item| {
+            let source = match route {
+                Some(route) => TrackSource::Simplified { route, track },
+                None => TrackSource::Routed(track),
+            };
+            visit(&item.layer, Segment::routed(source, item));
+        },
+        |_| {},
+    );
 }
 
 fn unit(x: f64, y: f64) -> [f64; 2] {

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::noise::Stretch;
 use super::risk::{Directed, Facts, Risk};
 pub(crate) use super::runs::Segment;
-use super::runs::{Index, Survey, Together, survey};
+use super::runs::{Index, Survey, Together, joined, survey};
 use super::stack::{LAYERS_APART, Shield, Stack};
 use crate::crosstalk;
 use crate::geometry::Bounds;
@@ -225,11 +225,9 @@ impl Field {
     /// All tracks of the finished board.
     pub(crate) fn finished(&self, request: &Request, reply: &Reply) -> Index {
         let mut all = Vec::new();
-        for (layer, tracks) in crosstalk::segments(request, reply) {
-            all.extend(tracks.iter().filter_map(|track| {
-                self.segment(track.net, layer, [track.start, track.end], track.width)
-            }));
-        }
+        crosstalk::for_each_segment(request, reply, |layer, track| {
+            all.extend(self.segment(track.net, layer, [track.start, track.end], track.width));
+        });
         Index::new(all)
     }
 
@@ -456,10 +454,8 @@ impl Field {
 
     /// The weighted risk of everything that a net has beside others, in both directions.
     pub(crate) fn exposure(&self, own: Vec<Segment>, others: &Index) -> f64 {
-        let own = Index::new(own);
-        let found = survey(&self.stack, others, Some(&own.segments), &|a, b| {
-            self.apart(a, b)
-        });
+        let own = joined(own);
+        let found = survey(&self.stack, others, Some(&own), &|a, b| self.apart(a, b));
         self.count(&found);
         self.total(&found)
     }

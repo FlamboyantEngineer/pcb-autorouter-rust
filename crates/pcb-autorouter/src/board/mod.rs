@@ -346,30 +346,35 @@ impl Plan {
             .enumerate()
             .map(|(id, net)| (net.name.as_str(), id))
             .collect();
-        let mut reply = reply.clone();
-        reply.apply_quality_routes();
-        let tracks = reply.tracks.iter().filter_map(|track| {
-            Some(Track {
-                layer: *layers.get(track.layer.as_str())?,
-                width: track.width_nm,
-                shape: Shape::Line {
-                    start: shapes::model_point(track.start),
-                    end: shapes::model_point(track.end),
-                },
-                net: Some(*nets.get(track.net.as_str())?),
-                component: None,
-                id: None,
-            })
-        });
-        let vias = reply.vias.iter().filter_map(|via| {
-            Some(model_via(
-                via,
-                *nets.get(via.net.as_str())?,
-                self.via_mask,
-                self.via_protection,
-            ))
-        });
-        (tracks.collect(), vias.collect())
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        reply.visit_copper(
+            |_, _, track| {
+                let (Some(&layer), Some(&net)) = (
+                    layers.get(track.layer.as_str()),
+                    nets.get(track.net.as_str()),
+                ) else {
+                    return;
+                };
+                tracks.push(Track {
+                    layer,
+                    width: track.width_nm,
+                    shape: Shape::Line {
+                        start: shapes::model_point(track.start),
+                        end: shapes::model_point(track.end),
+                    },
+                    net: Some(net),
+                    component: None,
+                    id: None,
+                });
+            },
+            |via| {
+                if let Some(&net) = nets.get(via.net.as_str()) {
+                    vias.push(model_via(via, net, self.via_mask, self.via_protection));
+                }
+            },
+        );
+        (tracks, vias)
     }
 
     /// Names of nets that are routed together or not at all: the two of each differential pair, and those of each

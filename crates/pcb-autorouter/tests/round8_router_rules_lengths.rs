@@ -1,40 +1,17 @@
 //! Nets with a length to keep.
 
+pub mod rules_fixture;
+use rules_fixture::{MM, net, rect};
+
 use pcb_autorouter::{
     Backend, DifferentialPair, LengthFailure, LengthMatch, LengthStatus, Net, Obstacle, Pass,
-    Point, Polygon, Reply, Request, Terminal, route,
+    Point, Reply, Request, route,
 };
-
-const MM: i64 = 1_000_000;
-
-fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
-    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-}
 
 fn board() -> Request {
     let mut request = Request::new(rect(0, 0, 24 * MM, 12 * MM), vec!["F".into()]);
     request.backend = Backend::Cpu;
     request
-}
-
-fn net(name: &str, ends: [Point; 2]) -> Net {
-    let groups = ends.map(|[x, y]| {
-        vec![Terminal {
-            x_nm: x,
-            y_nm: y,
-            layers: vec!["F".into()],
-            ..Terminal::default()
-        }]
-    });
-    Net {
-        name: name.into(),
-        width_nm: 200_000,
-        clearance_nm: 200_000,
-        via_diameter_nm: 600_000,
-        via_drill_nm: 300_000,
-        groups: groups.to_vec(),
-        ..Net::default()
-    }
 }
 
 /// A net from x = 2 mm to the right.

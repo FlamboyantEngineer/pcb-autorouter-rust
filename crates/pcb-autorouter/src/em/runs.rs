@@ -1,6 +1,6 @@
 //! Where two nets run beside each other, and for how long.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use super::coupling::Validity;
 use super::noise::Stretch;
@@ -31,7 +31,7 @@ pub(crate) struct Segment {
 }
 
 /// Joins tracks of one net that lie on one line and touch or cover each other, so that no length counts twice.
-fn joined(segments: Vec<Segment>) -> Vec<Segment> {
+pub(super) fn joined(mut segments: Vec<Segment>) -> Vec<Segment> {
     // The same line for both directions: its direction in lowest terms and its distance from the origin.
     let line = |segment: &Segment| {
         let [dx, dy] = [0, 1].map(|i| segment.end[i] - segment.start[i]);
@@ -39,14 +39,13 @@ fn joined(segments: Vec<Segment>) -> Vec<Segment> {
         while divisor.1 != 0 {
             divisor = (divisor.1, divisor.0 % divisor.1);
         }
-        let turn = if (dx, dy) < (0, 0) { -1 } else { 1 };
-        let [dx, dy] = [dx, dy].map(|side| turn * side / divisor.0.max(1));
+        let [dx, dy] = [dx, dy].map(|side| side / divisor.0);
         let [x, y] = segment.start.map(i128::from);
         let side = x * i128::from(dy) - y * i128::from(dx);
         (segment.net, segment.layer, [dx, dy], side)
     };
     let mut rows: Vec<_> = segments
-        .into_iter()
+        .drain(..)
         .filter(|segment| segment.start != segment.end)
         .map(|mut segment| {
             if segment.end < segment.start {
@@ -55,26 +54,46 @@ fn joined(segments: Vec<Segment>) -> Vec<Segment> {
             (line(&segment), segment)
         })
         .collect();
-    rows.sort_unstable_by_key(|(line, segment)| (*line, segment.start, segment.end, segment.width));
-    let mut joined: Vec<(_, Segment)> = Vec::new();
-    for (line, mut segment) in rows {
-        if let Some((before, last)) = joined.last_mut()
-            && *before == line
-            && segment.start <= last.end
-        {
-            if segment.width == last.width {
-                last.end = last.end.max(segment.end);
-                continue;
-            }
-            // Of another width: only what goes on.
-            if segment.end <= last.end {
-                continue;
-            }
-            segment.start = last.end;
+    rows.sort_unstable_by_key(|(line, segment)| (*line, segment.start));
+    let mut active = BinaryHeap::new();
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        if let [(_, only)] = group {
+            segments.push(*only);
+            continue;
         }
-        joined.push((line, segment));
+        // On each common line, use the widest copper until it ends or a new track starts.
+        // A thin track can continue on both sides of a wider one.
+        let first = segments.len();
+        for (i, (_, segment)) in group.iter().enumerate() {
+            active.push((segment.width, segment.end));
+            let next = group.get(i + 1).map_or([i64::MAX; 2], |(_, s)| s.start);
+            let mut start = segment.start;
+            while let Some(&(width, until)) = active.peek() {
+                let end = until.min(next);
+                if start < end {
+                    if let Some(last) = segments[first..].last_mut()
+                        && last.end == start
+                        && last.width == width
+                    {
+                        last.end = end;
+                    } else {
+                        segments.push(Segment {
+                            start,
+                            end,
+                            width,
+                            ..*segment
+                        });
+                    }
+                    start = end;
+                }
+                if until > next {
+                    break;
+                }
+                active.pop();
+            }
+        }
     }
-    joined.into_iter().map(|(_, segment)| segment).collect()
+    segments
 }
 
 /// Tracks that can be found by place.

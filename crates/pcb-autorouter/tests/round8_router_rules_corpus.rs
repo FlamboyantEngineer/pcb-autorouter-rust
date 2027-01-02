@@ -4,13 +4,15 @@
 
 use std::fmt::Write as _;
 
+pub mod rules_fixture;
+use rules_fixture::{MM, rect};
+
 use pcb_autorouter::{
     Backend, DifferentialPair, LengthMatch, MovementGeometry, MovementItem, MovementPosition,
-    MovementScope, Net, Obstacle, Pass, Point, Polygon, Reply, Request, StraightTrack, Terminal,
-    Track, route,
+    MovementScope, Net, Obstacle, Pass, Point, Reply, Request, StraightTrack, Terminal, Track,
+    route,
 };
 
-const MM: i64 = 1_000_000;
 const SIZE: i64 = 14 * MM;
 
 struct Random(u64);
@@ -27,10 +29,6 @@ impl Random {
     fn chance(&mut self, percent: i64) -> bool {
         self.pick(1, 100, 1) <= percent
     }
-}
-
-fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Polygon {
-    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 }
 
 fn pad(request: &mut Request, net: &str, at: Point, half: Point) -> Vec<Terminal> {

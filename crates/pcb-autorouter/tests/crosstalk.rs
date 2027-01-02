@@ -213,4 +213,13 @@ fn report_follows_moved_and_replaced_tracks_once() {
             TrackSource::Simplified { route: 0, track: 0 }
         ]
     );
+    // A later replacement supersedes both the original and the first one.
+    reply.quality_routes.push(QualityRoute {
+        net: "clock".into(),
+        tracks: vec![track("clock", [2 * MM, 4 * MM], [18 * MM, 4 * MM])],
+        vias: Vec::new(),
+    });
+    assert_eq!(request.crosstalk(&reply, MM, MM), []);
+    reply.apply_quality_routes();
+    assert_eq!(request.crosstalk(&reply, MM, MM), []);
 }

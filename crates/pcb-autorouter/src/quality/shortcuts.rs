@@ -20,6 +20,8 @@ pub(super) fn rank(
         (!fixed[peer] && track.width_nm == copper.tracks[peer].width_nm).then_some(peer)
     };
     let mut best = Vec::new();
+    let mut chain = Vec::new();
+    let mut points = Vec::new();
     for (index, track) in copper.tracks.iter().enumerate() {
         if fixed[index] {
             continue;
@@ -29,8 +31,10 @@ pub(super) fn rank(
                 continue;
             }
             // Walk from a fixed end. A closed loop has no such end.
-            let mut chain = vec![index];
-            let mut points = vec![start];
+            chain.clear();
+            chain.push(index);
+            points.clear();
+            points.push(start);
             let mut last = index;
             let mut at = start;
             loop {

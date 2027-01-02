@@ -60,7 +60,8 @@ no proof that a board keeps a limit for emission or immunity.
   Only the part with an edge gap below `reach_nm` counts, using both track widths. A slant is cut at that limit
   before it is taken in pieces. The least gap includes the ends of each unshielded piece.
   Tracks with an angle of 5 degrees or more do not count
-  as a run. The runs of two nets add up over bends and layers. Where two tracks of one net lie over each other, the length counts once.
+  as a run. The runs of two nets add up over bends and layers. Where straight tracks of one net lie over each other
+  on the same line and layer, the length counts once at the widest copper at each point.
   Direction of drawing has no meaning. Places where one net crosses the other are counted in `crossings` and are not part of
   the estimate.
 - **AR-EM-7** A plane between two layers shields a piece of a run when its real copper covers both tracks there,
